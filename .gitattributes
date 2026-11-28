@@ -1,11 +1,14 @@
 # Go tooling writes LF and gofmt normalises it, so a file committed with CRLF
 # shows up as a whole-file diff the first time anyone formats it.
 *.go text eol=lf
+*.sql text eol=lf
 
 # Snapshot comparisons require the same line endings on Windows and Unix.
 *.golden text eol=lf
 
-# Generated output is checked byte-for-byte against the generator.
+# These generated references and golden fixtures are compared byte for byte.
+web/src/lib/api-key-permissions.generated.ts text eol=lf
 documentation/docs/_partials/_automations-json-reference.mdx text eol=lf
 web/src/components/query-builder/fields.generated.ts text eol=lf
 web/src/lib/preference-catalog-keys.json text eol=lf
+web/feature-map.json text eol=lf

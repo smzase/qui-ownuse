@@ -64,3 +64,30 @@ export function encodeUnifiedInstanceIds(instanceIds: readonly number[]): string
   }
   return instanceIds.join(",")
 }
+
+export function instanceInitials(names: readonly string[]): string[] {
+  const taken = new Set<string>()
+  return names.map((name) => {
+    const words = (name.toUpperCase().match(/\p{N}+|[\p{L}\p{M}]+/gu) ?? []).map(word => Array.from(word))
+    if (words.length === 0) {
+      return ""
+    }
+    const [[first, ...firstRest], ...later] = words
+    const last = later[later.length - 1] ?? []
+    const number = /^\p{N}/u.test(last[0] ?? "") ? Array.from(last.join("").replace(/^0+(?=.)/, "")) : []
+    const seconds = [
+      ...number.slice(0, 1),
+      ...later.map(word => word[0]),
+      ...later.flatMap(word => word.slice(1)),
+      ...firstRest,
+    ]
+    const candidates = [
+      ...(number.length > 1 ? [number.slice(-2).join("")] : []),
+      ...(seconds.length > 0 ? seconds.map(second => first + second) : [first]),
+      ...Array.from("123456789", digit => first + digit),
+    ]
+    const initials = candidates.find(candidate => !taken.has(candidate)) ?? candidates[0]
+    taken.add(initials)
+    return initials
+  })
+}

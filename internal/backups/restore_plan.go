@@ -13,9 +13,9 @@ import (
 	qbt "github.com/autobrr/go-qbittorrent"
 
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
-// RestoreMode controls how a snapshot should be applied to a live qBittorrent instance.
 type RestoreMode string
 
 const (
@@ -24,36 +24,30 @@ const (
 	RestoreModeComplete    RestoreMode = "complete"
 )
 
-// CategorySpec captures the desired state for a category during restore.
 type CategorySpec struct {
 	Name     string `json:"name"`
 	SavePath string `json:"savePath,omitempty"`
 }
 
-// CategoryUpdate captures the changes required to align an existing category with the snapshot.
 type CategoryUpdate struct {
 	Name        string `json:"name"`
 	CurrentPath string `json:"currentPath"`
 	DesiredPath string `json:"desiredPath"`
 }
 
-// TagSpec encapsulates a tag that should be present after restore.
 type TagSpec struct {
 	Name string `json:"name"`
 }
 
-// TagUpdate captures tag mutations required for overwrite/complete restores.
 type TagUpdate struct {
 	Name    string `json:"name"`
 	Present bool   `json:"present"`
 }
 
-// TorrentSpec describes a torrent that should exist after the restore completes.
 type TorrentSpec struct {
 	Manifest ManifestItem `json:"manifest"`
 }
 
-// TorrentUpdate captures adjustments required for an existing torrent.
 type TorrentUpdate struct {
 	Hash    string          `json:"hash"`
 	Current LiveTorrent     `json:"current"`
@@ -61,7 +55,6 @@ type TorrentUpdate struct {
 	Changes []DiffChange    `json:"changes"`
 }
 
-// DiffChange captures a single field difference between snapshot and live state.
 type DiffChange struct {
 	Field     string `json:"field"`
 	Supported bool   `json:"supported"`
@@ -70,27 +63,23 @@ type DiffChange struct {
 	Message   string `json:"message,omitempty"`
 }
 
-// CategoryPlan bundles create/update/delete intents for categories.
 type CategoryPlan struct {
 	Create []CategorySpec   `json:"create,omitempty"`
 	Update []CategoryUpdate `json:"update,omitempty"`
 	Delete []string         `json:"delete,omitempty"`
 }
 
-// TagPlan bundles create/delete intents for tags.
 type TagPlan struct {
 	Create []TagSpec `json:"create,omitempty"`
 	Delete []string  `json:"delete,omitempty"`
 }
 
-// TorrentPlan bundles add/update/delete intents for torrents.
 type TorrentPlan struct {
 	Add    []TorrentSpec   `json:"add,omitempty"`
 	Update []TorrentUpdate `json:"update,omitempty"`
 	Delete []string        `json:"delete,omitempty"`
 }
 
-// RestorePlan is the full set of actions required to align the live instance with the snapshot.
 type RestorePlan struct {
 	Mode       RestoreMode  `json:"mode"`
 	RunID      int64        `json:"runId"`
@@ -100,12 +89,10 @@ type RestorePlan struct {
 	Torrents   TorrentPlan  `json:"torrents"`
 }
 
-// RestorePlanOptions controls post-processing applied to a generated plan.
 type RestorePlanOptions struct {
 	ExcludeHashes []string
 }
 
-// SnapshotTorrent provides convenient access to torrent metadata captured in the snapshot.
 type SnapshotTorrent struct {
 	Hash        string   `json:"hash"`
 	Name        string   `json:"name"`
@@ -119,7 +106,6 @@ type SnapshotTorrent struct {
 	InfoHashV2  *string  `json:"infoHashV2,omitempty"`
 }
 
-// SnapshotState represents the desired state recorded in a backup snapshot.
 type SnapshotState struct {
 	RunID      int64                              `json:"runId"`
 	InstanceID int                                `json:"instanceId"`
@@ -128,13 +114,11 @@ type SnapshotState struct {
 	Torrents   map[string]SnapshotTorrent         `json:"torrents"`
 }
 
-// LiveCategory captures the current state for a category in qBittorrent.
 type LiveCategory struct {
 	Name     string `json:"name"`
 	SavePath string `json:"savePath"`
 }
 
-// LiveTorrent captures the subset of torrent fields we need for planning.
 type LiveTorrent struct {
 	Hash        string   `json:"hash"`
 	Name        string   `json:"name"`
@@ -147,7 +131,6 @@ type LiveTorrent struct {
 	SizeBytes   int64    `json:"sizeBytes,omitempty"`
 }
 
-// LiveState represents the state of the live qBittorrent instance relevant for planning a restore.
 type LiveState struct {
 	InstanceID int                     `json:"instanceId"`
 	Categories map[string]LiveCategory `json:"categories"`
@@ -155,7 +138,6 @@ type LiveState struct {
 	Torrents   map[string]LiveTorrent  `json:"torrents"`
 }
 
-// PlanRestoreDiff loads snapshot and live state, returning the diff plan for the requested mode.
 func (s *Service) PlanRestoreDiff(ctx context.Context, runID int64, mode RestoreMode, opts *RestorePlanOptions) (*RestorePlan, error) {
 	if s == nil {
 		return nil, errors.New("nil backup service")
@@ -192,7 +174,6 @@ func (s *Service) PlanRestoreDiff(ctx context.Context, runID int64, mode Restore
 	return plan, nil
 }
 
-// ParseRestoreMode normalizes the provided mode string and ensures it is supported.
 func ParseRestoreMode(value string) (RestoreMode, error) {
 	mode := RestoreMode(normalizeLowerTrim(value))
 	if mode == "" {
@@ -218,19 +199,7 @@ func applyRestorePlanOptions(plan *RestorePlan, opts *RestorePlanOptions) {
 		return
 	}
 
-	if len(opts.ExcludeHashes) == 0 {
-		return
-	}
-
-	exclude := make(map[string]struct{}, len(opts.ExcludeHashes))
-	for _, hash := range opts.ExcludeHashes {
-		normalized := normalizeLowerTrim(hash)
-		if normalized == "" {
-			continue
-		}
-		exclude[normalized] = struct{}{}
-	}
-
+	exclude := buildHashSet(opts.ExcludeHashes)
 	if len(exclude) == 0 {
 		return
 	}
@@ -241,8 +210,7 @@ func applyRestorePlanOptions(plan *RestorePlan, opts *RestorePlanOptions) {
 		}
 		filtered := items[:0]
 		for _, item := range items {
-			hash := normalizeLowerTrim(item.Manifest.Hash)
-			if _, skip := exclude[hash]; skip {
+			if shouldSkipTorrent(item.Manifest.Hash, exclude) {
 				continue
 			}
 			filtered = append(filtered, item)
@@ -256,8 +224,7 @@ func applyRestorePlanOptions(plan *RestorePlan, opts *RestorePlanOptions) {
 		}
 		filtered := items[:0]
 		for _, item := range items {
-			hash := normalizeLowerTrim(item.Hash)
-			if _, skip := exclude[hash]; skip {
+			if shouldSkipTorrent(item.Hash, exclude) {
 				continue
 			}
 			filtered = append(filtered, item)
@@ -271,8 +238,7 @@ func applyRestorePlanOptions(plan *RestorePlan, opts *RestorePlanOptions) {
 		}
 		filtered := items[:0]
 		for _, hash := range items {
-			normalized := normalizeLowerTrim(hash)
-			if _, skip := exclude[normalized]; skip {
+			if shouldSkipTorrent(hash, exclude) {
 				continue
 			}
 			filtered = append(filtered, hash)
@@ -285,7 +251,6 @@ func applyRestorePlanOptions(plan *RestorePlan, opts *RestorePlanOptions) {
 	plan.Torrents.Delete = filterHashes(plan.Torrents.Delete)
 }
 
-// buildRestorePlan compares snapshot and live state to determine the actions needed to reach parity.
 func buildRestorePlan(snapshot *SnapshotState, live *LiveState, mode RestoreMode) (*RestorePlan, error) {
 	if snapshot == nil {
 		return nil, errors.New("nil snapshot state")
@@ -322,10 +287,11 @@ func (s *Service) loadSnapshotState(ctx context.Context, runID int64) (*Snapshot
 
 	torrents := make(map[string]SnapshotTorrent, len(manifest.Items))
 	for _, item := range manifest.Items {
-		hash := normalizeLowerTrim(item.Hash)
-		if hash == "" {
+		parsed, err := infohash.Parse(item.Hash)
+		if err != nil {
 			continue
 		}
+		hash := parsed.String()
 
 		copyTags := make([]string, len(item.Tags))
 		copy(copyTags, item.Tags)
@@ -382,7 +348,7 @@ func (s *Service) loadLiveState(ctx context.Context, instanceID int) (*LiveState
 		return nil, fmt.Errorf("load tags: %w", err)
 	}
 
-	torrents, err := s.reader.GetAllTorrents(ctx, instanceID)
+	torrents, err := s.reader.GetAllTorrentRefs(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("load torrents: %w", err)
 	}
@@ -410,10 +376,11 @@ func (s *Service) loadLiveState(ctx context.Context, instanceID int) (*LiveState
 
 	liveTorrents := make(map[string]LiveTorrent, len(torrents))
 	for _, torrent := range torrents {
-		hash := normalizeLowerTrim(torrent.Hash)
-		if hash == "" {
+		parsed, err := infohash.Parse(torrent.Hash)
+		if err != nil {
 			continue
 		}
+		hash := parsed.String()
 
 		liveTorrents[hash] = LiveTorrent{
 			Hash:        hash,
@@ -555,12 +522,7 @@ func buildTorrentPlan(snapshot map[string]SnapshotTorrent, live map[string]LiveT
 	plan := TorrentPlan{}
 
 	for hash, snap := range snapshot {
-		normalizedHash := normalizeLowerTrim(hash)
-		if normalizedHash == "" {
-			continue
-		}
-
-		liveTorrent, exists := live[normalizedHash]
+		liveTorrent, exists := live[hash]
 		if !exists {
 			plan.Add = append(plan.Add, TorrentSpec{Manifest: snapshotTorrentToManifestItem(snap)})
 			continue
@@ -576,7 +538,7 @@ func buildTorrentPlan(snapshot map[string]SnapshotTorrent, live map[string]LiveT
 		}
 
 		plan.Update = append(plan.Update, TorrentUpdate{
-			Hash:    normalizedHash,
+			Hash:    hash,
 			Current: cloneLiveTorrent(liveTorrent),
 			Desired: snap,
 			Changes: changes,
@@ -585,21 +547,17 @@ func buildTorrentPlan(snapshot map[string]SnapshotTorrent, live map[string]LiveT
 
 	if includeDeletes {
 		for hash := range live {
-			normalizedHash := normalizeLowerTrim(hash)
-			if normalizedHash == "" {
-				continue
-			}
-			if _, exists := snapshot[normalizedHash]; !exists {
-				plan.Delete = append(plan.Delete, normalizedHash)
+			if _, exists := snapshot[hash]; !exists {
+				plan.Delete = append(plan.Delete, hash)
 			}
 		}
 	}
 
 	sort.Slice(plan.Add, func(i, j int) bool {
-		return normalizeLowerTrim(plan.Add[i].Manifest.Hash) < normalizeLowerTrim(plan.Add[j].Manifest.Hash)
+		return plan.Add[i].Manifest.Hash < plan.Add[j].Manifest.Hash
 	})
 	sort.Slice(plan.Update, func(i, j int) bool {
-		return normalizeLowerTrim(plan.Update[i].Hash) < normalizeLowerTrim(plan.Update[j].Hash)
+		return plan.Update[i].Hash < plan.Update[j].Hash
 	})
 	sort.Strings(plan.Delete)
 
@@ -608,7 +566,7 @@ func buildTorrentPlan(snapshot map[string]SnapshotTorrent, live map[string]LiveT
 
 func snapshotTorrentToManifestItem(t SnapshotTorrent) ManifestItem {
 	manifest := ManifestItem{
-		Hash:        normalizeLowerTrim(t.Hash),
+		Hash:        t.Hash,
 		Name:        t.Name,
 		ArchivePath: t.ArchivePath,
 		SizeBytes:   t.SizeBytes,

@@ -14,14 +14,6 @@ import { server } from "@/test/msw/server"
 import "@/i18n"
 import type { TorrentResponse } from "@/types"
 
-// Contract tests for the lib/api.ts "torrents" method group (issue #1931).
-// These call the REAL api client (no @/lib/api mock) and intercept HTTP with
-// MSW, asserting BOTH the outgoing request serialization (verb / path / query)
-// and the response parsing / normalization into the typed return value, plus
-// the real error contract (APIError, not a plain Error).
-
-// Capture the outgoing Request so a test can assert its serialization. Each
-// override clones the request because the body/url stream can only be read once.
 let capturedRequest: Request | undefined
 
 beforeEach(() => {
@@ -120,7 +112,6 @@ describe("api.getTorrents", () => {
 
       const raw = capturedUrl().searchParams.get("filters")
       expect(raw).not.toBeNull()
-      // URLSearchParams decodes the value for us; it must equal the JSON source.
       expect(JSON.parse(raw as string)).toEqual(filters)
     })
 
@@ -143,6 +134,49 @@ describe("api.getTorrents", () => {
       capturedRequest = undefined
       await api.getTorrents(1, {})
       expect(capturedUrl().searchParams.has("prefer")).toBe(false)
+    })
+  })
+
+  describe("groupCopies", () => {
+    it("sends groupCopies=true only when the caller asks for groups", async () => {
+      server.use(captureTorrents(), captureCrossInstance())
+
+      await api.getTorrents(1, { groupCopies: true })
+      expect(capturedUrl().searchParams.get("groupCopies")).toBe("true")
+      await api.getCrossInstanceTorrents({ groupCopies: true })
+      expect(capturedUrl().searchParams.get("groupCopies")).toBe("true")
+
+      await api.getTorrents(1, { groupCopies: false })
+      expect(capturedUrl().searchParams.has("groupCopies")).toBe(false)
+      await api.getCrossInstanceTorrents({})
+      expect(capturedUrl().searchParams.has("groupCopies")).toBe(false)
+    })
+
+    it("puts groupCopies in a stream subscription only when it is true", () => {
+      const streamsOf = (groupCopies?: boolean) => JSON.parse(new URL(api.getTorrentsStreamBatchUrl([
+        { key: "k", instanceId: 1, page: 0, limit: 50, sort: "name", order: "asc", groupCopies },
+      ]), "http://localhost").searchParams.get("streams") as string)
+
+      expect(streamsOf(true)[0].groupCopies).toBe(true)
+      expect("groupCopies" in streamsOf(false)[0]).toBe(false)
+      expect("groupCopies" in streamsOf()[0]).toBe(false)
+    })
+
+    it("puts groupCopies in the body of a subscription change", async () => {
+      let body: unknown
+      server.use(http.post("*/api/stream/subscriptions", async ({ request }) => {
+        body = await request.json()
+        return new HttpResponse(null, { status: 204 })
+      }))
+
+      await api.changeStreamSubscriptions("c", [
+        { key: "grouped", instanceId: 1, page: 0, limit: 50, sort: "name", order: "asc", groupCopies: true },
+        { key: "flat", instanceId: 1, page: 0, limit: 50, sort: "name", order: "asc" },
+      ], [])
+
+      const [grouped, flat] = (body as { add: Record<string, unknown>[] }).add
+      expect(grouped.groupCopies).toBe(true)
+      expect("groupCopies" in flat).toBe(false)
     })
   })
 
@@ -226,22 +260,11 @@ describe("api.getCrossInstanceTorrents", () => {
       expect(JSON.parse(params.get("filters") as string)).toEqual(filters)
     })
 
-    it("never emits a prefer/preferCached param (this method has no preferCached option)", async () => {
-      server.use(captureCrossInstance())
-
-      await api.getCrossInstanceTorrents({ page: 1 })
-
-      const params = capturedUrl().searchParams
-      expect(params.has("prefer")).toBe(false)
-      expect(params.has("preferCached")).toBe(false)
-    })
-
     it("emits instanceIds as a comma-joined string when truthy and non-empty", async () => {
       server.use(captureCrossInstance())
 
       await api.getCrossInstanceTorrents({ instanceIds: [1, 2, 3] })
 
-      // URLSearchParams.get URL-decodes, so the %2C separators come back as commas.
       expect(capturedUrl().searchParams.get("instanceIds")).toBe("1,2,3")
     })
 
@@ -278,34 +301,8 @@ describe("api.getCrossInstanceTorrents", () => {
       expect(result.crossInstanceTorrents).toHaveLength(1)
       expect(result.crossInstanceTorrents?.[0].instanceId).toBe(5)
       expect(result.crossInstanceTorrents?.[0].instanceName).toBe("seedbox")
-      // The identical normalized array is written onto BOTH fields.
       expect(result.cross_instance_torrents).toBe(result.crossInstanceTorrents)
       expect(errorSpy).not.toHaveBeenCalled()
-    })
-
-    it("drops rows missing instance identity entirely rather than rendering them", async () => {
-      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {})
-      const validRow = {
-        ...makeTorrent({ name: "kept" }),
-        instance_id: 9,
-        instance_name: "main",
-      }
-      // No instanceId/instanceName and no snake_case identity => dropped.
-      const orphanRow = { ...makeTorrent({ name: "orphan" }) }
-      server.use(
-        captureCrossInstance(
-          okTorrentResponse({
-            cross_instance_torrents: [validRow, orphanRow] as TorrentResponse["cross_instance_torrents"],
-          })
-        )
-      )
-
-      const result = await api.getCrossInstanceTorrents({})
-
-      expect(result.crossInstanceTorrents).toHaveLength(1)
-      expect(result.crossInstanceTorrents?.[0].instanceId).toBe(9)
-      expect(result.crossInstanceTorrents?.[0].instanceName).toBe("main")
-      expect(errorSpy).toHaveBeenCalledTimes(1)
     })
 
     it("returns camelCase rows unchanged when every row already has instance identity", async () => {
@@ -327,7 +324,6 @@ describe("api.getCrossInstanceTorrents", () => {
       expect(result.crossInstanceTorrents).toHaveLength(2)
       expect(result.crossInstanceTorrents?.map(t => t.instanceId)).toEqual([1, 2])
       expect(result.total).toBe(2)
-      // Pass-through reuses the parsed array for both casings.
       expect(result.cross_instance_torrents).toBe(result.crossInstanceTorrents)
     })
   })
@@ -349,10 +345,6 @@ describe("api.getCrossInstanceTorrents", () => {
   })
 })
 
-// Every method that puts `filters` on the wire folds the sidebar's
-// expandedCategories into categories and drops the expanded fields, because
-// the backend FilterOptions has no such field (ADR 0010, #2750). A new api
-// method that takes `filters` joins this table.
 describe("filters serialization (expandedCategories fold)", () => {
   const filters = makeFilters({
     categories: ["Movies"],

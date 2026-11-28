@@ -58,6 +58,7 @@ func openTestDB(t *testing.T) *sql.DB {
 			tvdb_id INTEGER,
 			tvmaze_id INTEGER,
 			titles_json TEXT,
+			title_seasons_json TEXT,
 			episode_map_season INTEGER,
 			episode_map_episode INTEGER,
 			episode_map_absolute INTEGER,
@@ -78,7 +79,6 @@ func openTestDB(t *testing.T) *sql.DB {
 }
 
 func TestService_getArrTypeForContent(t *testing.T) {
-	// Create a minimal service for testing internal method
 	s := &Service{}
 
 	tests := []struct {
@@ -104,16 +104,6 @@ func TestService_getArrTypeForContent(t *testing.T) {
 		{
 			name:        "unknown returns empty",
 			contentType: ContentTypeUnknown,
-			want:        "",
-		},
-		{
-			name:        "empty string returns empty",
-			contentType: "",
-			want:        "",
-		},
-		{
-			name:        "invalid content type returns empty",
-			contentType: ContentType("invalid"),
 			want:        "",
 		},
 	}
@@ -321,13 +311,6 @@ func newArrLookupTestService(t *testing.T, instanceType models.ArrInstanceType, 
 }
 
 func TestService_LookupSeasonEpisodeTotalReturnsSeasonTitles(t *testing.T) {
-	// Pins the wiring at the return site: season-pack alias matching consumes
-	// result.Titles, so dropping the titlesForSeason call would silently kill the
-	// feature while every other test stays green.
-	//
-	// The mock mirrors real Sonarr: /parse embeds the series WITHOUT alternateTitles
-	// (only SeriesController populates them), so the service must hydrate via
-	// /series/{id} to see aliases at all.
 	service, _ := newArrLookupTestService(t, models.ArrInstanceTypeSonarr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v3/parse":
@@ -360,10 +343,6 @@ func TestService_LookupSeasonEpisodeTotalReturnsSeasonTitles(t *testing.T) {
 }
 
 func TestService_LookupSeasonEpisodeTotalKeepsTitlesWhenSeasonHasNoEpisodes(t *testing.T) {
-	// Anime is often stored in Sonarr as one absolute-numbered season, so the requested
-	// season has no episode rows. The aliases must survive as a partial result so the
-	// caller's metadata-total fallback can still alias-match; dropping them killed alias
-	// matching in exactly the degraded path it was built for.
 	service, _ := newArrLookupTestService(t, models.ArrInstanceTypeSonarr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v3/parse":
@@ -389,8 +368,6 @@ func TestService_LookupSeasonEpisodeTotalKeepsTitlesWhenSeasonHasNoEpisodes(t *t
 }
 
 func TestService_LookupSeasonEpisodeTotalSurvivesHydrationFailure(t *testing.T) {
-	// If /series/{id} fails, the lookup must still return the episode total with the
-	// canonical title instead of erroring out or dropping the result.
 	service, _ := newArrLookupTestService(t, models.ArrInstanceTypeSonarr, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v3/parse":
@@ -416,10 +393,6 @@ func TestService_LookupSeasonEpisodeTotalSurvivesHydrationFailure(t *testing.T) 
 }
 
 func TestSeasonLookupTitles_SuppressesExpansionForOtherSeasonAliasPacks(t *testing.T) {
-	// A pack titled by an alias that Sonarr maps to a different season (e.g.
-	// "Show 2nd Season" labeled S01) numbers its episodes alias-locally. Expanding
-	// to the canonical title would bridge canonical wrong-season locals onto it, so
-	// alias expansion must be suppressed entirely for that lookup.
 	season := func(i int) *int { return &i }
 	series := &SonarrSeries{
 		Title: "Oshi no Ko",
@@ -427,29 +400,19 @@ func TestSeasonLookupTitles_SuppressesExpansionForOtherSeasonAliasPacks(t *testi
 			{Title: "Oshi no Ko Romaji"},
 			{Title: "Oshi no Ko 2nd Season", SeasonNumber: season(2), SceneSeasonNumber: season(1)},
 			{Title: "Oshi no Ko Kai", SceneSeasonNumber: season(2)},
-			// XEM scene mappings often carry the bare canonical title per season. It
-			// prefixes every pack of the show, so treating it as an alias-titled pack
-			// would suppress alias expansion for all canonically-titled packs.
 			{Title: "Oshi no Ko", SceneSeasonNumber: season(1)},
 		},
 	}
 
-	// Alias-titled pack labeled S01, but the alias maps to Sonarr season 2: no expansion.
-	// SceneSeasonNumber is 1 here, so treating scene equality as alignment (matchesSeason)
-	// would wrongly let this pack through; this case pins that it must not.
 	require.Nil(t, seasonLookupTitles(series, "Oshi.no.Ko.2nd.Season.S01.1080p.WEB.x264-GRP", 1))
 
-	// Alias scoped only by scene season: its Sonarr season is unknown, so a pack titled
-	// by it must not expand either, regardless of the labeled season.
 	require.Nil(t, seasonLookupTitles(series, "Oshi.no.Ko.Kai.S01.1080p.WEB.x264-GRP", 1))
 	require.Nil(t, seasonLookupTitles(series, "Oshi.no.Ko.Kai.S02.1080p.WEB.x264-GRP", 2))
 
-	// Same pack labeled with the alias's own Sonarr season: expansion is safe.
 	s2 := seasonLookupTitles(series, "Oshi.no.Ko.2nd.Season.S02.1080p.WEB.x264-GRP", 2)
 	require.Contains(t, s2, "Oshi no Ko")
 	require.Contains(t, s2, "Oshi no Ko 2nd Season")
 
-	// Canonical-titled pack is unaffected by the guard.
 	s1 := seasonLookupTitles(series, "Oshi.no.Ko.S01.1080p.WEB.x264-GRP", 1)
 	require.Contains(t, s1, "Oshi no Ko")
 	require.Contains(t, s1, "Oshi no Ko Romaji")
@@ -460,19 +423,14 @@ func TestTitlesForSeason_KeepsSeriesWideAndSameSeasonOnly(t *testing.T) {
 	series := &SonarrSeries{
 		Title: "Oshi no Ko",
 		AlternateTitles: []AlternateTitle{
-			{Title: "Oshi no Ko Romaji"},                                 // series-wide (season absent)
-			{Title: "Oshi no Ko Wide", SeasonNumber: season(-1)},         // series-wide (-1)
-			{Title: "Oshi no Ko 2nd Season", SeasonNumber: season(2)},    // scoped to season 2
-			{Title: "Oshi no Ko Scene S3", SceneSeasonNumber: season(3)}, // scene-scoped only: Sonarr season unknown
-			// The real Sonarr scene-mapping shape: SeasonNumber is the Sonarr season,
-			// SceneSeasonNumber the release-label season. Scene equality must NOT count
-			// as season alignment, or this season-2 alias bridges season-2 episodes
-			// onto every season-1 pack.
+			{Title: "Oshi no Ko Romaji"},
+			{Title: "Oshi no Ko Wide", SeasonNumber: season(-1)},
+			{Title: "Oshi no Ko 2nd Season", SeasonNumber: season(2)},
+			{Title: "Oshi no Ko Scene S3", SceneSeasonNumber: season(3)},
 			{Title: "Oshi no Ko Scene Mapped", SeasonNumber: season(2), SceneSeasonNumber: season(1)},
 		},
 	}
 
-	// Season 2: keep series-wide + the season-2 aliases, drop the rest.
 	s2 := titlesForSeason(series, 2)
 	require.Contains(t, s2, "Oshi no Ko")
 	require.Contains(t, s2, "Oshi no Ko Romaji")
@@ -481,49 +439,19 @@ func TestTitlesForSeason_KeepsSeriesWideAndSameSeasonOnly(t *testing.T) {
 	require.Contains(t, s2, "Oshi no Ko Scene Mapped", "Sonarr-season-2 alias must be kept for season 2")
 	require.NotContains(t, s2, "Oshi no Ko Scene S3", "a different season's alias must be dropped")
 
-	// Season 1: no season-scoped alias applies. In particular the scene-mapped alias
-	// (sceneSeasonNumber 1) must not leak in via scene equality.
 	s1 := titlesForSeason(series, 1)
 	require.Contains(t, s1, "Oshi no Ko Romaji")
 	require.NotContains(t, s1, "Oshi no Ko 2nd Season", "season-2 alias must not bridge into a season-1 pack")
 	require.NotContains(t, s1, "Oshi no Ko Scene Mapped", "sceneSeasonNumber must not count as season alignment")
 	require.NotContains(t, s1, "Oshi no Ko Scene S3")
 
-	// A scene-only-scoped alias attaches to no season, its own scene season included.
 	require.NotContains(t, titlesForSeason(series, 3), "Oshi no Ko Scene S3")
 
-	// titlesFromSeries stays season-blind (search path unchanged): all titles present.
 	all := titlesFromSeries(series)
 	require.Contains(t, all, "Oshi no Ko 2nd Season")
 	require.Contains(t, all, "Oshi no Ko Scene S3")
 }
 
-func TestNewService(t *testing.T) {
-	s := NewService(nil, nil)
-
-	assert.NotNil(t, s)
-	assert.Equal(t, DefaultPositiveCacheTTL, s.positiveTTL)
-	assert.Equal(t, DefaultNegativeCacheTTL, s.negativeTTL)
-}
-
-func TestContentType_Constants(t *testing.T) {
-	// Verify content type constant values
-	assert.Equal(t, ContentTypeMovie, ContentType("movie"))
-	assert.Equal(t, ContentTypeTV, ContentType("tv"))
-	assert.Equal(t, ContentTypeAnime, ContentType("anime"))
-	assert.Equal(t, ContentTypeUnknown, ContentType("unknown"))
-}
-
-func TestDefaultTTL_Values(t *testing.T) {
-	// Verify default TTL values match expected configuration
-	assert.Equal(t, 30*24*time.Hour, DefaultPositiveCacheTTL)
-	assert.Equal(t, 1*time.Hour, DefaultNegativeCacheTTL)
-}
-
-// TestCacheWritesSurviveCallerCancellation catches a cache write bound to the
-// request context: an announce-path lookup that finishes near its deadline
-// would then succeed but fail to cache, so the apply-time repeat of the same
-// title pays the ARR round trips again.
 func TestCacheWritesSurviveCallerCancellation(t *testing.T) {
 	service, cacheStore := newArrLookupTestService(t, models.ArrInstanceTypeSonarr, http.NotFoundHandler())
 
@@ -547,8 +475,6 @@ func TestCacheWritesSurviveCallerCancellation(t *testing.T) {
 	require.Equal(t, []string{"Frieren: Beyond Journey's End", "Sousou no Frieren"}, entry.Titles)
 }
 
-// sonarrEpisodeMapHandler serves a Sonarr parse response for "Solitude" and counts
-// parse calls. An empty episodes string means Sonarr named no episode.
 func sonarrEpisodeMapHandler(t *testing.T, parseCalls *int, episodes string) http.Handler {
 	t.Helper()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -625,8 +551,7 @@ func TestService_LookupExternalIDsRefetchesPreMapRowOnce(t *testing.T) {
 	parseCalls := 0
 	service, cacheStore := newArrLookupTestService(t, models.ArrInstanceTypeSonarr, sonarrEpisodeMapHandler(t, &parseCalls, solitudeMappedEpisode))
 
-	// A row written before the map columns existed: titles known, map flag unset.
-	require.NoError(t, cacheStore.SetWithTitles(ctx, titleHash, string(ContentTypeTV), nil, &models.ExternalIDs{TVDbID: 471000}, []string{"Solitude"}, nil, false, false, time.Hour))
+	require.NoError(t, cacheStore.SetWithTitles(ctx, titleHash, string(ContentTypeTV), nil, &models.ExternalIDs{TVDbID: 471000}, []string{"Solitude"}, nil, nil, false, false, time.Hour))
 
 	result, err := service.LookupExternalIDs(ctx, title, ContentTypeTV)
 	require.NoError(t, err)

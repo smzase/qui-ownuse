@@ -71,14 +71,12 @@ func TestMigrationIdempotency(t *testing.T) {
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 
-	// First initialization
 	db1, err := New(dbPath)
 	require.NoError(t, err, "Failed to initialize database first time")
 	var count1 int
 	require.NoError(t, db1.Conn().QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations").Scan(&count1))
 	require.NoError(t, db1.Close())
 
-	// Second initialization should be a no-op for migrations
 	db2, err := New(dbPath)
 	require.NoError(t, err, "Failed to initialize database second time")
 	t.Cleanup(func() {
@@ -132,7 +130,6 @@ func TestConnectionPragmasApplyToEachConnection(t *testing.T) {
 	db := openTestDatabase(t)
 	sqlDB := db.Conn()
 
-	// Set max connections to 4: 1 for writeConn + 2 test connections + 1 buffer
 	sqlDB.SetMaxOpenConns(4)
 	sqlDB.SetMaxIdleConns(3)
 
@@ -152,13 +149,6 @@ func TestConnectionPragmasApplyToEachConnection(t *testing.T) {
 	verifyPragmas(ctx, t, conn2)
 }
 
-// TestConnectionPragmasApplyWithoutNew pins the pragma hook to package init:
-// qui db migrate opens the source database with a bare sql.Open, never New.
-//
-// ponytail: only proves the regression in isolation, with
-// `go test -run TestConnectionPragmasApplyWithoutNew ./internal/database/`.
-// A full-suite run may call New first, which was enough to register the hook
-// under the old lazy path.
 func TestConnectionPragmasApplyWithoutNew(t *testing.T) {
 	sqlDB, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
 	require.NoError(t, err)
@@ -261,6 +251,7 @@ var expectedSchema = map[string][]columnSpec{
 		{Name: "ssh_host_key_encrypted", Type: "TEXT"},
 		{Name: "ssh_tier", Type: "TEXT"},
 		{Name: "ssh_hardlink", Type: "BOOLEAN"},
+		{Name: "public_peer_address", Type: "TEXT"},
 	},
 	"licenses": {
 		{Name: "id", Type: "INTEGER", PrimaryKey: true},
@@ -323,6 +314,8 @@ var expectedSchema = map[string][]columnSpec{
 		{Name: "last_synced_at", Type: "TIMESTAMP"},
 		{Name: "torrent_progress", Type: "REAL"},
 		{Name: "file_count", Type: "INTEGER"},
+		{Name: "maindata_print", Type: "BIGINT"},
+		{Name: "print_synced_at", Type: "TIMESTAMP"},
 	},
 	"automations": {
 		{Name: "id", Type: "INTEGER", PrimaryKey: true},
@@ -410,8 +403,6 @@ var (
 	buildTestTemplateOnce = sync.OnceValue(func() error { return buildTestTemplate(testTemplatePath) })
 )
 
-// TestMain holds the migrated template that openTestDatabase copies. The
-// package cannot use testdb, which imports it.
 func TestMain(m *testing.M) {
 	dir, err := os.MkdirTemp("", "qui-database-test-")
 	if err != nil {
@@ -424,9 +415,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// openTestDatabase opens a copy of a migrated template, so only the first call
-// in the package runs every migration. A test of the migrations or of a fresh
-// open calls New itself.
 func openTestDatabase(t *testing.T) *DB {
 	t.Helper()
 	require.NoError(t, buildTestTemplateOnce())
@@ -576,41 +564,33 @@ func TestCleanupUnusedStrings(t *testing.T) {
 	db := openTestDatabase(t)
 	conn := db.Conn()
 
-	// Get initial count of strings
 	var initialCount int
 	require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM string_pool").Scan(&initialCount))
 
-	// Insert some test strings into string_pool
 	var id1, id2, id3 int64
 	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "referenced_string").Scan(&id1))
 	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "orphaned_string").Scan(&id2))
 	require.NoError(t, conn.QueryRowContext(ctx, "INSERT INTO string_pool (value) VALUES (?) RETURNING id", "another_orphaned").Scan(&id3))
 
-	// Reference id1 in instances table (create a minimal instance)
 	_, err := conn.ExecContext(ctx, "INSERT INTO instances (name_id, host_id, username_id, password_encrypted) VALUES (?, ?, ?, ?)", id1, id1, id1, "dummy_password")
 	require.NoError(t, err)
 
-	// Verify 3 more strings exist
 	var count int
 	require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM string_pool").Scan(&count))
 	require.Equal(t, initialCount+3, count)
 
-	// Run cleanup
 	deleted, err := db.CleanupUnusedStrings(ctx)
 	require.NoError(t, err)
-	require.Positive(t, deleted) // Should delete some orphaned strings
+	require.Positive(t, deleted)
 
-	// Verify our referenced string still exists
 	var exists bool
 	require.NoError(t, conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM string_pool WHERE id = ?)", id1).Scan(&exists))
 	require.True(t, exists)
 
-	// Run cleanup again - should delete nothing since temp table was properly dropped
 	deleted2, err := db.CleanupUnusedStrings(ctx)
 	require.NoError(t, err)
 	require.Equal(t, int64(0), deleted2)
 
-	// Verify our referenced string still exists
 	require.NoError(t, conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM string_pool WHERE id = ?)", id1).Scan(&exists))
 	require.True(t, exists)
 }
@@ -661,15 +641,6 @@ func TestCleanupUnusedStrings_BasicAuthStringRefs(t *testing.T) {
 	require.False(t, exists, "orphan string should be cleaned up")
 }
 
-// TestStringPoolFKColumnsAreIndexed guards the string_pool GC stall fixed in migration 078
-// (discussion #2048). Every column that references string_pool via ON DELETE RESTRICT must:
-//  1. have a leading index, or FK enforcement full-scans it once per deleted string during
-//     CleanupUnusedStrings and eventually exceeds its deadline; and
-//  2. be collected by referencedStringsInsertQuery, or the GC would try to delete strings the
-//     column still references and fail the RESTRICT check.
-//
-// The check is schema-driven (PRAGMA foreign_key_list), so any future table that adds a
-// string_pool FK is covered automatically without touching this test.
 func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
@@ -690,8 +661,6 @@ func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 	type fkCol struct{ table, column string }
 	var fkCols []fkCol
 	for _, table := range tables {
-		// Table names come from sqlite_master (trusted schema), so interpolation is safe;
-		// PRAGMA foreign_key_list does not accept bound parameters.
 		fkRows, err := conn.QueryContext(ctx, fmt.Sprintf("PRAGMA foreign_key_list(%q)", table))
 		require.NoError(t, err)
 		for fkRows.Next() {
@@ -712,9 +681,6 @@ func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 	require.NotEmpty(t, fkCols, "expected to discover string_pool foreign-key columns")
 
 	for _, fc := range fkCols {
-		// (1) FK enforcement during DELETE probes `WHERE col = ?`; this must resolve via an
-		// index (SEARCH), not a full table scan (SCAN). Verified against the freshly migrated
-		// (empty) schema: the planner picks SEARCH purely on index availability here.
 		planRows, err := conn.QueryContext(ctx, fmt.Sprintf("EXPLAIN QUERY PLAN SELECT 1 FROM %q WHERE %q = 1", fc.table, fc.column))
 		require.NoError(t, err)
 		var plan strings.Builder
@@ -733,8 +699,6 @@ func TestStringPoolFKColumnsAreIndexed(t *testing.T) {
 				"full-scan it during string_pool GC. Add an index (see migration 078). Plan:\n%s",
 			fc.table, fc.column, plan.String())
 
-		// (2) The GC must actually collect this reference, or it will try to delete strings the
-		// column still points at and fail the RESTRICT check.
 		require.Containsf(t, referencedStringsInsertQuery,
 			fmt.Sprintf("SELECT %s AS string_id FROM %s", fc.column, fc.table),
 			"%s.%s references string_pool but is not collected by referencedStringsInsertQuery; "+
@@ -801,128 +765,99 @@ func TestTempTableNameParsingWithoutSpaceBeforeColumns(t *testing.T) {
 	require.Equal(t, "current_hashes", createName)
 }
 
-// TestTransactionCommitSuccessMutexRelease tests that the writer mutex is properly released
-// after a successful commit.
 func TestTransactionCommitSuccessMutexRelease(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
 	db := openTestDatabase(t)
 
-	// Start a write transaction
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, tx)
 
-	// Perform a simple write operation
 	_, err = tx.ExecContext(ctx, "INSERT INTO string_pool (value) VALUES (?)", "test_string")
 	require.NoError(t, err)
 
-	// Commit should succeed and release the mutex
 	err = tx.Commit()
 	require.NoError(t, err)
 
-	// Should be able to start another write transaction immediately (mutex was released)
 	tx2, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, tx2)
 
-	// Clean up
 	require.NoError(t, tx2.Rollback())
 }
 
-// TestTransactionRollbackReleasesMutex tests that Rollback() always releases the mutex,
-// even after a failed commit attempt.
 func TestTransactionRollbackReleasesMutex(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
 	db := openTestDatabase(t)
 
-	// Start a write transaction
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, tx)
 
-	// Do some work
 	_, err = tx.ExecContext(ctx, "INSERT INTO string_pool (value) VALUES (?)", "test_string")
 	require.NoError(t, err)
 
-	// Rollback instead of commit
 	err = tx.Rollback()
 	require.NoError(t, err)
 
-	// Should be able to start another write transaction immediately (mutex was released)
 	tx2, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err, "Should be able to start new transaction after rollback")
 	require.NotNil(t, tx2)
 	require.NoError(t, tx2.Rollback())
 }
 
-// TestTransactionDoubleRollbackSafe tests that calling Rollback() twice doesn't panic
-// or cause mutex issues (sync.Once protects the unlock).
 func TestTransactionDoubleRollbackSafe(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
 	db := openTestDatabase(t)
 
-	// Start a write transaction
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 
-	// Rollback twice - second call should be safe (returns ErrTxDone, but no panic)
 	err = tx.Rollback()
 	require.NoError(t, err)
 
 	err = tx.Rollback()
-	require.Error(t, err) // Expected: sql.ErrTxDone
+	require.Error(t, err)
 
-	// Mutex should still be released, can start new transaction
 	tx2, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NoError(t, tx2.Rollback())
 }
 
-// TestTransactionCommitThenRollbackSafe tests that calling Rollback() after successful
-// Commit() doesn't cause mutex issues (sync.Once protects the unlock).
 func TestTransactionCommitThenRollbackSafe(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
 	db := openTestDatabase(t)
 
-	// Start a write transaction
 	tx, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 
-	// Insert something
 	_, err = tx.ExecContext(ctx, "INSERT INTO string_pool (value) VALUES (?)", "test_string")
 	require.NoError(t, err)
 
-	// Commit successfully
 	err = tx.Commit()
 	require.NoError(t, err)
 
-	// Call Rollback after commit (like a deferred rollback pattern) - should be safe
 	err = tx.Rollback()
-	require.Error(t, err) // Expected: sql.ErrTxDone
+	require.Error(t, err)
 
-	// Mutex should still be released, can start new transaction
 	tx2, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NoError(t, tx2.Rollback())
 }
 
-// TestTransactionSerialization tests that write transactions are properly serialized
-// and that the mutex prevents concurrent write transactions.
 func TestTransactionSerialization(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
 	db := openTestDatabase(t)
 
-	// Channel to coordinate the test
 	started := make(chan bool, 1)
 	release := make(chan struct{})
 	committed := make(chan bool, 1)
 
-	// Start first transaction in a goroutine
 	go func() {
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -931,18 +866,15 @@ func TestTransactionSerialization(t *testing.T) {
 		}
 		defer func() { _ = tx.Rollback() }()
 
-		// Signal that we started, then hold the transaction open
 		started <- true
 		<-release
 
-		// Insert something
 		_, err = tx.ExecContext(ctx, "INSERT INTO string_pool (value) VALUES (?)", "serialization_test")
 		if err != nil {
 			t.Errorf("Failed to insert in first transaction: %v", err)
 			return
 		}
 
-		// Commit
 		err = tx.Commit()
 		if err != nil {
 			t.Errorf("Failed to commit first transaction: %v", err)
@@ -952,22 +884,18 @@ func TestTransactionSerialization(t *testing.T) {
 		committed <- true
 	}()
 
-	// Wait for first transaction to start
 	select {
 	case <-started:
-		// Good, first transaction started
 	case <-time.After(1 * time.Second):
 		t.Fatal("First transaction didn't start")
 	}
 
-	// A second transaction cannot begin while the first is open
 	waitCtx, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	_, err := db.BeginTx(waitCtx, nil)
 	cancel()
 	require.ErrorIs(t, err, context.DeadlineExceeded, "Second transaction should wait while the first is open")
 	close(release)
 
-	// It begins after the first commits
 	tx2, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, tx2)
@@ -976,53 +904,40 @@ func TestTransactionSerialization(t *testing.T) {
 	require.NoError(t, tx2.QueryRowContext(ctx, "SELECT COUNT(*) FROM string_pool WHERE value = ?", "serialization_test").Scan(&count))
 	require.Equal(t, 1, count, "Second transaction should have been blocked until the first committed")
 
-	// Clean up
 	require.NoError(t, tx2.Rollback())
 
-	// Wait for first transaction to complete
 	select {
 	case <-committed:
-		// Good
 	case <-time.After(1 * time.Second):
 		t.Fatal("First transaction didn't commit")
 	}
 }
 
-// TestReadOnlyTransactionConcurrency tests that read-only transactions can run concurrently
-// with write transactions (due to WAL mode).
 func TestReadOnlyTransactionConcurrency(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	ctx := t.Context()
 	db := openTestDatabase(t)
 
-	// Start a write transaction
 	txWrite, err := db.BeginTx(ctx, nil)
 	require.NoError(t, err)
 	require.NotNil(t, txWrite)
 
-	// Insert something in the write transaction
 	_, err = txWrite.ExecContext(ctx, "INSERT INTO string_pool (value) VALUES (?)", "concurrency_test")
 	require.NoError(t, err)
 
-	// Start a read-only transaction while write transaction is active
 	txRead, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	require.NoError(t, err)
 	require.NotNil(t, txRead)
 
-	// Read transaction should be able to query (may or may not see the uncommitted write)
 	var count int
 	err = txRead.QueryRowContext(ctx, "SELECT COUNT(*) FROM string_pool").Scan(&count)
 	require.NoError(t, err)
-	// Count could be anything depending on isolation level
 
-	// Commit the read transaction
 	require.NoError(t, txRead.Rollback())
 
-	// Commit the write transaction
 	require.NoError(t, txWrite.Commit())
 }
 
-// regression: #3738
 func TestSQLiteReaderPoolSizeFollowsCPUsWithinBounds(t *testing.T) {
 	for _, tc := range []struct{ procs, want int }{{2, 8}, {12, 12}, {32, 16}} {
 		prev := runtime.GOMAXPROCS(tc.procs)
@@ -1032,9 +947,6 @@ func TestSQLiteReaderPoolSizeFollowsCPUsWithinBounds(t *testing.T) {
 	}
 }
 
-// A burst of reads larger than the read pool waits for a free connection
-// instead of opening one connection per read.
-// regression: #3738
 func TestReaderPoolCapsOpenConnections(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	db := openTestDatabase(t)
@@ -1081,10 +993,6 @@ func TestReaderPoolCapsOpenConnections(t *testing.T) {
 	require.LessOrEqual(t, db.readerPool.Stats().OpenConnections, limit)
 }
 
-// A read-only transaction runs a query that has no prepared statement yet on its
-// own connection. It must not wait for a second read connection: with every
-// connection held by such a transaction, that wait would last until the deadline.
-// regression: #3738
 func TestReadOnlyTransactionsFillingPoolRunUnpreparedQueries(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	db := openTestDatabase(t)
@@ -1124,8 +1032,6 @@ func TestReadOnlyTransactionsFillingPoolRunUnpreparedQueries(t *testing.T) {
 	}
 }
 
-// Concurrent misses on one query must converge on a single cached statement;
-// the losers close theirs instead of leaking a driver-side prepared statement.
 func TestGetStmtConcurrentMissSharesOneStatement(t *testing.T) {
 	db := openTestDatabase(t)
 	ctx := t.Context()
@@ -1151,8 +1057,6 @@ func TestGetStmtConcurrentMissSharesOneStatement(t *testing.T) {
 	}
 }
 
-// A writer queued behind the write lock returns when its context ends instead of
-// waiting for the lock holder (#2817).
 func TestWriterLockWaitHonorsContext(t *testing.T) {
 	log.Logger = log.Output(io.Discard)
 	dbPath := filepath.Join(t.TempDir(), "test.db")
@@ -1168,7 +1072,6 @@ func TestWriterLockWaitHonorsContext(t *testing.T) {
 	_, err = holder.ExecContext(t.Context(), "BEGIN EXCLUSIVE")
 	require.NoError(t, err)
 
-	// This writer takes the write lock and then waits in busy_timeout on the exclusive lock.
 	blockerDone := make(chan error, 1)
 	go func() {
 		_, err := db.ExecContext(t.Context(), "INSERT INTO string_pool (value) VALUES (?)", "blocker")
@@ -1216,4 +1119,35 @@ func TestWriterLockWaitHonorsContext(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, holder.Close())
 	require.NoError(t, <-blockerDone)
+}
+
+func TestNewStartsWhileAnotherConnectionReadsTheWAL(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	db, err := New(dbPath)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+
+	other, err := sql.Open("sqlite", dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, other.Close()) })
+	holder, err := other.Conn(t.Context())
+	require.NoError(t, err)
+	for _, stmt := range []string{
+		"PRAGMA wal_autocheckpoint = 0",
+		"INSERT INTO string_pool (value) VALUES ('held')",
+		"BEGIN",
+	} {
+		_, err = holder.ExecContext(t.Context(), stmt)
+		require.NoError(t, err)
+	}
+	var held int
+	require.NoError(t, holder.QueryRowContext(t.Context(), "SELECT count(*) FROM string_pool").Scan(&held))
+
+	db, err = New(dbPath)
+	require.NoError(t, err)
+
+	_, err = holder.ExecContext(t.Context(), "ROLLBACK")
+	require.NoError(t, err)
+	require.NoError(t, holder.Close())
+	require.NoError(t, db.Close())
 }

@@ -4,6 +4,7 @@
 package crossseed
 
 import (
+	"cmp"
 	"testing"
 
 	"github.com/autobrr/rls"
@@ -12,8 +13,6 @@ import (
 	"github.com/autobrr/qui/pkg/stringutils"
 )
 
-// strictCompare is the strict compare of two releases without raw names or
-// Sonarr alternate titles.
 func (m matcher) strictCompare(source, candidate *rls.Release, findIndividualEpisodes bool) releaseComparison {
 	return m.compareReleases(namedRelease{release: source}, namedRelease{release: candidate}, nil, nil, findIndividualEpisodes, true)
 }
@@ -69,7 +68,6 @@ func TestReleasesMatch_NonTVRequiresCompatibleType(t *testing.T) {
 func TestReleasesMatch_ArtistMustMatch(t *testing.T) {
 	s := matcher{stringNormalizer: stringutils.NewDefaultNormalizer()}
 
-	// Different artists with same title should NOT match (regression test for 0day scene)
 	adamBeyer := rls.Release{
 		Type:   rls.Music,
 		Artist: "Adam Beyer",
@@ -112,7 +110,6 @@ func TestReleasesMatch_ArtistMustMatch(t *testing.T) {
 func TestReleasesMatch_DateBasedReleasesRequireExactDate(t *testing.T) {
 	s := matcher{stringNormalizer: stringutils.NewDefaultNormalizer()}
 
-	// Same year but different month/day should NOT match (0day scene releases)
 	oct4 := rls.Release{
 		Type:   rls.Music,
 		Artist: "Artist",
@@ -143,7 +140,6 @@ func TestReleasesMatch_DateBasedReleasesRequireExactDate(t *testing.T) {
 		Group:  "GROUP",
 	}
 
-	// Release with only year (no month/day) - e.g. albums
 	yearOnly := rls.Release{
 		Type:   rls.Music,
 		Artist: "Artist",
@@ -157,7 +153,6 @@ func TestReleasesMatch_DateBasedReleasesRequireExactDate(t *testing.T) {
 	require.True(t, s.strictCompare(&oct4, &sameDate, false).matched(),
 		"same year/month/day should match")
 
-	// Year-only releases should still be allowed to match each other
 	anotherYearOnly := rls.Release{
 		Type:   rls.Music,
 		Artist: "Artist",
@@ -360,14 +355,11 @@ func TestReleasesMatch_PunctuationVariations(t *testing.T) {
 func TestReleasesMatch_TVTitleMustNotUseSubstringMatching(t *testing.T) {
 	s := matcher{stringNormalizer: stringutils.NewDefaultNormalizer()}
 
-	// Regression: different shows that share a common prefix should not match.
-	// Example: "FBI" vs "FBI Most Wanted".
 	fbi := rls.ParseString("FBI.S03.720p.AMZN.WEB-DL.DDP5.1.H.264-NTb")
 	fbiMostWanted := rls.ParseString("FBI.Most.Wanted.S03.720p.AMZN.WEB-DL.DDP5.1.H.264-NTb")
 	require.False(t, s.strictCompare(&fbi, &fbiMostWanted, false).matched())
 	require.False(t, s.strictCompare(&fbiMostWanted, &fbi, false).matched(), "match should be symmetric")
 
-	// Another common case: main series vs spinoff where the spinoff embeds the parent title.
 	sao := rls.ParseString("Sword.Art.Online.S01.1080p.BluRay.REMUX.AVC.Dual-Audio.FLAC.2.0-NAN0")
 	ggo := rls.ParseString("Sword.Art.Online.Alternative.Gun.Gale.Online.S01.1080p.BluRay.REMUX.AVC.Dual-Audio.FLAC.2.0-NAN0")
 	require.False(t, s.strictCompare(&sao, &ggo, false).matched())
@@ -394,7 +386,7 @@ func TestReleasesMatch_AKAVariants(t *testing.T) {
 			candidate: rls.Release{
 				Type:   rls.Series,
 				Title:  "Black Gear, Maze Patrol",
-				Alt:    "Kuro Gear no Meiro Tansaku",
+				Alt:    []string{"Kuro Gear no Meiro Tansaku"},
 				Series: 2,
 				Source: "WEB-DL",
 			},
@@ -427,7 +419,7 @@ func TestReleasesMatch_AKAVariants(t *testing.T) {
 			candidate: rls.Release{
 				Type:   rls.Series,
 				Title:  "Kuro Gear Outer Ring",
-				Alt:    "Kuro Gear Outer Ring",
+				Alt:    []string{"Kuro Gear Outer Ring"},
 				Series: 1,
 			},
 			expectedMatch:  false,
@@ -459,14 +451,13 @@ func TestReleasesMatch_AKAVariants(t *testing.T) {
 	}
 }
 
-// rls ends a title at a slash, so "Fate/strange Fake" parsed as only "Fate" and
-// an exact-size cross-seed of the same release was rejected as a title mismatch.
 func TestReleasesMatch_SlashInTitleReadsAsSeparator(t *testing.T) {
 	tests := []struct {
 		name       string
 		sourceName string
 		candidate  string
 		wantMatch  bool
+		wantReason string
 	}{
 		{
 			name:       "forward slash in candidate title",
@@ -485,6 +476,7 @@ func TestReleasesMatch_SlashInTitleReadsAsSeparator(t *testing.T) {
 			sourceName: "Whitesnake-Back.In.Black-1980-FLAC",
 			candidate:  "AC/DC - Back In Black 1980 FLAC",
 			wantMatch:  false,
+			wantReason: "artist mismatch",
 		},
 		{
 			name:       "slash does not join unrelated shows",
@@ -508,18 +500,16 @@ func TestReleasesMatch_SlashInTitleReadsAsSeparator(t *testing.T) {
 				return
 			}
 			require.False(t, match)
-			require.Equal(t, "title mismatch", reason)
+			require.Equal(t, cmp.Or(tt.wantReason, "title mismatch"), reason)
 		})
 	}
 }
 
-// A season pack named "Title III" with S03 files is the release a tracker lists
-// as "Title S03", so the title without the season numeral must match.
 func TestReleasesMatch_SeasonNumeral(t *testing.T) {
 	tests := []struct {
 		name          string
 		sourceName    string
-		sourceSeason  int // season read from the files, which the name lacks
+		sourceSeason  int
 		candidateName string
 		wantReason    string
 	}{
@@ -682,10 +672,7 @@ func TestRawAKATitleParts(t *testing.T) {
 	}
 }
 
-// A matcher built without a release cache must read the same titles as one
-// built with a cache. Before the fallback, a bare matcher parsed every name to
-// an empty release and lost the slash title (ADR 0008).
-func TestNormalizedReleaseTitles_NoReleaseCacheReadsLikeCache(t *testing.T) {
+func TestAppendNormalizedReleaseTitles_NoReleaseCacheReadsLikeCache(t *testing.T) {
 	for _, name := range []string{
 		"Fate/strange Fake S01 1080p BluRay Dual-Audio Opus 2.0 x265-Headpatter",
 		"Kaiju Squad 100 AKA Kaiju Squad 100 III S03 1080p BluRay Dual-Audio FLAC 2.0 x265-GRP",
@@ -695,9 +682,9 @@ func TestNormalizedReleaseTitles_NoReleaseCacheReadsLikeCache(t *testing.T) {
 			bare := matcher{}
 			cached := matcher{releaseCache: NewReleaseCache()}
 
-			want := cached.normalizedReleaseTitles(&release, name)
+			want := cached.appendNormalizedReleaseTitles(nil, &release, name)
 			require.Greater(t, len(want), 1, "the name must yield more than its main title")
-			require.Equal(t, want, bare.normalizedReleaseTitles(&release, name))
+			require.Equal(t, want, bare.appendNormalizedReleaseTitles(nil, &release, name))
 		})
 	}
 }

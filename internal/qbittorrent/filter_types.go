@@ -3,7 +3,6 @@
 
 package qbittorrent
 
-// FilterOptions represents the filter options from the frontend
 type FilterOptions struct {
 	Hashes            []string `json:"hashes"`
 	Status            []string `json:"status"`
@@ -15,11 +14,8 @@ type FilterOptions struct {
 	Trackers          []string `json:"trackers"`
 	ExcludeTrackers   []string `json:"excludeTrackers"`
 	Expr              string   `json:"expr"`
-
-	HideTrackerPasskeys bool `json:"-"`
 }
 
-// IsEmpty reports whether no filter is set.
 func (f FilterOptions) IsEmpty() bool {
 	return len(f.Hashes) == 0 &&
 		len(f.Status) == 0 &&

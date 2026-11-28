@@ -42,7 +42,6 @@ function fixture(t, locale) {
   }
 }
 
-// English pluralizes with _one/_other; every locale-specific rule keys off that pair.
 const english = { items_one: "{{count}} item", items_other: "{{count}} items" }
 
 for (const locale of allLocales) {
@@ -65,8 +64,6 @@ for (const locale of allLocales) {
     ]) {
       assert.ok(result.stdout.includes(message), result.stdout)
     }
-    // Every locale gets untranslated reporting, uk included: before the checkers were merged, uk
-    // was the one locale with 116 English-identical values and no warning for any of them.
     assert.match(result.stdout, /Untranslated \(kept intentionally[^\]]*\)] 1 warning/)
   })
 
@@ -122,10 +119,6 @@ for (const locale of allLocales) {
     assert.ok(f.run(locale).stdout.includes(`${locale} locale file missing`))
   })
 }
-
-// --- plural categories -------------------------------------------------------
-// Configured per locale, never from CLDR: i18next resolves a category a locale lacks against
-// English, and the categories that are actually reachable are narrower than CLDR lists.
 
 for (const locale of ["fr", "de", "it", "pt-BR", "ca", "cs", "uk"]) {
   test(`${locale}: _one is required`, (t) => {
@@ -209,8 +202,6 @@ for (const locale of ["cs", "uk"]) {
   })
 }
 
-// An unsuffixed key is i18next's last-resort in-language lookup: it answers every category the
-// locale omits, so a base carrying one needs no _few or _many.
 const englishWithCatchAll = { items: "{{count}} item", ...english }
 
 for (const locale of ["cs", "uk"]) {
@@ -275,8 +266,6 @@ for (const locale of ["fr", "zh-CN"]) {
   })
 }
 
-// --- Chinese-only checks -----------------------------------------------------
-
 for (const locale of ["zh-CN", "zh-TW"]) {
   test(`${locale}: half-width punctuation is a warning`, (t) => {
     const f = fixture(t, locale)
@@ -306,8 +295,6 @@ test("punctuation and length are not checked outside the Chinese locales", (t) =
   assert.doesNotMatch(result.stdout, /\[Punctuation]|\[Text Length]/)
 })
 
-// --- invocation --------------------------------------------------------------
-
 test("rejects unsupported locales", () => {
   for (const argument of ["en", "xx", "../en"]) {
     const result = spawnSync(process.execPath, [fileURLToPath(checker), argument], { encoding: "utf8", timeout: 10_000 })
@@ -333,7 +320,6 @@ test("without an argument every configured locale is checked in one process", (t
     assert.ok(passing.stdout.includes(`${locale} translation coverage: all checks passed.`), `no report for ${locale}`)
   }
 
-  // One bad locale fails the whole run, so a single invocation can replace the per-locale ones.
   fs.writeFileSync(path.join(f.localeRoot, "..", "ca", "common.json"), JSON.stringify({ extra: "Unexpected" }))
   const failing = f.run()
   assert.equal(failing.status, 1, failing.stdout)

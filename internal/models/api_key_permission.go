@@ -9,12 +9,8 @@ import (
 	"slices"
 )
 
-// PermissionArea is a part of the qui API that an API key Permission covers.
 type PermissionArea string
 
-// PermissionLevel is what a Permission lets a key do in its area. Write
-// includes read and run. Run does not include read, because settings hold
-// credentials.
 type PermissionLevel string
 
 const (
@@ -46,16 +42,16 @@ type Permission struct {
 	Level PermissionLevel `json:"level"`
 }
 
-type permissionAreaInfo struct {
-	area   PermissionArea
-	label  string
-	levels []PermissionLevel
+type PermissionAreaInfo struct {
+	Area   PermissionArea
+	Label  string
+	Levels []PermissionLevel
 }
 
 var (
 	readWrite       = []PermissionLevel{LevelRead, LevelWrite}
 	readRunWrite    = []PermissionLevel{LevelRead, LevelRun, LevelWrite}
-	permissionAreas = []permissionAreaInfo{
+	PermissionAreas = []PermissionAreaInfo{
 		{AreaInstances, "Instances", readWrite},
 		{AreaTorrents, "Torrents", readWrite},
 		{AreaCrossSeed, "Cross-seed", readRunWrite},
@@ -74,41 +70,36 @@ var (
 	}
 )
 
-func lookupPermissionArea(area PermissionArea) (permissionAreaInfo, bool) {
-	i := slices.IndexFunc(permissionAreas, func(a permissionAreaInfo) bool { return a.area == area })
+func lookupPermissionArea(area PermissionArea) (PermissionAreaInfo, bool) {
+	i := slices.IndexFunc(PermissionAreas, func(a PermissionAreaInfo) bool { return a.Area == area })
 	if i < 0 {
-		return permissionAreaInfo{}, false
+		return PermissionAreaInfo{}, false
 	}
-	return permissionAreas[i], true
+	return PermissionAreas[i], true
 }
 
-// String names the Permission as a user reads it, for example "Torrents: write".
 func (p Permission) String() string {
 	label := string(p.Area)
 	if info, ok := lookupPermissionArea(p.Area); ok {
-		label = info.label
+		label = info.Label
 	}
 	return label + ": " + string(p.Level)
 }
 
-// AllPermissions returns the list that grants every route a key can reach: the
-// highest level of each area. Existing keys got this list on upgrade.
 func AllPermissions() []Permission {
-	perms := make([]Permission, 0, len(permissionAreas)+1)
-	for _, info := range permissionAreas {
-		if slices.Contains(info.levels, LevelWrite) {
-			perms = append(perms, Permission{info.area, LevelWrite})
+	perms := make([]Permission, 0, len(PermissionAreas)+1)
+	for _, info := range PermissionAreas {
+		if slices.Contains(info.Levels, LevelWrite) {
+			perms = append(perms, Permission{info.Area, LevelWrite})
 			continue
 		}
-		for _, level := range info.levels {
-			perms = append(perms, Permission{info.area, level})
+		for _, level := range info.Levels {
+			perms = append(perms, Permission{info.Area, level})
 		}
 	}
 	return perms
 }
 
-// ValidatePermissions refuses an empty list, an unknown area, and a level that
-// the area does not allow.
 func ValidatePermissions(perms []Permission) error {
 	if len(perms) == 0 {
 		return errors.New("API key needs at least one permission")
@@ -118,22 +109,19 @@ func ValidatePermissions(perms []Permission) error {
 		if !ok {
 			return fmt.Errorf("unknown permission area %q", p.Area)
 		}
-		if !slices.Contains(info.levels, p.Level) {
+		if !slices.Contains(info.Levels, p.Level) {
 			return fmt.Errorf("permission area %q does not allow level %q", p.Area, p.Level)
 		}
 	}
 	return nil
 }
 
-// Allows reports whether the key holds level in area. Write includes read and run.
 func (k *APIKey) Allows(area PermissionArea, level PermissionLevel) bool {
 	return slices.ContainsFunc(k.Permissions, func(p Permission) bool {
 		return p.Area == area && (p.Level == level || p.Level == LevelWrite)
 	})
 }
 
-// ReachesInstance reports whether the Instance limit of the key holds the
-// instance. A key with no Instance limit reaches every instance.
 func (k *APIKey) ReachesInstance(instanceID int) bool {
 	return len(k.InstanceIDs) == 0 || slices.Contains(k.InstanceIDs, instanceID)
 }

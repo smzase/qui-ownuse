@@ -3,20 +3,20 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// All themes are free in this fork — no license checks or API calls.
-// These hooks are kept as no-ops for backward compatibility with any code
-// that still imports them.
+const setupAt: string | undefined = undefined
 
 export const usePremiumAccess = () => ({
-  data: { hasPremiumAccess: true },
+  data: { hasPremiumAccess: true, isSupporter: false, setupAt },
   isLoading: false,
   isError: false,
   error: null,
-  refetch: () => Promise.resolve({ hasPremiumAccess: true }),
+  refetch: () => Promise.resolve({ hasPremiumAccess: true, isSupporter: false }),
 })
 
 export const useHasPremiumAccess = () => ({
   hasPremiumAccess: true,
+  isSupporter: false,
+  setupAt,
   isLoading: false,
   isError: false,
 })

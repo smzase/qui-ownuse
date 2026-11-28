@@ -20,7 +20,6 @@ import (
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/pkg/hardlinktree"
 	"github.com/autobrr/qui/pkg/pathutil"
-	"github.com/autobrr/qui/pkg/stringutils"
 )
 
 type partialPoolFileDescriptor struct {
@@ -36,8 +35,6 @@ type partialPoolV2Leaf struct {
 	root   string
 }
 
-// buildPartialPoolFileDescriptors joins v2 roots to files by exact path and
-// length. File-tree traversal order is never used as an identity signal.
 func buildPartialPoolFileDescriptors(info *metainfo.Info) ([]partialPoolFileDescriptor, error) {
 	if info == nil {
 		return nil, errors.New("torrent info is required")
@@ -46,7 +43,10 @@ func buildPartialPoolFileDescriptors(info *metainfo.Info) ([]partialPoolFileDesc
 	if info.HasV2() && len(info.Files) == 0 {
 		descriptorInfo.Files = info.UpvertedFiles()
 	}
-	files := BuildTorrentFilesFromInfo(stringutils.SanitizeUTF8(info.BestName()), descriptorInfo)
+	files, err := BuildTorrentFilesFromInfo(info.BestName(), descriptorInfo)
+	if err != nil {
+		return nil, err
+	}
 	if len(files) == 0 {
 		return nil, errors.New("torrent has no files")
 	}
@@ -100,8 +100,8 @@ func partialPoolV2Roots(info *metainfo.Info) map[string]partialPoolV2Leaf {
 				if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 					continue
 				}
-				component := pathutil.TorrentPathComponent(stringutils.SanitizeUTF8(name))
-				if component == "" || component == "." || component == ".." || strings.ContainsAny(component, `/\`) {
+				component, err := pathutil.TorrentPathComponent(name)
+				if err != nil || component == "." || component == ".." || strings.ContainsAny(component, `/\`) {
 					continue
 				}
 				walk(child, append(parts, component))
@@ -184,8 +184,6 @@ func buildPartialPoolAdmissionFiles(descriptors []partialPoolFileDescriptor, fil
 	return rows, missingBytes, nil
 }
 
-// partialPoolReplaceableTargets records missing paths immediately before the
-// qBittorrent add so only placeholders created after that point may be replaced.
 func partialPoolReplaceableTargets(rootPath string, descriptors []partialPoolFileDescriptor) map[string]struct{} {
 	replaceable := make(map[string]struct{})
 	member := &models.CrossSeedPartialPoolMember{RootPath: rootPath}
@@ -279,8 +277,6 @@ func partialPoolLocalPath(member *models.CrossSeedPartialPoolMember, file *model
 	return target, nil
 }
 
-// validatePartialPoolPathInsideRoot rejects lexical and symlink/reparse-point
-// escapes for existing and not-yet-created targets.
 func validatePartialPoolPathInsideRoot(root, target string) error {
 	rootAbs, err := filepath.Abs(root)
 	if err != nil {
@@ -308,8 +304,6 @@ func validatePartialPoolPathInsideRoot(root, target string) error {
 	return nil
 }
 
-// Resolve existing ancestors for both root and target, so a missing root uses
-// the same spelling as its target beneath a symlink or Windows short-path alias.
 func resolvePartialPoolPath(fullPath string) (string, error) {
 	existing := fullPath
 	var suffix []string

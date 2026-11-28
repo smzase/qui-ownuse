@@ -20,7 +20,6 @@ import (
 
 const tvmazeBaseURL = "https://api.tvmaze.com"
 
-// ErrShowNotFound is returned when a show lookup yields no results (HTTP 404 or empty response).
 var ErrShowNotFound = errors.New("show not found")
 
 type tvmazeProvider struct {
@@ -44,12 +43,9 @@ type tvmazeEpisode struct {
 	Runtime int `json:"runtime"`
 }
 
-// EpisodesInSeason searches for a show by title and counts episodes in the given season.
 func (p *tvmazeProvider) EpisodesInSeason(ctx context.Context, title string, seasonNumber int) (int, error) {
 	showID, err := p.searchShow(ctx, title)
 	if err != nil {
-		// Only retry with normalized title when the show wasn't found.
-		// For transient errors (rate limits, timeouts, 5xx) return immediately.
 		if !errors.Is(err, ErrShowNotFound) {
 			return 0, fmt.Errorf("tvmaze search failed for %q: %w", title, err)
 		}
@@ -87,8 +83,6 @@ func (p *tvmazeProvider) searchShow(ctx context.Context, title string) (int, err
 }
 
 func (p *tvmazeProvider) countEpisodes(ctx context.Context, showID, seasonNumber int) (int, error) {
-	// /shows/:id/episodes excludes specials by default (unlike /seasons/:id/episodes).
-	// Stream-decode to avoid buffering the full response for shows with many seasons.
 	u := fmt.Sprintf("%s/shows/%d/episodes", tvmazeBaseURL, showID)
 
 	resp, err := p.doGetResponse(ctx, u)
@@ -97,7 +91,6 @@ func (p *tvmazeProvider) countEpisodes(ctx context.Context, showID, seasonNumber
 	}
 	defer resp.Body.Close()
 
-	// Cap reads at 2 MiB to match readBody's limit and fail fast on pathological responses.
 	const maxBody = 2 << 20
 	bounded := io.LimitReader(resp.Body, maxBody)
 
@@ -113,7 +106,6 @@ func (p *tvmazeProvider) countEpisodes(ctx context.Context, showID, seasonNumber
 	return count, nil
 }
 
-// doGetResponse performs a GET request and returns the raw response (caller must close body).
 func (p *tvmazeProvider) doGetResponse(ctx context.Context, rawURL string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -159,16 +151,10 @@ func (p *tvmazeProvider) doGet(ctx context.Context, rawURL string) ([]byte, erro
 	return body, nil
 }
 
-// normalizeTitle strips year suffixes, quality tags, and other noise from torrent titles.
-// titleCleanupPatterns strips parenthesized years, quality tags, and source
-// noise from torrent titles. Bare trailing years (e.g. "Show 2024") are NOT
-// stripped because they are ambiguous -- could be part of the title (e.g.
-// "1923", "Yellowstone 1923"). Parenthesized years like "(2024)" are a clear
-// torrent convention and safe to remove.
 var titleCleanupPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`\s*\(\d{4}\)\s*$`),                            // (2024)
-	regexp.MustCompile(`(?i)\s+(720|1080|2160)p.*$`),                  // quality info
-	regexp.MustCompile(`(?i)\s+(hdtv|webrip|bluray|web-dl|webdl).*$`), // source info
+	regexp.MustCompile(`\s*\(\d{4}\)\s*$`),
+	regexp.MustCompile(`(?i)\s+(720|1080|2160)p.*$`),
+	regexp.MustCompile(`(?i)\s+(hdtv|webrip|bluray|web-dl|webdl).*$`),
 }
 
 func normalizeTitle(title string) string {
@@ -185,12 +171,9 @@ func normalizeTitle(title string) string {
 	return result
 }
 
-// streamCountSeasonEpisodes counts episodes matching the given season number
-// by streaming the JSON array, avoiding full deserialization into memory.
 func streamCountSeasonEpisodes(r io.Reader, seasonNumber int) (int, error) {
 	dec := json.NewDecoder(r)
 
-	// Expect opening bracket.
 	t, err := dec.Token()
 	if err != nil {
 		return 0, fmt.Errorf("expected array start: %w", err)
@@ -214,7 +197,6 @@ func streamCountSeasonEpisodes(r io.Reader, seasonNumber int) (int, error) {
 		}
 	}
 
-	// Require valid closing bracket to reject truncated responses.
 	t, err = dec.Token()
 	if err != nil {
 		return 0, fmt.Errorf("expected array end: %w", err)
@@ -226,9 +208,7 @@ func streamCountSeasonEpisodes(r io.Reader, seasonNumber int) (int, error) {
 	return count, nil
 }
 
-// readBody reads the full response body with a size limit.
 func readBody(resp *http.Response) ([]byte, error) {
-	// 2 MB limit to avoid unbounded reads.
 	const maxBody = 2 << 20
 
 	limited := http.MaxBytesReader(nil, resp.Body, maxBody)

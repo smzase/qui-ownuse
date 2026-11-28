@@ -18,11 +18,11 @@ Indexers limit request frequency. If you see an error such as `indexer TorrentLe
 qui uses strict matching to ensure that cross-seeds have identical files. Both releases must match on:
 - Title, year, and release group
 - Resolution (1080p, 2160p)
-- Source (WEB-DL, BluRay) and collection (AMZN, NF)
+- Source (WEB-DL, BluRay) and collection (AMZN, NF). qui ignores a `UHD` before the source, so `UHD.WEB-DL` matches `WEB-DL`.
 - Codec (x264, x265) and HDR format. A bare `HDR` counts as `HDR10`.
 - Audio format and channels
 - Language, edition, cut, and version (v2, v3)
-- Variants like IMAX, HYBRID, REPACK, PROPER
+- Variants like IMAX, HYBRID, REPACK, PROPER, RERIP
 
 Search has one exception for a HYBRID tag on only one name. If HYBRID is the only difference and the reported sizes are within the size tolerance, search keeps the result. The file comparison after the download then decides. RSS uses this rule too, but only for feed items with the exact size of a local torrent. If the sizes are outside the tolerance, the rejection reason shows the size gap, for example `HYBRID (size differs by 7.20%)`.
 
@@ -40,7 +40,11 @@ An exact reported size is evidence, not byte verification. qui still checks the 
 
 ### Season pack vs episodes
 
-By default, season packs only match other season packs. If you enable **Cross-seed episodes from packs** under Cross-Seed > Matching rules, season packs match individual episode releases.
+By default, season packs only match other season packs. If you enable **Cross-seed episodes from packs** under Cross-Seed > Matching rules, season packs match individual episode releases. [A tracker is missing from the search](#a-tracker-is-missing-from-the-search) explains how season packs and episodes affect which trackers qui searches.
+
+### A tracker is missing from the search
+
+qui does not search a tracker when you already seed the same release from that tracker. That release can be the torrent that you search for, or another torrent of the same release that holds all files of the torrent that you search for. A single episode that you seed from a tracker does not stop qui from searching that tracker for the season pack. A season pack that you seed from a tracker does not stop qui from searching that tracker for one of its episodes. The search dialog lists the skipped trackers under **Smart Filtering Active**.
 
 ### Prowlarr filters remove expected results
 
@@ -90,7 +94,7 @@ Common reasons:
 - **Coverage is below your threshold**: qui did not find enough matching episodes
 - **Episodes are still downloading**: only fully completed episode torrents count toward coverage
 - **Release details do not match**: the episodes must match the pack's title, season, and normal release details such as source, resolution, and release group
-- **No eligible instance was scanned**: the instance requires local filesystem access plus hardlink or reflink mode
+- **No eligible instance was scanned**: an eligible instance has a link base directory, and either local filesystem access with hardlink or reflink mode, or [SSH access](../ssh-access.md) with hardlink mode
 - **Webhook source filters excluded your episodes**: include/exclude category or tag filters removed them from the scan
 - **The release is not a season pack** or **season-pack matching is disabled**
 
@@ -120,13 +124,13 @@ logLevel = 'DEBUG'
 
 If you upgraded from an older version, open `config.toml`. If `logLevel` holds another value, set it to `DEBUG`.
 
-For **season-pack** checks, look for `[CROSSSEED-MATCH] Release filtered` entries. Each entry carries the `pack`, `season`, and `candidate` that qui compared. Each entry also has a `reason` field for the mismatch (for example `title mismatch`, `group mismatch`, `resolution mismatch`, `hdr mismatch`, `source mismatch`, `episode not in pack`, or `episode numbering mismatch`).
+For **season-pack** checks, look for `[CROSSSEED-MATCH] Release filtered` entries. Each entry carries the `pack`, `season`, and `candidate` that qui compared. Each entry also has a `reason` field for the mismatch (for example `group mismatch`, `resolution mismatch`, `hdr mismatch`, `source mismatch`, or `episode numbering mismatch`).
 
-Two of these reasons show that the candidate belongs to different content. `title mismatch` indicates a different show. `episode not in pack` indicates an episode that this pack does not contain. Because these two reasons apply to most of a library, qui logs them at `TRACE`. All other reasons appear at `DEBUG`.
+qui does not log a candidate that it rejects because it is another show, or because the pack does not contain its episode. These torrents are most of a library.
 
-For regular cross-seed search, look for `[CROSSSEED-SEARCH] Candidate rejected` entries. Each entry names the indexer, the rejected candidate, the two sizes, and the reason. The entry `[CROSSSEED-SEARCH] Release filtering rejection summary` reports the count for each reason. `TRACE` adds `[CROSSSEED-SEARCH] Candidate rejected by search classifier`, which shows the parsed fields of both releases.
+For regular cross-seed search, look for `[CROSSSEED-SEARCH] Candidate rejected` entries. Each entry names the indexer, the rejected candidate, the two sizes, and the reason. The entry `[CROSSSEED-SEARCH] Release filtering rejection summary` reports the count for each reason and the parsed fields of the source release.
 
-For the **autobrr webhook check**, look for `Webhook check: rejected near miss` entries. qui writes one entry for each rejected torrent that has the same release group as the announce. For a fansub release, such as `[SubsPlease] Show - 01`, the tag in brackets counts as the group. Each entry names the announced release (`incomingName`), the torrent in qBittorrent (`existingName`), and the reason (`rejectReason`). qui does not log the rejected torrents of other groups, because most torrents in a library have no relation to the announce.
+For the **autobrr webhook check**, look for `Webhook check: rejected near miss` entries. A near miss is a rejected torrent that has the same release group as the announce. For a fansub release, such as `[SubsPlease] Show - 01`, the tag in brackets counts as the group. Each entry names the announced release (`incomingName`), the torrent in qBittorrent (`existingName`), and the reason (`rejectReason`). When a webhook source filter skips a torrent of the same group, qui writes `Webhook check: source filter skipped near miss` instead, with the `category` and `tags` of the torrent. qui writes the first 5 near misses of each check, at `DEBUG` and at `TRACE`. The `Webhook check completed` entry gives the number of all near misses in `nearMisses`. qui does not log the rejected torrents of other groups, because most torrents in a library have no relation to the announce.
 
 For content-prefilter decisions, `DEBUG` is enough. Look for messages such as:
 
@@ -190,7 +194,8 @@ If you enable **Skip recheck**, qui skips only decisions that require verificati
 
 Common causes:
 - **Filesystem mismatch**: the hardlink base directory resides on a different filesystem or volume than the download paths. Hardlinks cannot cross filesystems.
-- **Missing local filesystem access**: the target instance does not have "Local filesystem access" enabled in Instance Settings.
+- **Missing filesystem access**: the target instance has no "Local filesystem access" in Instance Settings and no [SSH access](../ssh-access.md). For a remote instance, do not turn on "Local filesystem access". Set up SSH access.
+- **No hardlinks on the SSH server**: the server of a remote instance cannot create hardlinks. The SSH tab of the instance shows "No hardlinks" in its list of limits.
 - **Permissions**: qui cannot read the instance content paths or write to the hardlink base directory.
 - **Invalid base directory**: the hardlink base directory path does not exist and qui failed to create it.
 

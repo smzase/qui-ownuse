@@ -10,9 +10,11 @@ export const SIDEBAR_NAVIGATION_KEY = "qui-sidebar-navigation"
 
 export const SIDEBAR_NAVIGATION_IDS = [
   "dashboard",
+  "statistics",
   "search",
   "cross-seed",
   "automations",
+  "transfers",
   "backups",
   "rss",
   "settings",
@@ -32,7 +34,7 @@ export const DEFAULT_SIDEBAR_NAVIGATION: SidebarNavigationSettings = {
 }
 
 function isSidebarNavigationId(value: unknown): value is SidebarNavigationId {
-  return typeof value === "string" && (SIDEBAR_NAVIGATION_IDS as readonly string[]).includes(value)
+  return typeof value === "string" && SIDEBAR_NAVIGATION_IDS.some(id => id === value)
 }
 
 export function normalizeSidebarNavigation(value: Partial<SidebarNavigationSettings> | null | undefined): SidebarNavigationSettings {
@@ -53,7 +55,9 @@ export function normalizeSidebarNavigation(value: Partial<SidebarNavigationSetti
 function parseSidebarNavigation(raw: string): SidebarNavigationSettings {
   const parsed: unknown = JSON.parse(raw)
   if (!parsed || typeof parsed !== "object") throw new Error("invalid sidebar navigation")
-  return normalizeSidebarNavigation(parsed as Partial<SidebarNavigationSettings>)
+  const order = "order" in parsed && Array.isArray(parsed.order) ? parsed.order.filter(isSidebarNavigationId) : []
+  const hidden = "hidden" in parsed && Array.isArray(parsed.hidden) ? parsed.hidden.filter(isSidebarNavigationId) : []
+  return normalizeSidebarNavigation({ order, hidden })
 }
 
 export function usePersistedSidebarNavigation(): [

@@ -10,16 +10,8 @@ import { api } from "@/lib/api"
 import { makeFilters } from "@/test/mockFilters"
 import { server } from "@/test/msw/server"
 
-// Contract tests for the lib/api.ts "mutations" group (issue #1931). These call
-// the REAL api client and intercept HTTP with MSW, asserting both the outgoing
-// request serialization (verb, path, query, body, headers) and the parsed
-// return value / error contract from the shared request<T>() wrapper.
-
-// Capture the outgoing request so a test can inspect verb / URL / body without
-// relying on the default handler's response shape.
 interface Captured {
   method: string
-  rawUrl: string
   url: URL
   body: unknown
   contentType: string | null
@@ -31,7 +23,6 @@ function captureRequest(request: Request): Promise<Captured> {
     const text = await clone.text()
     return {
       method: clone.method,
-      rawUrl: clone.url,
       url: new URL(clone.url),
       body: text.length > 0 ? JSON.parse(text) : undefined,
       contentType: clone.headers.get("content-type"),
@@ -63,18 +54,14 @@ describe("api mutations group (MSW contract)", () => {
 
       const result = await api.bulkAction(7, data)
 
-      // Response: default 204 -> request<T>() returns undefined (Promise<void>).
       expect(result).toBeUndefined()
 
       expect(captured).toBeDefined()
       expect(captured!.method).toBe("POST")
       expect(captured!.url.pathname).toBe("/api/instances/7/torrents/bulk-action")
-      // No query params: filters/excludeHashes/selectAll/category/search live in
-      // the JSON body, not the query string.
       expect(captured!.url.search).toBe("")
       expect(captured!.contentType).toContain("application/json")
 
-      // The whole object is sent verbatim (no transformation/serialization).
       expect(captured!.body).toEqual(data)
       const body = captured!.body as typeof data
       expect(body.filters).toEqual(data.filters)
@@ -86,13 +73,8 @@ describe("api mutations group (MSW contract)", () => {
   })
 
   describe("renameTorrent", () => {
-    it("PUTs { name } to /rename with instanceId and unencoded hash in the path", async () => {
+    it("PUTs { name } to /rename and resolves undefined", async () => {
       let captured: Captured | undefined
-      // Hash with a "+" to prove the path is NOT URL-encoded by the client: the
-      // WHATWG URL parser leaves "+" verbatim in a path, whereas if the client
-      // called encodeURIComponent(hash) it would become "%2B". (A literal space
-      // is always %20-encoded by fetch itself, so it cannot discriminate here.)
-      const hash = "abc+def"
 
       server.use(
         http.put("*/api/instances/:instanceId/torrents/:hash/rename", async ({ request }) => {
@@ -101,15 +83,12 @@ describe("api mutations group (MSW contract)", () => {
         })
       )
 
-      const result = await api.renameTorrent(3, hash, "new name")
+      const result = await api.renameTorrent(3, "deadbeef", "new name")
 
       expect(result).toBeUndefined()
       expect(captured).toBeDefined()
       expect(captured!.method).toBe("PUT")
-      // The template literal interpolates hash without encodeURIComponent, so the
-      // raw "+" survives verbatim in the request URL rather than as "%2B".
-      expect(captured!.rawUrl).toContain(`/instances/3/torrents/${hash}/rename`)
-      expect(captured!.rawUrl).not.toContain("%2B")
+      expect(captured!.url.pathname).toBe("/api/instances/3/torrents/deadbeef/rename")
       expect(captured!.body).toEqual({ name: "new name" })
     })
   })

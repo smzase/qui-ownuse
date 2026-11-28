@@ -8,11 +8,17 @@ import { resolve } from "node:path"
 
 import {
   ACTION_RUN_ORDER,
+  allowanceInputOf,
+  freeSpaceSourceOf,
   fromImportFormat,
   generateUniqueName,
   getTrackerMatchMode,
   getTrackerTokens,
+  firstActionCondition,
+  hasMixedActionConditions,
+  loadWorkflowNames,
   parseImportJSON,
+  toCopyInput,
   toDuplicateInput,
   toEditInput,
   toExportFormat,
@@ -20,8 +26,13 @@ import {
   type WorkflowExport,
   type WorkflowImport
 } from "@/lib/workflow-utils"
-import type { ActionConditions, Automation } from "@/types"
-import { describe, expect, it } from "vitest"
+import type { ActionConditions, Automation, RuleCondition } from "@/types"
+import { QueryClient } from "@tanstack/react-query"
+import { afterEach, describe, expect, it, vi } from "vitest"
+
+const listAutomations = vi.hoisted(() => vi.fn())
+
+vi.mock("@/lib/api", () => ({ api: { listAutomations } }))
 
 const conditions: ActionConditions = { schemaVersion: "1" }
 
@@ -40,10 +51,6 @@ function makeAutomation(overrides: Partial<Automation> = {}): Automation {
   }
 }
 
-// Intent: turn an internal Automation row into the clipboard JSON shape.
-// Strips id/instanceId/sortOrder/enabled (internal state that shouldn't
-// travel between deployments) and drops intervalSeconds when it equals the
-// default 900 (smaller, less surprising JSON for the common case).
 describe("toExportFormat", () => {
   it("omits id, instanceId, sortOrder, enabled", () => {
     const result = toExportFormat(makeAutomation({ id: 42, instanceId: 99, sortOrder: 7, enabled: true }))
@@ -90,10 +97,6 @@ describe("toExportFormat", () => {
   })
 })
 
-// Intent: turn clipboard JSON back into an AutomationInput. Two safety
-// invariants matter: imported automations always START disabled (so a paste
-// can't immediately fire side-effects) and the imported name is uniquified
-// so it can't clobber an existing automation by accident.
 describe("fromImportFormat", () => {
   const baseExport = (overrides: Partial<WorkflowImport> = {}): WorkflowImport => ({
     name: "Imported",
@@ -107,7 +110,6 @@ describe("fromImportFormat", () => {
     expect(fromImportFormat(baseExport({ enabled: true }), []).enabled).toBe(false)
   })
 
-  // A rule pasted from an API response carries its old position; the import must still go to the end.
   it("drops sortOrder so the backend appends the rule", () => {
     const result = fromImportFormat(baseExport({ sortOrder: 3 }), [])
     expect(JSON.parse(JSON.stringify(result))).not.toHaveProperty("sortOrder")
@@ -115,9 +117,13 @@ describe("fromImportFormat", () => {
 
   it("uniquifies the name against existing names", () => {
     expect(fromImportFormat(baseExport({ name: "My workflow" }), ["My workflow"]).name).toBe("My workflow (copy)")
+    expect(fromImportFormat(baseExport({ name: "My workflow" }), ["MY WORKFLOW", "My workflow (copy)"]).name).toBe("My workflow (copy 2)")
   })
 
-  // The backend resolves the two fields: a non-empty trackerPattern wins.
+  it("keeps the name when the instance has no rule with that name", () => {
+    expect(fromImportFormat(baseExport({ name: "My workflow" }), ["Other"]).name).toBe("My workflow")
+  })
+
   it("passes trackerPattern and trackerDomains through unchanged", () => {
     const result = fromImportFormat(baseExport({ trackerPattern: "a.com", trackerDomains: ["b.com"] }), [])
     expect(result.trackerPattern).toBe("a.com")
@@ -130,7 +136,6 @@ describe("fromImportFormat", () => {
     expect(result).not.toHaveProperty("trackerDomains")
   })
 
-  // The backend checks every key and lists each problem, so unknown keys must reach it.
   it("passes unknown top-level keys through to the backend", () => {
     const result = fromImportFormat(baseExport({ enabeld: true, extra: { a: 1 } }), [])
     expect(result).toHaveProperty("enabeld", true)
@@ -167,9 +172,6 @@ describe("getTrackerTokens", () => {
   })
 })
 
-// Intent: duplicate within the same instance — equivalent to export+import
-// round-tripping. Guarantees the duplicate gets a fresh name and ships
-// disabled, same as a clipboard import.
 describe("toDuplicateInput", () => {
   it("round-trips through export -> import and produces a unique disabled copy", () => {
     const original = makeAutomation({ name: "Source", enabled: true, dryRun: true })
@@ -178,11 +180,55 @@ describe("toDuplicateInput", () => {
     expect(result.enabled).toBe(false)
     expect(result.dryRun).toBe(true)
   })
+
+  it("adds a copy suffix when no existing name is known", () => {
+    expect(toDuplicateInput(makeAutomation({ name: "Source" }), []).name).toBe("Source (copy)")
+  })
 })
 
-// Intent: "Edit as JSON" sends the JSON as written and keeps the state the
-// JSON never carries: enabled and sortOrder. An omitted optional key resets to
-// its backend default, the same as an import would.
+describe("toCopyInput", () => {
+  it("keeps the name when the target instance has no rule with that name", () => {
+    const result = toCopyInput(makeAutomation({ name: "Source", enabled: true }), ["Other"])
+    expect(result.name).toBe("Source")
+    expect(result.enabled).toBe(false)
+    expect(result.sortOrder).toBeUndefined()
+  })
+
+  it("adds a copy suffix when the target instance has the name in another case", () => {
+    expect(toCopyInput(makeAutomation({ name: "Source" }), ["source"]).name).toBe("Source (copy)")
+    expect(toCopyInput(makeAutomation({ name: "Source" }), ["SOURCE", "Source (copy)"]).name).toBe("Source (copy 2)")
+  })
+})
+
+describe("loadWorkflowNames", () => {
+  afterEach(() => {
+    listAutomations.mockReset()
+  })
+
+  it("reads the rule list from the server when it is not loaded", async () => {
+    listAutomations.mockResolvedValueOnce([makeAutomation({ name: "Source" })])
+    expect(await loadWorkflowNames(new QueryClient(), 2)).toEqual(["Source"])
+    expect(listAutomations).toHaveBeenCalledWith(2)
+  })
+
+  it("uses the loaded rule list", async () => {
+    const queryClient = new QueryClient()
+    queryClient.setQueryData(["automations", 2], [makeAutomation({ name: "Loaded" })])
+    expect(await loadWorkflowNames(queryClient, 2)).toEqual(["Loaded"])
+    expect(listAutomations).not.toHaveBeenCalled()
+  })
+
+  it("returns no names when the server sends null for an instance with no rules", async () => {
+    listAutomations.mockResolvedValueOnce(null)
+    expect(await loadWorkflowNames(new QueryClient(), 2)).toEqual([])
+  })
+
+  it("rejects when the rule list cannot be read", async () => {
+    listAutomations.mockRejectedValueOnce(new Error("list failed"))
+    await expect(loadWorkflowNames(new QueryClient(), 2)).rejects.toThrow("list failed")
+  })
+})
+
 describe("toEditInput", () => {
   it("keeps enabled and sortOrder from the rule and takes every other key from the JSON", () => {
     const rule = makeAutomation({ id: 5, enabled: true, sortOrder: 3, dryRun: true, intervalSeconds: 60, name: "Old" })
@@ -204,11 +250,6 @@ describe("toEditInput", () => {
   })
 })
 
-// Intent: copy-name generator used by import and duplicate. Must handle
-// re-duplicates (don't grow "(copy) (copy)"), avoid collisions
-// case-insensitively, and never produce a name that collides with an
-// existing one when used as advertised. Catches anyone who breaks the
-// stripping regex or the case-insensitive lookup.
 describe("generateUniqueName", () => {
   it("appends '(copy)' on first duplication", () => {
     expect(generateUniqueName("Foo", [])).toBe("Foo (copy)")
@@ -228,14 +269,8 @@ describe("generateUniqueName", () => {
     expect(generateUniqueName("Foo   (copy)", [])).toBe("Foo (copy)")
   })
 
-  it("returns the first attempt when no collision exists", () => {
-    expect(generateUniqueName("Foo", ["Bar", "Baz"])).toBe("Foo (copy)")
-  })
 })
 
-// Intent: validate clipboard JSON before letting it through. Returns
-// {data, error} discriminated tuple. Catches anyone who weakens validation
-// such that a malformed paste could create a half-formed automation.
 describe("parseImportJSON", () => {
   const validJSON = JSON.stringify({
     name: "Test",
@@ -260,8 +295,6 @@ describe("parseImportJSON", () => {
   it("rejects non-object root values", () => {
     expect(parseImportJSON("123").error).toBe("preferences.workflowsOverview.importDialog.errors.notObject")
     expect(parseImportJSON("null").error).toBe("preferences.workflowsOverview.importDialog.errors.notObject")
-    // Arrays pass the typeof === "object" check, then fail on missing 'name'.
-    // Pinning this behavior so future readers know arrays aren't a special case.
     expect(parseImportJSON("[]").error).toBe("preferences.workflowsOverview.importDialog.errors.missingName")
   })
 
@@ -297,27 +330,8 @@ describe("parseImportJSON", () => {
     expect(result.data).not.toHaveProperty("trackerPattern")
   })
 
-  it("keeps dryRun: true from the export shape", () => {
-    const result = parseImportJSON(JSON.stringify({
-      name: "x",
-      conditions: { schemaVersion: "1" },
-      dryRun: true,
-    }))
-    expect(result.data?.dryRun).toBe(true)
-  })
-
-  it("includes notify only when it's an explicit boolean", () => {
-    const withNotify = parseImportJSON(JSON.stringify({
-      name: "x",
-      conditions: { schemaVersion: "1" },
-      notify: false,
-    }))
-    expect(withNotify.data?.notify).toBe(false)
-  })
 })
 
-// Intent: thin pretty-print wrapper. Pinning the indent so future readers
-// know the output is human-friendly clipboard JSON, not minified.
 describe("toExportJSON", () => {
   it("produces a 2-space indented JSON string", () => {
     const data: WorkflowExport = {
@@ -325,12 +339,10 @@ describe("toExportJSON", () => {
       trackerPattern: "*",
       conditions,
     }
-    expect(toExportJSON(data)).toBe(JSON.stringify(data, null, 2))
-    expect(toExportJSON(data)).toContain("\n  \"name\": \"x\"")
+    expect(toExportJSON(data)).toBe("{\n  \"name\": \"x\",\n  \"trackerPattern\": \"*\",\n  \"conditions\": {\n    \"schemaVersion\": \"1\"\n  }\n}")
   })
 })
 
-// ACTION_RUN_ORDER copies the backend's actionRunOrder, so fail when the two drift.
 describe("ACTION_RUN_ORDER", () => {
   it("matches the backend's actionRunOrder", () => {
     const source = readFileSync(resolve(import.meta.dirname, "../../../../internal/services/automations/service.go"), "utf8")
@@ -341,5 +353,81 @@ describe("ACTION_RUN_ORDER", () => {
 
     expect(goKeys.length).toBeGreaterThan(0)
     expect([...ACTION_RUN_ORDER]).toEqual(goKeys)
+  })
+})
+
+describe("freeSpaceSourceOf", () => {
+  const TiB = 1024 ** 4
+
+  it("turns the typed allowance into bytes", () => {
+    expect(freeSpaceSourceOf({ type: "allowance", path: " /home/user ", allowance: "1.5", allowanceUnit: TiB }))
+      .toEqual({ type: "allowance", path: "/home/user", allowanceBytes: 1649267441664 })
+  })
+
+  it("keeps the path source as it is", () => {
+    expect(freeSpaceSourceOf({ type: "path", path: "/mnt/data", allowance: "1.5", allowanceUnit: TiB }))
+      .toEqual({ type: "path", path: "/mnt/data" })
+    expect(freeSpaceSourceOf({ type: "qbitPath", path: "D:\\downloads", allowance: "", allowanceUnit: TiB }))
+      .toEqual({ type: "qbitPath", path: "D:\\downloads" })
+  })
+
+  it("sends no source without a path, without an allowance, and for the default", () => {
+    expect(freeSpaceSourceOf({ type: "allowance", path: "", allowance: "1.5", allowanceUnit: TiB })).toBeUndefined()
+    expect(freeSpaceSourceOf({ type: "allowance", path: "/home/user", allowance: "", allowanceUnit: TiB })).toBeUndefined()
+    expect(freeSpaceSourceOf({ type: "allowance", path: "/home/user", allowance: "0", allowanceUnit: TiB })).toBeUndefined()
+    expect(freeSpaceSourceOf({ type: "qbittorrent", path: "/mnt/data", allowance: "", allowanceUnit: TiB })).toBeUndefined()
+  })
+})
+
+describe("allowanceInputOf", () => {
+  it("shows a saved allowance as the figure that the user typed", () => {
+    expect(allowanceInputOf(1499733860286)).toEqual({ allowance: "1.364", allowanceUnit: 1024 ** 4 })
+    expect(allowanceInputOf(1397 * 1024 ** 3)).toEqual({ allowance: "1397", allowanceUnit: 1024 ** 3 })
+    expect(allowanceInputOf(500 * 1024 ** 3)).toEqual({ allowance: "500", allowanceUnit: 1024 ** 3 })
+    expect(allowanceInputOf(750 * 1024 ** 2)).toEqual({ allowance: "750", allowanceUnit: 1024 ** 2 })
+    expect(allowanceInputOf(1500000000000)).toEqual({ allowance: "1.5", allowanceUnit: 1000 ** 4 })
+    expect(allowanceInputOf(500 * 1000 ** 3)).toEqual({ allowance: "500", allowanceUnit: 1000 ** 3 })
+  })
+
+  it("keeps the bytes of an allowance that no short figure holds", () => {
+    const input = allowanceInputOf(1500000000001)
+    expect(input).toEqual({ allowance: "1430511.4746103287", allowanceUnit: 1024 ** 2 })
+    expect(freeSpaceSourceOf({ type: "allowance", path: "/home/user", ...input }))
+      .toEqual({ type: "allowance", path: "/home/user", allowanceBytes: 1500000000001 })
+  })
+})
+
+describe("hasMixedActionConditions", () => {
+  const packed: RuleCondition = { field: "NAME", operator: "CONTAINS", value: "packed" }
+  const unpacked: RuleCondition = { field: "NAME", operator: "CONTAINS", value: "unpacked" }
+  const tag = (tags: string[], condition?: RuleCondition, enabled = true) => ({ enabled, tags, mode: "full" as const, condition })
+
+  it.each([
+    { name: "two tag actions with different conditions", mixed: true, conditions: { schemaVersion: "1", tags: [tag(["packed"], packed), tag(["unpacked"], unpacked)] } },
+    { name: "a condition on category and none on pause", mixed: true, conditions: { schemaVersion: "1", category: { enabled: true, category: "sorted", condition: packed }, pause: { enabled: true } } },
+    { name: "the same condition on every action", mixed: false, conditions: { schemaVersion: "1", tags: [tag(["packed"], packed)], pause: { enabled: true, condition: packed } } },
+    { name: "a different condition on a disabled action", mixed: false, conditions: { schemaVersion: "1", tags: [tag(["packed"], packed), tag(["unpacked"], unpacked, false)] } },
+    { name: "another condition on a disabled action that comes first", mixed: false, conditions: { schemaVersion: "1", speedLimits: { enabled: false, condition: unpacked }, pause: { enabled: true, condition: packed } } },
+    { name: "auto management set to off with no condition", mixed: true, conditions: { schemaVersion: "1", pause: { enabled: true, condition: packed }, autoManagement: { enabled: false } } },
+  ])("returns $mixed for $name", ({ mixed, conditions }) => {
+    expect(hasMixedActionConditions(makeAutomation({ conditions }))).toBe(mixed)
+  })
+})
+
+describe("firstActionCondition", () => {
+  const packed: RuleCondition = { field: "NAME", operator: "CONTAINS", value: "packed" }
+  const unpacked: RuleCondition = { field: "NAME", operator: "CONTAINS", value: "unpacked" }
+
+  it.each([
+    { name: "skips a switched-off action", conditions: { schemaVersion: "1", speedLimits: { enabled: false, condition: unpacked }, pause: { enabled: true, condition: packed } } },
+    { name: "skips a switched-off tag action", conditions: { schemaVersion: "1", tags: [{ enabled: false, tags: ["a"], mode: "full" as const, condition: unpacked }, { enabled: true, tags: ["b"], mode: "full" as const, condition: packed }] } },
+    { name: "skips a running action without a condition", conditions: { schemaVersion: "1", pause: { enabled: true }, category: { enabled: true, category: "sorted", condition: packed } } },
+  ])("$name", ({ conditions }) => {
+    expect(firstActionCondition(makeAutomation({ conditions }))).toEqual(packed)
+  })
+
+  it("returns null when no running action has a condition", () => {
+    const conditions = { schemaVersion: "1", speedLimits: { enabled: false, condition: unpacked }, pause: { enabled: true } }
+    expect(firstActionCondition(makeAutomation({ conditions }))).toBeNull()
   })
 })

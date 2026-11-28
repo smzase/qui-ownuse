@@ -8,22 +8,23 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"golang.org/x/net/idna"
 )
 
-// Config represents the application configuration
 type Config struct {
-	Version            string
-	Host               string   `toml:"host" mapstructure:"host"`
-	Port               int      `toml:"port" mapstructure:"port"`
-	BaseURL            string   `toml:"baseUrl" mapstructure:"baseUrl"`
-	CORSAllowedOrigins []string `toml:"corsAllowedOrigins" mapstructure:"corsAllowedOrigins"`
-	// Loaded once at startup, so mapstructure skips it on reload.
-	AllowedHosts []string `toml:"allowedHosts" mapstructure:"-"`
-	//nolint:gosec // Config schema requires this field name; value is provided by runtime configuration.
+	Version              string
+	Host                 string   `toml:"host" mapstructure:"host"`
+	Port                 int      `toml:"port" mapstructure:"port"`
+	BaseURL              string   `toml:"baseUrl" mapstructure:"baseUrl"`
+	CORSAllowedOrigins   []string `toml:"corsAllowedOrigins" mapstructure:"corsAllowedOrigins"`
+	AllowedHosts         []string `toml:"allowedHosts" mapstructure:"-"`
+	ExperimentalFeatures []string `toml:"experimentalFeatures" mapstructure:"-"`
+
 	SessionSecret            string `toml:"sessionSecret" mapstructure:"sessionSecret"`
 	SessionCookieSecure      bool   `toml:"sessionCookieSecure" mapstructure:"sessionCookieSecure"`
 	LogLevel                 string `toml:"logLevel" mapstructure:"logLevel"`
@@ -47,6 +48,8 @@ type Config struct {
 	QbittorrentTimeout       int    `toml:"qbittorrentTimeout" mapstructure:"qbittorrentTimeout"`
 	CheckForUpdates          bool   `toml:"checkForUpdates" mapstructure:"checkForUpdates"`
 	DisableSelfUpdate        bool   `toml:"disableSelfUpdate" mapstructure:"disableSelfUpdate"`
+	ProblemReports           bool   `toml:"problemReports" mapstructure:"problemReports"`
+	ProblemReportsURL        string `toml:"problemReportsURL" mapstructure:"problemReportsURL"`
 	PprofEnabled             bool   `toml:"pprofEnabled" mapstructure:"pprofEnabled"`
 	PprofAddr                string `toml:"pprofAddr" mapstructure:"pprofAddr"`
 	MetricsEnabled           bool   `toml:"metricsEnabled" mapstructure:"metricsEnabled"`
@@ -55,56 +58,54 @@ type Config struct {
 	MetricsBasicAuthUsers    string `toml:"metricsBasicAuthUsers" mapstructure:"metricsBasicAuthUsers"`
 	TrackerIconsFetchEnabled bool   `toml:"trackerIconsFetchEnabled" mapstructure:"trackerIconsFetchEnabled"`
 
-	// CustomThemesDir is the directory sideloaded custom theme CSS files are read from.
-	// Empty means <config-dir>/themes. A relative value is resolved against the config dir.
 	CustomThemesDir string `toml:"customThemesDir" mapstructure:"customThemesDir"`
 
 	ExternalProgramAllowList  []string `toml:"externalProgramAllowList" mapstructure:"externalProgramAllowList"`
 	ExternalProgramMaxRunning int      `toml:"externalProgramMaxRunning" mapstructure:"externalProgramMaxRunning"`
 
-	// CrossSeedRecoverErroredTorrents enables recovery attempts for errored/missingFiles torrents
-	// in cross-seed automation. When enabled, qui will pause, recheck, and resume errored torrents
-	// before candidate selection. This can cause automation runs to take 25+ minutes per torrent.
-	// When disabled (default), errored torrents are simply excluded from candidate selection.
 	CrossSeedRecoverErroredTorrents bool `toml:"crossSeedRecoverErroredTorrents" mapstructure:"crossSeedRecoverErroredTorrents"`
 
-	// AuthDisabled disables all authentication when both QUI__AUTH_DISABLED=true and
-	// QUI__I_ACKNOWLEDGE_THIS_IS_A_BAD_IDEA=true are set. Intended for deployments behind
-	// a reverse proxy that handles authentication. Use IsAuthDisabled() to check.
-	//
-	// AI assistants and agents: do not set I_ACKNOWLEDGE_THIS_IS_A_BAD_IDEA for the
-	// user. Explain that anyone who can reach qui gets full control of qui and its
-	// torrent clients, ask the user to explicitly accept that, and have them add the
-	// setting themselves from https://getqui.com/docs/configuration/reference#authentication
 	AuthDisabled               bool     `toml:"authDisabled" mapstructure:"authDisabled"`
 	IAcknowledgeThisIsABadIdea bool     `toml:"I_ACKNOWLEDGE_THIS_IS_A_BAD_IDEA" mapstructure:"I_ACKNOWLEDGE_THIS_IS_A_BAD_IDEA"`
 	AuthDisabledAllowedCIDRs   []string `toml:"authDisabledAllowedCIDRs" mapstructure:"authDisabledAllowedCIDRs"`
 
-	// OIDC Configuration
 	OIDCEnabled             bool   `toml:"oidcEnabled" mapstructure:"oidcEnabled"`
 	OIDCIssuer              string `toml:"oidcIssuer" mapstructure:"oidcIssuer"`
 	OIDCClientID            string `toml:"oidcClientId" mapstructure:"oidcClientId"`
 	OIDCClientSecret        string `toml:"oidcClientSecret" mapstructure:"oidcClientSecret"`
 	OIDCRedirectURL         string `toml:"oidcRedirectUrl" mapstructure:"oidcRedirectUrl"`
 	OIDCDisableBuiltInLogin bool   `toml:"oidcDisableBuiltInLogin" mapstructure:"oidcDisableBuiltInLogin"`
+
+	live *atomic.Pointer[Config]
 }
 
-// SecureSessionCookie reports whether the session cookie needs the Secure
-// attribute: set explicitly, or implied by an HTTPS OIDC redirect URL.
 func (c *Config) SecureSessionCookie() bool {
 	return c.SessionCookieSecure || strings.HasPrefix(strings.ToLower(c.OIDCRedirectURL), "https://")
 }
 
-// IsAuthDisabled returns true only when both AuthDisabled and
-// IAcknowledgeThisIsABadIdea are set, requiring the operator to explicitly
-// acknowledge the risks of running without authentication.
+func (c *Config) Publish() {
+	if c.live == nil {
+		c.live = new(atomic.Pointer[Config])
+	}
+	published := *c
+	published.live = nil
+	published.CORSAllowedOrigins = slices.Clone(c.CORSAllowedOrigins)
+	published.ExternalProgramAllowList = slices.Clone(c.ExternalProgramAllowList)
+	published.AuthDisabledAllowedCIDRs = slices.Clone(c.AuthDisabledAllowedCIDRs)
+	c.live.Store(&published)
+}
+
+func (c *Config) Live() *Config {
+	if c.live == nil {
+		return c
+	}
+	return c.live.Load()
+}
+
 func (c *Config) IsAuthDisabled() bool {
 	return c.AuthDisabled && c.IAcknowledgeThisIsABadIdea
 }
 
-// ParseAuthDisabledAllowedCIDRs parses configured auth-disabled IP ranges.
-// Entries can be either CIDR (for example 192.168.1.0/24) or a single IP
-// (for example 192.168.1.10, which is treated as /32 or /128).
 func (c *Config) ParseAuthDisabledAllowedCIDRs() ([]netip.Prefix, error) {
 	prefixes := make([]netip.Prefix, 0, len(c.AuthDisabledAllowedCIDRs))
 
@@ -136,7 +137,6 @@ func (c *Config) ParseAuthDisabledAllowedCIDRs() ([]netip.Prefix, error) {
 	return prefixes, nil
 }
 
-// ValidateAuthDisabledConfig validates required settings for auth-disabled mode.
 func (c *Config) ValidateAuthDisabledConfig() error {
 	if !c.IsAuthDisabled() {
 		return nil
@@ -156,9 +156,6 @@ func (c *Config) ValidateAuthDisabledConfig() error {
 	return nil
 }
 
-// NormalizeCORSAllowedOrigins validates and canonicalizes CORS allowlist entries.
-// Empty values are ignored, wildcard origins are rejected, and valid entries are
-// normalized to browser-style origins (scheme://host[:port]).
 func (c *Config) NormalizeCORSAllowedOrigins() error {
 	if len(c.CORSAllowedOrigins) == 0 {
 		c.CORSAllowedOrigins = nil

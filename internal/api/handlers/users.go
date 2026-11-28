@@ -6,9 +6,10 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/go-chi/chi/v5"
+
 	"github.com/autobrr/qui/internal/auth"
 	"github.com/autobrr/qui/internal/models"
-	"github.com/go-chi/chi/v5"
 )
 
 type ManagedUsersHandler struct{ authService *auth.Service }
@@ -32,7 +33,7 @@ func (h *ManagedUsersHandler) List(w http.ResponseWriter, r *http.Request) {
 		RespondError(w, http.StatusInternalServerError, "Failed to list users")
 		return
 	}
-	RespondJSON(w, http.StatusOK, users)
+	RespondJSON(w, r, http.StatusOK, users)
 }
 
 // ListShareTargets returns the non-sensitive account data needed when an
@@ -57,7 +58,7 @@ func (h *ManagedUsersHandler) ListShareTargets(w http.ResponseWriter, r *http.Re
 			Role:     user.Role,
 		})
 	}
-	RespondJSON(w, http.StatusOK, targets)
+	RespondJSON(w, r, http.StatusOK, targets)
 }
 
 type createManagedUserRequest struct {
@@ -85,7 +86,7 @@ func (h *ManagedUsersHandler) Create(w http.ResponseWriter, r *http.Request) {
 		RespondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	RespondJSON(w, http.StatusCreated, user)
+	RespondJSON(w, r, http.StatusCreated, user)
 }
 
 type roleRequest struct {
@@ -118,7 +119,7 @@ func (h *ManagedUsersHandler) UpdateRole(w http.ResponseWriter, r *http.Request)
 		RespondError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	RespondJSON(w, http.StatusOK, map[string]string{"message": "User role updated"})
+	RespondJSON(w, r, http.StatusOK, map[string]string{"message": "User role updated"})
 }
 
 type permissionsRequest struct {

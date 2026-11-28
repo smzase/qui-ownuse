@@ -15,16 +15,13 @@ import (
 	"github.com/autobrr/qui/internal/services/jackett"
 )
 
-// stubJackettSearcher completes every search with a fixed response, including the
-// retry passes. recordingSearcher scripts one response per pass instead.
 type stubJackettSearcher struct {
+	noIDSearchCaps
 	response *jackett.SearchResponse
 }
 
 func (s *stubJackettSearcher) SearchWithScope(_ context.Context, req *jackett.TorznabSearchRequest, _ string) error {
 	if req.OnAllComplete != nil {
-		// Hand out a copy: the real service builds a fresh response per search, and a
-		// retry pass merges into the response it receives.
 		response := *s.response
 		req.OnAllComplete(&response, nil)
 	}
@@ -104,10 +101,22 @@ func TestProcessSearchee_CoverageGatesFinalization(t *testing.T) {
 			t.Parallel()
 
 			svc := coverageTestService(tt.response)
-			matches, outcome := svc.processSearchee(ctx, dir, localScanTarget(), coverageTestSearchee(), settings, matcher, 1, enabled, nil, &l)
-			require.Nil(t, matches)
-			require.Equal(t, tt.wantSearched, outcome.searched)
-			require.False(t, outcome.searchError)
+			searchee := coverageTestSearchee()
+			report := svc.processSearchee(ctx, dir, localScanTarget(), searchee, settings, matcher, 1, enabled, nil, &l)
+			require.Equal(t, itemSearched, report.search)
+			require.Empty(t, report.candidates)
+
+			report.files = searcheeFilePaths(searchee)
+			path := searchee.Files[0].Path
+			decisions := decideSearcheeOutcome([]searcheeFile{{path: path, video: true}}, sortedIndexerIDs(enabled), false, []workItemReport{report})
+			_, finalized := decisions[path]
+			require.Equal(t, tt.wantSearched, finalized)
 		})
 	}
+}
+
+type noIDSearchCaps struct{}
+
+func (noIDSearchCaps) IndexerIDsWithIDSearchCaps(context.Context, *jackett.TorznabSearchRequest) []int {
+	return nil
 }

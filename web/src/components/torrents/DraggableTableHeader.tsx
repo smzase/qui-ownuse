@@ -11,10 +11,10 @@ import { flexRender } from "@tanstack/react-table"
 import { ChevronDown, ChevronUp } from "lucide-react"
 import { ColumnFilterPopover } from "./ColumnFilterPopover"
 import { useMediaQuery } from "@/hooks/useMediaQuery"
+import { centersSelectCheckbox } from "@/lib/torrent-table/row-display"
 import type { ViewMode } from "@/hooks/usePersistedCompactViewState"
 import type { TorrentTableHeader } from "./tanstackTableFeatures"
 
-{/* Auto-fit width for column headers on double-click*/}
 const TORRENT_ROW_CELL_MEASURE = "data-torrent-column-measure"
 
 function escapeColumnIdForSelector(columnId: string): string {
@@ -53,7 +53,6 @@ function measureTorrentColumnFitWidth(gridRoot: HTMLElement, columnId: string): 
 
   return maxContent
 }
-{/* Auto-fit width for column headers on double-click end*/}
 
 interface DraggableTableHeaderProps {
   header: TorrentTableHeader
@@ -86,7 +85,6 @@ export function DraggableTableHeader({ header, columnFilters = [], viewMode = "n
   const table = header.getContext().table
   const trackerColumn = isTrackerIconHeader ? table.getColumn("tracker") : null
 
-  // A stretched column's width is derived, so resizing it would only store an invisible value.
   const canResize = column.getCanResize() && !stretched
   const shouldShowSeparator = canResize || stretched || column.columnDef.enableResizing === false
   const shouldShowSortIndicator = !isSelectHeader && column.getIsSorted() && (isPriorityHeader || !isCompactHeader)
@@ -97,6 +95,7 @@ export function DraggableTableHeader({ header, columnFilters = [], viewMode = "n
   const primaryInputCanHover = useMediaQuery("(hover: hover)")
   const hideFilterUntilHover = primaryInputCanHover && !columnHasActiveFilter
   const columnFilterIconVisibilityClassName = hideFilterUntilHover ? "hidden group-hover:block focus-within:block [&:has(button[data-state=open])]:block" : undefined
+  const centerSelect = isSelectHeader && centersSelectCheckbox(header.getSize())
   const style = {
     transform: CSS.Transform.toString(transform),
     transition,
@@ -133,22 +132,20 @@ export function DraggableTableHeader({ header, columnFilters = [], viewMode = "n
         {...(column.id !== "select" ? attributes : {})}
         {...(column.id !== "select" ? listeners : {})}
       >
-        {/* Header content */}
         <div
-          className={`flex items-center ${isCompactHeader ? "gap-0" : "gap-1"} flex-1 min-w-0 ${isSelectHeader || isCompactHeader ? "justify-center" : ""
+          className={`flex items-center ${isCompactHeader ? "gap-0" : "gap-1"} flex-1 min-w-0 ${centerSelect || isCompactHeader ? "justify-center" : ""
           }`}
         >
           <span
             className={`whitespace-nowrap ${!isPriorityHeader && !isCompactHeader ? "overflow-hidden flex-1 min-w-0" : ""
             } ${isCompactHeader ? "flex items-center w-full justify-center" : ""
-            } ${isSelectHeader ? "flex items-center justify-center" : ""}`}
+            } ${isSelectHeader ? `flex items-center ${centerSelect ? "justify-center" : "justify-start"}` : ""}`}
           >
             {header.isPlaceholder ? null : flexRender(
               column.columnDef.header,
               header.getContext()
             )}
           </span>
-          {/* Column filter button - only show for filterable columns */}
           {!isSelectHeader && !isPriorityHeader && !isTrackerIconHeader && !isStatusIconHeader && onFilterChange && (
             <span className={columnFilterIconVisibilityClassName}>
               <ColumnFilterPopover
@@ -170,7 +167,6 @@ export function DraggableTableHeader({ header, columnFilters = [], viewMode = "n
         </div>
       </div>
 
-      {/* Resize handle */}
       {shouldShowSeparator && (
         <div
           onMouseDown={canResize ? header.getResizeHandler() : undefined}

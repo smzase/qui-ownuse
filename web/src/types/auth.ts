@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import type { ApiKeyPermission } from "@/lib/api-key-permissions"
+
 export type UserRole = "admin" | "user"
 
 export type UserPermission =
@@ -14,6 +16,21 @@ export type UserPermission =
   | "manage_tracker_customizations"
   | "manage_logs"
   | "manage_updates"
+
+export interface ApiKey {
+  id: number
+  name: string
+  createdAt: string
+  lastUsedAt?: string
+  permissions: ApiKeyPermission[]
+  instanceIds: number[]
+}
+
+export interface ApiKeyRequest {
+  name: string
+  permissions: ApiKeyPermission[]
+  instanceIds: number[]
+}
 
 export interface User {
   id?: number

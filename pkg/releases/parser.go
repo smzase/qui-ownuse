@@ -6,13 +6,17 @@ package releases
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/autobrr/go-cache/ttlcache"
 	"github.com/autobrr/rls"
+	"github.com/autobrr/rls/taginfo"
 
 	"github.com/autobrr/qui/pkg/stringutils"
 )
@@ -32,17 +36,13 @@ var hdrTagMatchers = []struct {
 
 var trailingTokenRegexCache sync.Map
 
-// Parser caches rls parsing results so we do not repeatedly parse the same release names.
-//
-// github.com/autobrr/rls is the autobrr fork: fix a parse bug there and bump go.mod.
-// enrichReleaseHDR still covers the HDR10+ forms that rls misreads, and
-// enrichEpisodeRange applies the qui rule that a multi-episode range is a pack.
+var releaseBuilder = rls.NewTagBuilder().Init(taginfo.All())
+
 type Parser struct {
 	cache         *ttlcache.Cache[string, *rls.Release]
 	keyNormalizer *stringutils.Normalizer[string, string]
 }
 
-// NewParser returns a parser with the provided TTL for cached entries.
 func NewParser(ttl time.Duration) *Parser {
 	cache := ttlcache.New[string, *rls.Release](
 		ttlcache.SetDefaultTTL(ttl))
@@ -52,16 +52,12 @@ func NewParser(ttl time.Duration) *Parser {
 	}
 }
 
-// NewDefaultParser returns a parser using the default TTL.
 func NewDefaultParser() *Parser {
 	return NewParser(defaultParserTTL)
 }
 
-// DefaultParser is a statically allocated default parser; constructing one per call
-// leaks a ttlcache goroutine.
 var DefaultParser = NewDefaultParser()
 
-// Parse returns the parsed release metadata for name.
 func (p *Parser) Parse(name string) *rls.Release {
 	if p == nil {
 		return &rls.Release{}
@@ -70,10 +66,6 @@ func (p *Parser) Parse(name string) *rls.Release {
 	if p.keyNormalizer != nil {
 		key = p.keyNormalizer.Normalize(name)
 	}
-	// Sanitize here: raw non-UTF-8 bytes (e.g. "á" as Latin-1 0xe1) otherwise reach
-	// regexp.Compile in enrichReleaseHDR and panic via MustCompile. Names read from
-	// torrent files and qBt file lists are already sanitized at their ingestion
-	// boundaries.
 	key = stringutils.SanitizeUTF8(key)
 	if key == "" {
 		return &rls.Release{}
@@ -82,18 +74,40 @@ func (p *Parser) Parse(name string) *rls.Release {
 	if cached, ok := p.cache.Get(key); ok {
 		return cached
 	}
+	if release := p.listingRelease(key); release != nil {
+		p.cache.Set(key, release, ttlcache.DefaultTTL)
+		return release
+	}
 
-	release := rls.ParseString(key)
+	tags, end := rls.ParseTagsString(key)
+	release := releaseBuilder.Build(slices.Clone(tags), end)
 	enrichReleaseHDR(key, &release)
+	enrichUHDWebSource(&release)
 	enrichEpisodeRange(&release)
 	p.cache.Set(key, &release, ttlcache.DefaultTTL)
 	return &release
 }
 
-// enrichEpisodeRange turns a multi-episode release such as "S00E02-E05" into a
-// pack. rls reports it as its first episode, so the pack looks like a single
-// episode, but it keeps the whole list in SeriesEpisodes. Done at parse time so
-// the result lands in the cache.
+func enrichUHDWebSource(release *rls.Release) {
+	if release.Source != "UHD.BluRay" {
+		return
+	}
+	bareUHD := false
+	for _, tag := range release.Tags() {
+		if !tag.Is(rls.TagTypeSource) {
+			continue
+		}
+		if strings.EqualFold(fmt.Sprintf("%o", tag), "UHD") {
+			bareUHD = true
+			continue
+		}
+		if source := tag.Normalize(); bareUHD && strings.HasPrefix(strings.ToUpper(source), "WEB") {
+			release.Source = "UHD." + source
+		}
+		return
+	}
+}
+
 func enrichEpisodeRange(release *rls.Release) {
 	if release == nil || release.Episode == 0 {
 		return
@@ -101,26 +115,14 @@ func enrichEpisodeRange(release *rls.Release) {
 	if !IsEpisodeRange(release) {
 		return
 	}
-	// A season 0 pack carries no season number, so Series alone cannot mark it as
-	// a pack. Set the type as well and let the episode number go.
 	release.Episode = 0
 	release.Type = rls.Series
 }
 
-// IsEpisodeRange reports whether the release names two or more distinct
-// episodes, such as "S01E05E06". Parse turns such a release into a pack
-// (Episode 0), and this predicate is what still tells it apart from a full
-// season pack: a range keeps its episode list in SeriesEpisodes, a full pack
-// has none.
 func IsEpisodeRange(release *rls.Release) bool {
 	if release == nil {
 		return false
 	}
-	// Once a tag in the SxxEyy scheme is present, only those tags count:
-	// "S23E19.Episode.1174" names one episode under two schemes, and rls lists
-	// both numbers as series tags. An absolute-only name such as
-	// "Show - 01 - 12" keeps all its tags. The %o verb is the tag's original
-	// capture (see rls.Tag.Format).
 	var tags, scheme []rls.Tag
 	for _, tag := range release.Tags() {
 		if !tag.Is(rls.TagTypeSeries) {
@@ -134,8 +136,6 @@ func IsEpisodeRange(release *rls.Release) bool {
 	if len(scheme) > 0 {
 		tags = scheme
 	}
-	// Count distinct episodes, not entries: a file path names the same episode
-	// twice ("Show.S11E11-GRP/Show.S11E11-GRP.mkv") and that is still one episode.
 	first := [2]int{-1, -1}
 	for _, tag := range tags {
 		series, _ := tag.Series()
@@ -151,8 +151,6 @@ func IsEpisodeRange(release *rls.Release) bool {
 	return false
 }
 
-// seasonEpisodeScheme matches the original capture of a series tag written as
-// S01E05, S01E05E06, 1x05, or a bare E06 continuation, and not as "Episode 6".
 var seasonEpisodeScheme = regexp.MustCompile(`(?i)^(?:[se]|\d+x)\d`)
 
 func enrichReleaseHDR(rawName string, release *rls.Release) {
@@ -203,8 +201,6 @@ func shouldScanRawHDR(release *rls.Release) bool {
 	return false
 }
 
-// NormalizeHDRTags deduplicates and canonicalizes a slice of HDR tag strings.
-// HDR10 is subsumed by HDR10+ when both are present. Returns nil for empty input.
 func NormalizeHDRTags(tags []string) []string {
 	seen := make(map[string]struct{}, len(tags))
 	hasHDR10Plus := false
@@ -332,15 +328,15 @@ func trailingTokenRegexes(token string) []*regexp.Regexp {
 	return actual.([]*regexp.Regexp)
 }
 
-// CanonicalHDRTag maps an HDR tag string to its canonical form.
-// For example, "HDR10P", "HDR10PLUS", and "HDR10+" all map to "HDR10+".
+var hdrTagSeparators = strings.NewReplacer(" ", "", ".", "", "_", "", "-", "")
+
 func CanonicalHDRTag(tag string) string {
 	upper := strings.ToUpper(strings.TrimSpace(tag))
 	if upper == "" {
 		return ""
 	}
 
-	key := strings.NewReplacer(" ", "", ".", "", "_", "", "-", "").Replace(upper)
+	key := hdrTagSeparators.Replace(upper)
 
 	switch key {
 	case "DOVI", "DOLBYVISION", "DV":
@@ -358,7 +354,6 @@ func CanonicalHDRTag(tag string) string {
 	}
 }
 
-// Clear removes a cached entry.
 func (p *Parser) Clear(name string) {
 	if p == nil {
 		return
@@ -371,4 +366,39 @@ func (p *Parser) Clear(name string) {
 		return
 	}
 	p.cache.Delete(key)
+}
+
+var listingYear = regexp.MustCompile(`\S (\d{4}) [^\d\[\]]*$`)
+
+func (p *Parser) listingRelease(name string) *rls.Release {
+	rest, ok := strings.CutSuffix(name, "]")
+	if !ok {
+		return nil
+	}
+	title, inner, ok := strings.CutLast(rest, "[")
+	if !ok || !strings.Contains(inner, ".") || strings.ContainsFunc(inner, unicode.IsSpace) {
+		return nil
+	}
+	match := listingYear.FindStringSubmatchIndex(title)
+	if match == nil {
+		return nil
+	}
+	release := p.Parse(inner)
+	listing := titleWords(title[:match[2]])
+	words := titleWords(release.Title)
+	if len(words) == 0 || slices.ContainsFunc(words, func(word string) bool { return !slices.Contains(listing, word) }) {
+		return nil
+	}
+	if release.Year == 0 && release.Series == 0 {
+		withYear := *release
+		withYear.Year, _ = strconv.Atoi(title[match[2]:match[3]])
+		return &withYear
+	}
+	return release
+}
+
+func titleWords(name string) []string {
+	return strings.FieldsFunc(stringutils.NormalizeForMatching(name), func(r rune) bool {
+		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+	})
 }

@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/stretchr/testify/require"
 
 	"github.com/autobrr/qui/internal/models"
@@ -17,9 +16,6 @@ import (
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
-// Tag changes go through the full tag methods: qBittorrent 5.1 gets one
-// setTags for each tag set, older versions one addTags or removeTags for each
-// tag, and qui syncs after the edits so the list shows the new tags.
 func TestApplyTagChanges(t *testing.T) {
 	const (
 		hashA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -50,7 +46,7 @@ func TestApplyTagChanges(t *testing.T) {
 			sm := qbittorrent.NewSyncManager(clientPool, nil)
 			client, err := sm.GetClient(t.Context(), instance.ID)
 			require.NoError(t, err)
-			require.NoError(t, client.GetSyncManager().Sync(t.Context()))
+			require.NoError(t, client.SyncOwner().Sync(t.Context()))
 
 			svc := NewService(Config{}, instanceStore, nil, nil, nil, sm, nil, nil, nil, nil)
 			syncs := stub.Syncs()
@@ -65,10 +61,9 @@ func TestApplyTagChanges(t *testing.T) {
 			require.Equal(t, []string{"keep", "new1"}, stub.Tags(hashA))
 			require.Equal(t, []string{"new1", "new2"}, stub.Tags(hashB))
 			require.Eventually(t, func() bool { return stub.Syncs() > syncs }, 5*time.Second, 10*time.Millisecond)
-			// The list reads this cache, so the sync must put the new tags in it.
 			require.Eventually(t, func() bool {
 				cached := map[string][]string{}
-				for _, torrent := range client.GetSyncManager().GetTorrentsUnchecked(qbt.TorrentFilterOptions{}) {
+				for _, torrent := range client.SyncOwner().SnapshotUnchecked().Torrents() {
 					cached[torrent.Hash] = slices.Sorted(slices.Values(splitTags(torrent.Tags)))
 				}
 				return slices.Equal(cached[hashA], []string{"keep", "new1"}) && slices.Equal(cached[hashB], []string{"new1", "new2"})

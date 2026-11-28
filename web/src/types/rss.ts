@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-// RSS Types
-
 export interface RSSArticle {
   id: string
   date: string
@@ -26,12 +24,10 @@ export interface RSSFeed {
   articles?: RSSArticle[]
 }
 
-// Hierarchical structure returned by qBittorrent
 export interface RSSItems {
   [key: string]: RSSFeed | RSSItems
 }
 
-// Helper type to distinguish feeds from folders
 export function isRSSFeed(item: RSSFeed | RSSItems): item is RSSFeed {
   return "url" in item && typeof item.url === "string"
 }
@@ -70,7 +66,6 @@ export interface RSSAutoDownloadRule {
   smartFilter: boolean
   previouslyMatchedEpisodes?: string[]
   torrentParams?: RSSRuleTorrentParams
-  // Legacy fields
   addPaused?: boolean | null
   savePath?: string
   assignedCategory?: string
@@ -81,7 +76,6 @@ export type RSSRules = Record<string, RSSAutoDownloadRule>
 
 export type RSSMatchingArticles = Record<string, string[]>
 
-// Request types for RSS API
 export interface AddRSSFolderRequest {
   path: string
 }
@@ -98,7 +92,7 @@ export interface SetRSSFeedURLRequest {
 
 export interface MoveRSSItemRequest {
   itemPath: string
-  destPath?: string // Optional: empty moves item to root
+  destPath?: string
 }
 
 export interface RemoveRSSItemRequest {

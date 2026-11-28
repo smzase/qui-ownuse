@@ -3,9 +3,6 @@ package handlers
 import (
 	"context"
 	"net/http"
-	"strconv"
-
-	"github.com/go-chi/chi/v5"
 
 	"github.com/autobrr/qui/internal/api/ctxkeys"
 	"github.com/autobrr/qui/internal/models"
@@ -44,9 +41,4 @@ func instanceSharedForRequest(ctx context.Context, ownerID int) bool {
 
 func isAdmin(r *http.Request) bool {
 	return currentUserRole(r) == string(models.UserRoleAdmin)
-}
-
-func instanceIDParam(r *http.Request) (int, bool) {
-	id, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
-	return id, err == nil
 }

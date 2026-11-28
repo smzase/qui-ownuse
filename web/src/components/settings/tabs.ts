@@ -5,13 +5,15 @@
 
 // i18n-namespace: settings
 
-/** Nav sections in display order. A group without a label renders its tabs without a heading. */
 export const SETTINGS_NAV_GROUPS = [
   {
     labelKey: "nav.general",
     tabs: [
       { tab: "application", labelKey: "tabs.application" },
       { tab: "datetime", labelKey: "tabs.dateTime" },
+      { tab: "display-profiles", labelKey: "tabs.displayProfiles" },
+      { tab: "statistics", labelKey: "tabs.statistics" },
+      { tab: "trackers", labelKey: "tabs.trackers" },
       { tab: "themes", labelKey: "tabs.premiumThemes" },
     ],
   },
@@ -24,6 +26,7 @@ export const SETTINGS_NAV_GROUPS = [
       { tab: "integrations", labelKey: "tabs.integrations" },
       { tab: "notifications", labelKey: "tabs.notifications" },
       { tab: "external-programs", labelKey: "tabs.externalPrograms" },
+      { tab: "shares", labelKey: "tabs.shares" },
     ],
   },
   {
@@ -40,7 +43,6 @@ export const SETTINGS_NAV_GROUPS = [
 
 export type SettingsTab = (typeof SETTINGS_NAV_GROUPS)[number]["tabs"][number]["tab"]
 
-/** Tab values as they appear in the URL search parameter. The cast gives z.enum the tuple it needs. */
 export const SETTINGS_TABS = SETTINGS_NAV_GROUPS.flatMap(group => group.tabs.map(entry => entry.tab)) as [SettingsTab, ...SettingsTab[]]
 
 export const DEFAULT_SETTINGS_TAB: SettingsTab = "application"

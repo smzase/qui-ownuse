@@ -4,13 +4,15 @@
 package qbittorrent
 
 import (
+	"cmp"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"maps"
 	"net"
 	"net/url"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -18,58 +20,58 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/autobrr/go-cache/ttlcache"
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/expr-lang/expr"
 	"github.com/expr-lang/expr/vm"
-	"github.com/lithammer/fuzzysearch/fuzzy"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent/prefcatalog"
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
+	"github.com/autobrr/qui/internal/secrets"
 	"github.com/autobrr/qui/internal/services/trackericons"
+	"github.com/autobrr/qui/internal/trackergroup"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/stringutils"
 )
 
-// FilesManager interface for caching torrent files.
-// IMPORTANT: All returned qbt.TorrentFiles slices must be treated as read-only
-// to preserve cache integrity. Do not append, modify, or re-slice.
 type FilesManager interface {
-	GetCachedFiles(ctx context.Context, instanceID int, hash string) (qbt.TorrentFiles, error)
-	// GetCachedFilesBatch returns cached files for a set of torrents and the hashes that were missing/stale.
-	// A row older than maxAge is stale; zero maxAge means the implementation's default freshness.
-	// Callers must pass hashes already trimmed/normalized (e.g. uppercase hex)
-	// because implementations treat the provided keys as-is when populating lookups and cache metadata.
 	GetCachedFilesBatch(ctx context.Context, instanceID int, hashes []string, maxAge time.Duration) (map[string]qbt.TorrentFiles, []string, error)
-	CacheFiles(ctx context.Context, instanceID int, hash string, files qbt.TorrentFiles) error
-	CacheFilesBatch(ctx context.Context, instanceID int, files map[string]qbt.TorrentFiles) error
+	GetCachedFilesBatchWithMeta(ctx context.Context, instanceID int, hashes []string) (map[string]CachedFilesEntry, error)
+	CacheFilesBatch(ctx context.Context, instanceID int, writes map[string]CachedFilesWrite) error
 	InvalidateCache(ctx context.Context, instanceID int, hash string) error
 }
 
+type CachedFilesWrite struct {
+	Files qbt.TorrentFiles
+	Print *int64
+}
+
+type CachedFilesEntry struct {
+	Files    qbt.TorrentFiles
+	Print    *int64
+	SyncedAt time.Time
+}
+
 type torrentFilesClient interface {
-	getTorrentsByHashes(hashes []string) []qbt.Torrent
+	getTorrentsByHashes(hashes []infohash.Hash) []*qbt.Torrent
+	getTorrentsByHashesUnchecked(hashes []infohash.Hash) []*qbt.Torrent
 	GetFilesInformationCtx(ctx context.Context, hash string) (*qbt.TorrentFiles, error)
 }
 
-type torrentLookup interface {
-	GetTorrent(hash string) (qbt.Torrent, bool)
-}
-
-// TorrentCompletionHandler is invoked when a torrent transitions to a completed state.
 type TorrentCompletionHandler func(ctx context.Context, instanceID int, torrent qbt.Torrent)
 
-// TorrentAddedHandler is invoked with the torrents that one sync first sees as new.
-type TorrentAddedHandler func(ctx context.Context, instanceID int, torrents []qbt.Torrent)
+type TorrentAddedHandler func(ctx context.Context, instanceID int, torrents []*qbt.Torrent)
 
-// Global URL cache for domain extraction - shared across all sync managers
 var urlCache = ttlcache.New[string, string](ttlcache.SetDefaultTTL(5 * time.Minute))
 
 type filesCacheContextKey struct{}
 type filesCacheMaxAgeContextKey struct{}
+type filesCacheModeContextKey struct{}
 type fileFetchLimitContextKey struct{}
 type postAddBulkActionRetryContextKey struct{}
 type postAddFileFetchRetryContextKey struct{}
@@ -98,41 +100,38 @@ var errPostAddRecheckNotReady = errors.New("torrent not ready for recheck after 
 
 type bulkActionTorrentSyncer interface {
 	Sync(ctx context.Context) error
-	GetTorrentMap(options qbt.TorrentFilterOptions) map[string]qbt.Torrent
+	snapshot() torrentIndex
 }
 
-// WithForceFilesRefresh returns a context that bypasses the cached torrent files snapshot.
+type ownerSyncer struct{ owner *syncowner.Owner }
+
+func (s ownerSyncer) Sync(ctx context.Context) error { return s.owner.Sync(ctx) }
+func (s ownerSyncer) snapshot() torrentIndex         { return snapshotIndex(s.owner.Snapshot()) }
+
 func WithForceFilesRefresh(ctx context.Context) context.Context {
 	return context.WithValue(ctx, filesCacheContextKey{}, true)
 }
 
-// WithFilesCacheMaxAge returns a context under which [SyncManager.GetTorrentFilesBatch]
-// serves cached file lists up to maxAge old instead of the files manager's default
-// freshness window. Use it for readers that re-check the disk themselves and only
-// need the file names. A file list changes on renames and priority edits, and the
-// ones made through qui invalidate the row. [WithForceFilesRefresh] wins when both
-// are set.
 func WithFilesCacheMaxAge(ctx context.Context, maxAge time.Duration) context.Context {
 	return context.WithValue(ctx, filesCacheMaxAgeContextKey{}, maxAge)
 }
 
-// WithFileFetchLimit returns a context under which [SyncManager.GetTorrentFilesBatch]
-// holds at most limit of the file-fetch slots of the instance at once, so a
-// background reader leaves the other slots to cross-seed adds.
+func WithFilesUntilChanged(ctx context.Context) context.Context {
+	return context.WithValue(ctx, filesCacheModeContextKey{}, filesCacheUntilChanged)
+}
+
+func WithFilesUntilChangedOrStale(ctx context.Context) context.Context {
+	return context.WithValue(ctx, filesCacheModeContextKey{}, filesCacheUntilChangedOrStale)
+}
+
 func WithFileFetchLimit(ctx context.Context, limit int) context.Context {
 	return context.WithValue(ctx, fileFetchLimitContextKey{}, limit)
 }
 
-// WithPostAddBulkActionRetry lets a bulk action wait longer for a torrent that
-// was just added and may not be visible in qBittorrent sync data yet.
 func WithPostAddBulkActionRetry(ctx context.Context) context.Context {
 	return context.WithValue(ctx, postAddBulkActionRetryContextKey{}, true)
 }
 
-// WithPostAddFileFetchRetry opts [SyncManager.GetTorrentFilesBatch] into bounded
-// retries for qBittorrent's post-add visibility window. The batch call treats
-// nil or empty responses as not ready and returns terminal per-hash errors
-// alongside any successful results.
 func WithPostAddFileFetchRetry(ctx context.Context) context.Context {
 	return context.WithValue(ctx, postAddFileFetchRetryContextKey{}, true)
 }
@@ -144,6 +143,11 @@ func forceFilesRefresh(ctx context.Context) bool {
 
 func filesCacheMaxAge(ctx context.Context) time.Duration {
 	value, _ := ctx.Value(filesCacheMaxAgeContextKey{}).(time.Duration)
+	return value
+}
+
+func filesCacheModeOf(ctx context.Context) filesCacheMode {
+	value, _ := ctx.Value(filesCacheModeContextKey{}).(filesCacheMode)
 	return value
 }
 
@@ -162,35 +166,17 @@ func postAddFileFetchRetry(ctx context.Context) bool {
 	return ok && value
 }
 
-// CacheMetadata describes whether torrent response data came from a recent
-// qBittorrent sync or from the last retained cache snapshot.
 type CacheMetadata struct {
-	// Source is "fresh" when the last successful sync is within the response
-	// freshness window; otherwise it is "cache".
-	Source string `json:"source"`
-	// Age is the whole-second age of the last successful sync.
-	Age int `json:"age"`
-	// IsStale reports whether the last successful sync is outside the response
-	// freshness window.
-	IsStale bool `json:"isStale"`
-	// NextRefresh is the RFC3339 time when the next refresh is expected.
+	Source      string `json:"source"`
+	Age         int    `json:"age"`
+	IsStale     bool   `json:"isStale"`
 	NextRefresh string `json:"nextRefresh"`
 }
 
-// NormalizeConnectionStatus returns the canonical wire value used by REST and
-// stream instance metadata for qBittorrent connection state.
 func NormalizeConnectionStatus(status string) string {
 	return strings.ToLower(strings.TrimSpace(status))
 }
 
-// NewCacheMetadata derives the freshness signal from the last successful sync.
-// A zero lastSuccessfulSync means the age is unknown, so no cache metadata is emitted.
-// Data stays fresh for the expected torrent response cadence; anything older is
-// reported as cached and stale so the UI can flag it after a sync window is
-// missed. Age is still rounded down to whole seconds for display; freshness is
-// calculated from the full duration. lastSuccessfulSync must be the last
-// SUCCESSFUL sync time, not the last attempt, otherwise a failing instance would
-// falsely report as fresh.
 func NewCacheMetadata(lastSuccessfulSync, now time.Time) *CacheMetadata {
 	if lastSuccessfulSync.IsZero() {
 		return nil
@@ -213,7 +199,6 @@ func NewCacheMetadata(lastSuccessfulSync, now time.Time) *CacheMetadata {
 	}
 }
 
-// TrackerHealth identifies tracker-side failure states that are surfaced with torrent rows.
 type TrackerHealth string
 
 const (
@@ -222,69 +207,47 @@ const (
 	TrackerHealthError        TrackerHealth = "tracker_error"
 )
 
-// TorrentView extends qBittorrent's torrent with UI-specific metadata.
-// Uses pointer embedding to avoid unnecessary copies of the large qbt.Torrent struct.
 type TorrentView struct {
 	*qbt.Torrent
-	// These fields shadow backend-only qbt.Torrent fields so they never reach
-	// list/SSE JSON. MagnetURI is fetched on demand (issue #2328),
-	// HasMetadata is used only by orphan scans, and the announce flags only by
-	// the tracker health pass, which sends its verdict as TrackerHealth.
-	// *struct{} makes accidental promoted reads fail to compile; readers must
-	// go through .Torrent.
 	MagnetURI             *struct{}     `json:"magnet_uri,omitempty"`
 	HasMetadata           *struct{}     `json:"has_metadata,omitempty"`
 	HasTrackerWarning     *struct{}     `json:"has_tracker_warning,omitempty"`
 	HasTrackerError       *struct{}     `json:"has_tracker_error,omitempty"`
 	HasOtherAnnounceError *struct{}     `json:"has_other_announce_error,omitempty"`
 	TrackerHealth         TrackerHealth `json:"tracker_health,omitempty"`
-	// Reannounce, Popularity and Private are nil when the instance does not
-	// send them in the torrent list (before Web API 2.10.0, and Private also
-	// for a torrent without metadata). The decoded zero would read as "now",
-	// 0.00 and "No".
-	Reannounce *int64   `json:"reannounce,omitempty"`
-	Popularity *float64 `json:"popularity,omitempty"`
-	Private    *bool    `json:"private,omitempty"`
+	QuiHelper             string        `json:"qui_helper,omitempty"`
+	CopyGroup             *CopyGroupRow `json:"copy_group,omitempty"`
+	Reannounce            *int64        `json:"reannounce,omitempty"`
+	Popularity            *float64      `json:"popularity,omitempty"`
+	Private               *bool         `json:"private,omitempty"`
 }
 
-// PrivateUnknown reports whether qBittorrent sent no private value for t, so
-// t.Private holds the false that go-qbittorrent decodes. qBittorrent sends
-// private and has_metadata from 5.0, and sends private only for a torrent with
-// metadata: a magnet link has none until its metadata arrives.
 func PrivateUnknown(t *qbt.Torrent) bool {
 	return t.HasMetadata == nil || !*t.HasMetadata
 }
 
-// rowValues holds copies of the optional values of one row, so that a row does
-// not point into the torrent. The SSE stream copies them again for the page
-// that it keeps.
 type rowValues struct {
 	reannounce int64
 	popularity float64
 	private    bool
 }
 
-// rowBuilder builds the list/SSE rows of one instance. The optional values of
-// all its rows share one allocation.
 type rowBuilder struct {
-	reannounce, popularity bool // the instance sends them in the torrent list
+	reannounce, popularity bool
 	values                 []rowValues
+	helpers                snapshotHelpers
 }
 
-// newRowBuilder returns a builder for n rows of the instance of c.
-func (c *Client) newRowBuilder(n int) rowBuilder {
-	b := rowBuilder{reannounce: c.Supports(CapLiveReannounce), popularity: c.Supports(CapListFieldsV5)}
+func (c *Client) newRowBuilder(n int, helpers HelperTorrents, snapshot *qbt.SyncSnapshot) rowBuilder {
+	b := rowBuilder{reannounce: c.Supports(CapLiveReannounce), popularity: c.Supports(CapListFieldsV5), helpers: helpersOf(snapshot, helpers, c.instanceID)}
 	if b.reannounce || b.popularity {
 		b.values = make([]rowValues, n)
 	}
 	return b
 }
 
-// view builds row i for t. A builder without values, for an instance that
-// sends neither Reannounce nor Popularity, allocates for a row with a known
-// Private.
 func (b *rowBuilder) view(i int, t *qbt.Torrent, health TrackerHealth) TorrentView {
-	tv := TorrentView{Torrent: t, TrackerHealth: health}
+	tv := TorrentView{Torrent: t, TrackerHealth: health, QuiHelper: b.helpers.kind(t)}
 	privateKnown := !PrivateUnknown(t)
 	if !b.reannounce && !b.popularity && !privateKnown {
 		return tv
@@ -308,80 +271,68 @@ func (b *rowBuilder) view(i int, t *qbt.Torrent, health TrackerHealth) TorrentVi
 	return tv
 }
 
-// CrossInstanceTorrentView extends TorrentView with cross-instance metadata.
-// Uses pointer embedding to avoid unnecessary copies of the large qbt.Torrent struct.
 type CrossInstanceTorrentView struct {
 	*TorrentView
 	InstanceID   int    `json:"instance_id"`
 	InstanceName string `json:"instance_name"`
 }
 
-// InstanceMeta provides real-time instance auth/decryption and connection status
-// for SSE subscribers.
 type InstanceMeta struct {
-	// Connected mirrors the current client health for an active instance.
-	Connected bool `json:"connected"`
-	// HasDecryptionError reports whether stored credentials currently fail to decrypt.
-	HasDecryptionError bool `json:"hasDecryptionError"`
-	// RecentErrors carries the same recent instance errors exposed by the REST instance response.
-	RecentErrors []InstanceError `json:"recentErrors,omitempty"`
-	// ConnectionStatus is the normalized qBittorrent connection status, or "disabled" for inactive instances.
-	ConnectionStatus string `json:"connectionStatus,omitempty"`
+	Connected          bool            `json:"connected"`
+	HasDecryptionError bool            `json:"hasDecryptionError"`
+	RecentErrors       []InstanceError `json:"recentErrors,omitempty"`
+	ConnectionStatus   string          `json:"connectionStatus,omitempty"`
 }
 
-// InstanceError represents a recent error for an instance (mirrors models.InstanceError for SSE).
 type InstanceError struct {
 	ID           int    `json:"id"`
 	InstanceID   int    `json:"instanceId"`
 	ErrorType    string `json:"errorType"`
 	ErrorMessage string `json:"errorMessage"`
-	OccurredAt   string `json:"occurredAt"` // ISO8601 string for JSON
+	OccurredAt   string `json:"occurredAt"`
 }
 
-// TorrentResponse contains a page of torrent rows plus sidebar, instance, and
-// qBittorrent metadata for the same view.
 type TorrentResponse struct {
-	Torrents              []TorrentView              `json:"torrents"`
-	CrossInstanceTorrents []CrossInstanceTorrentView `json:"cross_instance_torrents,omitempty"`
-	Total                 int                        `json:"total"`
-	ActiveTaskCount       int                        `json:"activeTaskCount"`
-	Stats                 *TorrentStats              `json:"stats,omitempty"`
-	Counts                *TorrentCounts             `json:"counts,omitempty"`      // Include counts for sidebar
-	Categories            map[string]qbt.Category    `json:"categories,omitempty"`  // Include categories for sidebar
-	Tags                  []string                   `json:"tags,omitempty"`        // Include tags for sidebar
-	ServerState           *qbt.ServerState           `json:"serverState,omitempty"` // Include server state for Dashboard
-	AppInfo               *AppInfo                   `json:"appInfo,omitempty"`     // Include qBittorrent application info
-	UseSubcategories      bool                       `json:"useSubcategories"`      // Whether subcategories are enabled
-	HasMore               bool                       `json:"hasMore"`               // Whether more pages are available
-	SessionID             string                     `json:"sessionId,omitempty"`   // Optional session tracking
-	CacheMetadata         *CacheMetadata             `json:"cacheMetadata,omitempty"`
-	// TrackerHealthSupported reports capability even when this response skipped inline tracker hydration.
-	TrackerHealthSupported bool          `json:"trackerHealthSupported"`
-	IsCrossInstance        bool          `json:"isCrossInstance"`        // Whether this is a cross-instance response
-	PartialResults         bool          `json:"partialResults"`         // Whether some instances failed to respond
-	InstanceMeta           *InstanceMeta `json:"instanceMeta,omitempty"` // Real-time instance health for SSE
-	// WebAPIVersions maps each instance in the response to its Web API version, "" while unknown.
-	WebAPIVersions map[int]string `json:"webAPIVersions,omitempty"`
+	Torrents               []TorrentView              `json:"torrents"`
+	CrossInstanceTorrents  []CrossInstanceTorrentView `json:"cross_instance_torrents,omitempty"`
+	Total                  int                        `json:"total"`
+	ActiveTaskCount        int                        `json:"activeTaskCount"`
+	Stats                  *TorrentStats              `json:"stats,omitempty"`
+	Counts                 *TorrentCounts             `json:"counts,omitempty"`
+	Categories             map[string]qbt.Category    `json:"categories,omitempty"`
+	Tags                   []string                   `json:"tags,omitempty"`
+	ServerState            *qbt.ServerState           `json:"serverState,omitempty"`
+	AppInfo                *AppInfo                   `json:"appInfo,omitempty"`
+	UseSubcategories       bool                       `json:"useSubcategories"`
+	HasMore                bool                       `json:"hasMore"`
+	SessionID              string                     `json:"sessionId,omitempty"`
+	CacheMetadata          *CacheMetadata             `json:"cacheMetadata,omitempty"`
+	TrackerHealthSupported bool                       `json:"trackerHealthSupported"`
+	IsCrossInstance        bool                       `json:"isCrossInstance"`
+	PartialResults         bool                       `json:"partialResults"`
+	InstanceMeta           *InstanceMeta              `json:"instanceMeta,omitempty"`
+	WebAPIVersions         map[int]string             `json:"webAPIVersions,omitempty"`
+	CopyGroupsReady        *bool                      `json:"copyGroupsReady,omitempty"`
 }
 
-// TorrentStats represents aggregated torrent statistics
 type TorrentStats struct {
-	Total              int   `json:"total"`
-	Downloading        int   `json:"downloading"`
-	Seeding            int   `json:"seeding"`
-	Paused             int   `json:"paused"`
-	Error              int   `json:"error"`
-	Checking           int   `json:"checking"`
-	TotalDownloadSpeed int   `json:"totalDownloadSpeed"`
-	TotalUploadSpeed   int   `json:"totalUploadSpeed"`
-	TotalDownloadData  int64 `json:"totalDownloadData"`
-	TotalUploadData    int64 `json:"totalUploadData"`
-	TotalSize          int64 `json:"totalSize"`
-	TotalRemainingSize int64 `json:"totalRemainingSize"`
-	TotalSeedingSize   int64 `json:"totalSeedingSize"`
+	Total              int    `json:"total"`
+	Downloading        int    `json:"downloading"`
+	Seeding            int    `json:"seeding"`
+	Paused             int    `json:"paused"`
+	Error              int    `json:"error"`
+	Checking           int    `json:"checking"`
+	TotalDownloadSpeed int    `json:"totalDownloadSpeed"`
+	TotalUploadSpeed   int    `json:"totalUploadSpeed"`
+	TotalDownloadData  int64  `json:"totalDownloadData"`
+	TotalUploadData    int64  `json:"totalUploadData"`
+	TotalSize          int64  `json:"totalSize"`
+	TotalRemainingSize int64  `json:"totalRemainingSize"`
+	TotalSeedingSize   int64  `json:"totalSeedingSize"`
+	UniqueSize         *int64 `json:"uniqueSize,omitempty"`
+	UniqueSeedingSize  *int64 `json:"uniqueSeedingSize,omitempty"`
 }
 
-// DuplicateTorrentMatch represents an existing torrent that matches one or more requested hashes.
 type DuplicateTorrentMatch struct {
 	Hash          string   `json:"hash"`
 	InfohashV1    string   `json:"infohash_v1,omitempty"`
@@ -390,18 +341,11 @@ type DuplicateTorrentMatch struct {
 	MatchedHashes []string `json:"matched_hashes,omitempty"`
 }
 
-// TrackerHealthSnapshot holds the tracker health of an instance: one verdict
-// for each torrent that has tracker health. A stored snapshot never changes.
-// A refresh, a delete, or a tracker edit stores a new one, so readers use it
-// with no copy. A nil snapshot means that the instance has no tracker health
-// yet: it gives no label and a count of 0.
 type TrackerHealthSnapshot struct {
 	byHash map[string]TrackerHealth
 	counts map[TrackerHealth]int
 }
 
-// NewTrackerHealthSnapshot builds a snapshot from one verdict per torrent hash.
-// The snapshot keeps the map, so the caller must not change it after the call.
 func NewTrackerHealthSnapshot(byHash map[string]TrackerHealth) *TrackerHealthSnapshot {
 	counts := make(map[TrackerHealth]int, 3)
 	for _, health := range byHash {
@@ -410,7 +354,6 @@ func NewTrackerHealthSnapshot(byHash map[string]TrackerHealth) *TrackerHealthSna
 	return &TrackerHealthSnapshot{byHash: byHash, counts: counts}
 }
 
-// Health returns the verdict for one torrent, or "" when it has no label.
 func (s *TrackerHealthSnapshot) Health(hash string) TrackerHealth {
 	if s == nil {
 		return ""
@@ -418,7 +361,6 @@ func (s *TrackerHealthSnapshot) Health(hash string) TrackerHealth {
 	return s.byHash[hash]
 }
 
-// Count returns the number of torrents with the verdict.
 func (s *TrackerHealthSnapshot) Count(health TrackerHealth) int {
 	if s == nil {
 		return 0
@@ -426,58 +368,46 @@ func (s *TrackerHealthSnapshot) Count(health TrackerHealth) int {
 	return s.counts[health]
 }
 
-// writeCounts sets the sidebar status count of each verdict.
 func (s *TrackerHealthSnapshot) writeCounts(status map[string]int) {
 	for _, health := range []TrackerHealth{TrackerHealthUnregistered, TrackerHealthDown, TrackerHealthError} {
 		status[string(health)] = s.Count(health)
 	}
 }
 
-// ValidatedTrackerMapping holds the current tracker-to-hash relationships used
-// by tracker filters and health counts.
-//
-// Each tracker health pass builds it from the MainData trackers map, scoped to
-// the current torrent list. Direct tracker edits update the mapping immediately.
-// This keeps requests from walking MainData.Trackers on every call.
 type ValidatedTrackerMapping struct {
-	HashToDomains  map[string]map[string]struct{} // hash -> set of domains
-	DomainToHashes map[string]map[string]struct{} // domain -> set of hashes
+	HashToDomains  map[string]map[string]struct{}
+	DomainToHashes map[string]map[string]struct{}
 	UpdatedAt      time.Time
 
-	// domainSnapshot memoizes the DomainToHashes copy that
-	// getAuthoritativeDomainToHashes hands to counts passes, with the mapping
-	// generation it was copied from. Guarded by validatedTrackerMu; shared
-	// read-only between callers of the same generation.
 	domainSnapshot    map[string]map[string]struct{}
 	domainSnapshotGen uint64
 }
 
-// TrackerCustomizationLister provides access to tracker customizations for sorting.
 type TrackerCustomizationLister interface {
 	List(ctx context.Context) ([]*models.TrackerCustomization, error)
 }
 
 type SyncManager struct {
-	clientPool   *ClientPool
-	exprCache    *ttlcache.Cache[string, *vm.Program]
-	filesManager atomic.Value // stores FilesManager interface value
-	// filesChangedHandler runs after qui renames the files of a torrent or
-	// drops its file list from the file cache.
+	clientPool          *ClientPool
+	exprCache           *ttlcache.Cache[string, *vm.Program]
+	filesManager        atomic.Value
 	filesChangedHandler atomic.Pointer[func(instanceID int, hash string)]
+	filesInvalidations  filesInvalidations
+	copyGroups          atomic.Pointer[CopyGroups]
+	instanceName        func(ctx context.Context, instanceID int) (string, error)
 
-	// Providers used for testing and specialized flows; nil defaults to live clients.
 	torrentFilesClientProvider func(ctx context.Context, instanceID int) (torrentFilesClient, error)
 	torrentLookupProvider      func(ctx context.Context, instanceID int) (torrentLookup, error)
 
-	syncDebounceMu      sync.Mutex
-	debouncedSyncTimers map[int]*time.Timer
-	// syncDebounceSince holds when the oldest hint not yet synced arrived.
+	syncDebounceMu        sync.Mutex
+	debouncedSyncTimers   map[int]*time.Timer
 	syncDebounceSince     map[int]time.Time
 	syncDebounceDelay     time.Duration
 	syncDebounceMinJitter time.Duration
 
-	// categoryVersions holds each instance's version answer for
-	// InstanceFolders.
+	writeTimesMu sync.Mutex
+	writeTimes   map[int]time.Time
+
 	categoryVersionsMu sync.Mutex
 	categoryVersions   map[int]categoryVersion
 
@@ -485,65 +415,49 @@ type SyncManager struct {
 	fileFetchSem           map[int]chan struct{}
 	fileFetchMaxConcurrent int
 
-	// Background tracker health cache - refreshed periodically per instance
-	trackerHealthMu      sync.RWMutex
-	trackerHealthCache   map[int]*TrackerHealthSnapshot
-	trackerHealthCancel  map[int]context.CancelFunc // cancel funcs for background loops
-	trackerHealthKick    map[int]chan struct{}      // early-pass requests, see KickTrackerHealthRefresh
-	trackerHealthRefresh time.Duration              // refresh interval (default 60s)
-	// qBittorrent reports "updating" right after an announce, so a kicked pass
-	// waits the settle delay after the latest kick for the outcome to land. Kicked
-	// passes are full-library rebuilds, so they are rate-limited; the ticker still
-	// catches anything a burst coalesces away.
+	trackerHealthMu           sync.RWMutex
+	trackerHealthLoops        sync.WaitGroup
+	trackerHealthCache        map[int]*TrackerHealthSnapshot
+	trackerHealthCancel       map[int]context.CancelFunc
+	trackerHealthKick         map[int]chan struct{}
+	trackerHealthSeen         map[int]chan seenTrackers
+	trackerHealthPassAt       map[int]time.Time
+	trackerHealthRefresh      time.Duration
 	trackerHealthKickSettle   time.Duration
 	trackerHealthKickInterval time.Duration
-	// The announce flags stay the same when only a tracker message changes, so
-	// a flagged torrent's details are fetched again after this age.
 	trackerHealthDetailMaxAge time.Duration
 	trackerHealthFlagged      map[int]*trackerDetails
-	// automationTrackerDetails holds the details of every torrent for the
-	// automations that read a tracker status or message.
-	automationTrackerDetails map[int]*trackerDetails
+	automationTrackerDetails  map[int]*trackerDetails
 
-	// Validated tracker mapping cache - avoids stale MainData.Trackers entries.
-	// trackerMappingGen moves on every mapping write, for any instance, so
-	// cached counts can tell whether the mapping they were computed from is
-	// still current. Coarser than per instance, but always safe, and mapping
-	// writes are far rarer than the sync ticks that drive invalidation anyway.
 	validatedTrackerMu      sync.RWMutex
 	validatedTrackerMapping map[int]*ValidatedTrackerMapping
 	trackerMappingGen       atomic.Uint64
 
-	// Tracker customization store for custom display names in sorting
 	trackerCustomizationStore TrackerCustomizationLister
-	// Cached tracker display name map (domain -> displayName), refreshed periodically
-	trackerDisplayNameCache *ttlcache.Cache[string, map[string]string]
+	trackerDisplayNameCache   *ttlcache.Cache[string, map[string]string]
 
-	folderCleanup atomic.Pointer[FolderCleanup]
+	folderCleanup  atomic.Pointer[FolderCleanup]
+	deleteNoter    atomic.Pointer[DeleteNoter]
+	helperTorrents atomic.Pointer[HelperTorrents]
+	changeGuard    atomic.Pointer[TorrentChangeGuard]
 
 	syncEventSinkMu sync.RWMutex
 	syncEventSink   SyncEventSink
 }
 
-// ResumeWhenCompleteOptions configure resume monitoring behavior.
 type ResumeWhenCompleteOptions struct {
-	// CheckInterval controls how frequently torrent progress is polled (default 5s).
 	CheckInterval time.Duration
-	// Timeout controls how long to wait before giving up (default 10m).
-	Timeout time.Duration
+	Timeout       time.Duration
 }
 
 type resumeWhenCompletePending struct {
-	hash string
-	// A successful resume request is not final until qBittorrent reports
-	// a stable running state; files-checked handling can re-stop torrents.
+	hash                       string
 	resumeAttempts             int
 	awaitingResumeConfirmation bool
 	readyPolls                 int
 	resumeConfirmedPolls       int
 }
 
-// OptimisticTorrentUpdate represents a temporary optimistic update to a torrent
 type OptimisticTorrentUpdate struct {
 	State         qbt.TorrentState `json:"state"`
 	OriginalState qbt.TorrentState `json:"originalState"`
@@ -551,9 +465,6 @@ type OptimisticTorrentUpdate struct {
 	Action        string           `json:"action"`
 }
 
-// NewSyncManager creates a new sync manager.
-// The trackerCustomizationStore parameter enables custom display names for tracker sorting;
-// pass nil if custom tracker names are not needed.
 func NewSyncManager(clientPool *ClientPool, trackerCustomizationStore TrackerCustomizationLister) *SyncManager {
 	sm := &SyncManager{
 		clientPool:                clientPool,
@@ -567,6 +478,8 @@ func NewSyncManager(clientPool *ClientPool, trackerCustomizationStore TrackerCus
 		trackerHealthCache:        make(map[int]*TrackerHealthSnapshot),
 		trackerHealthCancel:       make(map[int]context.CancelFunc),
 		trackerHealthKick:         make(map[int]chan struct{}),
+		trackerHealthSeen:         make(map[int]chan seenTrackers),
+		trackerHealthPassAt:       make(map[int]time.Time),
 		trackerHealthRefresh:      60 * time.Second,
 		trackerHealthKickSettle:   3 * time.Second,
 		trackerHealthKickInterval: 10 * time.Second,
@@ -577,7 +490,6 @@ func NewSyncManager(clientPool *ClientPool, trackerCustomizationStore TrackerCus
 		trackerDisplayNameCache:   ttlcache.New[string, map[string]string](ttlcache.SetDefaultTTL(60 * time.Second)),
 	}
 
-	// Set up bidirectional reference for background task notifications
 	if clientPool != nil {
 		clientPool.SetSyncManager(sm)
 	}
@@ -585,39 +497,32 @@ func NewSyncManager(clientPool *ClientPool, trackerCustomizationStore TrackerCus
 	return sm
 }
 
-// SetSyncEventSink registers the sink that receives SyncManager-owned background notifications.
 func (sm *SyncManager) SetSyncEventSink(sink SyncEventSink) {
 	sm.syncEventSinkMu.Lock()
 	sm.syncEventSink = sink
 	sm.syncEventSinkMu.Unlock()
 }
 
-// getSyncEventSink returns the current background notification sink without holding the lock for callbacks.
 func (sm *SyncManager) getSyncEventSink() SyncEventSink {
 	sm.syncEventSinkMu.RLock()
 	defer sm.syncEventSinkMu.RUnlock()
 	return sm.syncEventSink
 }
 
-// SetFilesManager sets the files manager for caching in a thread-safe manner
 func (sm *SyncManager) SetFilesManager(fm FilesManager) {
 	sm.filesManager.Store(fm)
 }
 
-// SetFilesChangedHandler registers a callback that runs after qui renames a
-// file or a folder inside a torrent, and after [SyncManager.InvalidateFileCache],
-// which bulk deletes and the proxy call for renames, moves, and deletes.
 func (sm *SyncManager) SetFilesChangedHandler(handler func(instanceID int, hash string)) {
 	sm.filesChangedHandler.Store(&handler)
 }
 
-func (sm *SyncManager) notifyFilesChanged(instanceID int, hash string) {
+func (sm *SyncManager) notifyFilesChanged(instanceID int, hash infohash.Hash) {
 	if handler := sm.filesChangedHandler.Load(); handler != nil {
-		(*handler)(instanceID, hash)
+		(*handler)(instanceID, hash.String())
 	}
 }
 
-// GetClient returns a client for an instance, creating one if needed
 func (sm *SyncManager) GetClient(ctx context.Context, instanceID int) (*Client, error) {
 	if sm == nil || sm.clientPool == nil {
 		return nil, errors.New("client pool unavailable")
@@ -625,8 +530,6 @@ func (sm *SyncManager) GetClient(ctx context.Context, instanceID int) (*Client, 
 	return sm.clientPool.GetClient(ctx, instanceID)
 }
 
-// getFilesManager returns the current files manager in a thread-safe manner
-// Returns nil if no files manager is set
 func (sm *SyncManager) getFilesManager() FilesManager {
 	v := sm.filesManager.Load()
 	if v == nil {
@@ -635,9 +538,6 @@ func (sm *SyncManager) getFilesManager() FilesManager {
 	return v.(FilesManager)
 }
 
-// InvalidateTrackerDisplayNameCache clears the cached tracker display name map.
-// Call this when tracker customizations are created, updated, or deleted to ensure
-// sorting uses the latest custom display names.
 func (sm *SyncManager) InvalidateTrackerDisplayNameCache() {
 	if sm == nil || sm.trackerDisplayNameCache == nil {
 		return
@@ -645,8 +545,6 @@ func (sm *SyncManager) InvalidateTrackerDisplayNameCache() {
 	sm.trackerDisplayNameCache.Delete("tracker_display_names")
 }
 
-// getTrackerDisplayNameMap returns a cached map of lowercase domain -> display name.
-// The cache is refreshed every 60 seconds. Returns an empty map if no customizations are configured.
 func (sm *SyncManager) getTrackerDisplayNameMap() map[string]string {
 	const cacheKey = "tracker_display_names"
 
@@ -654,14 +552,11 @@ func (sm *SyncManager) getTrackerDisplayNameMap() map[string]string {
 		return make(map[string]string)
 	}
 
-	// Check cache first
 	if cached, found := sm.trackerDisplayNameCache.Get(cacheKey); found {
 		return cached
 	}
 
-	// No cached value or expired - build new map
 	if sm.trackerCustomizationStore == nil {
-		// Store empty map in cache to avoid repeated nil checks
 		empty := make(map[string]string)
 		sm.trackerDisplayNameCache.Set(cacheKey, empty, ttlcache.DefaultTTL)
 		return empty
@@ -673,11 +568,9 @@ func (sm *SyncManager) getTrackerDisplayNameMap() map[string]string {
 	customizations, err := sm.trackerCustomizationStore.List(ctx)
 	if err != nil {
 		log.Warn().Err(err).Msg("Failed to load tracker customizations for sorting")
-		// Return empty map on error (don't cache to allow retry)
 		return make(map[string]string)
 	}
 
-	// Build the map: each domain maps to its display name
 	result := make(map[string]string)
 	for _, c := range customizations {
 		for _, domain := range c.Domains {
@@ -689,28 +582,23 @@ func (sm *SyncManager) getTrackerDisplayNameMap() map[string]string {
 	return result
 }
 
-// StartTrackerHealthRefresh starts a background goroutine that periodically refreshes
-// tracker health counts for the given instance. This avoids blocking API requests
-// while still providing accurate unregistered/tracker_down counts in the sidebar.
 func (sm *SyncManager) StartTrackerHealthRefresh(instanceID int) {
 	sm.trackerHealthMu.Lock()
-	// Cancel any existing refresh loop for this instance
 	if cancel, exists := sm.trackerHealthCancel[instanceID]; exists {
 		cancel()
 	}
 
-	// Use context.Background() to ensure the background loop isn't tied to any request lifetime
 	refreshCtx, cancel := context.WithCancel(context.Background())
 	sm.trackerHealthCancel[instanceID] = cancel
 	kick := make(chan struct{}, 1)
 	sm.trackerHealthKick[instanceID] = kick
+	seen := make(chan seenTrackers, seenTrackersQueue)
+	sm.trackerHealthSeen[instanceID] = seen
 	sm.trackerHealthMu.Unlock()
 
-	go sm.trackerHealthRefreshLoop(refreshCtx, instanceID, kick)
+	sm.trackerHealthLoops.Go(func() { sm.trackerHealthRefreshLoop(refreshCtx, instanceID, kick, seen) })
 }
 
-// KickTrackerHealthRefresh asks the instance's health loop for an early pass, so a
-// reannounce shows on the badge without waiting for the next tick.
 func (sm *SyncManager) KickTrackerHealthRefresh(instanceID int) {
 	sm.trackerHealthMu.RLock()
 	kick := sm.trackerHealthKick[instanceID]
@@ -722,7 +610,6 @@ func (sm *SyncManager) KickTrackerHealthRefresh(instanceID int) {
 	}
 }
 
-// StopTrackerHealthRefresh stops the background tracker health refresh for an instance.
 func (sm *SyncManager) StopTrackerHealthRefresh(instanceID int) {
 	sm.trackerHealthMu.Lock()
 	defer sm.trackerHealthMu.Unlock()
@@ -732,23 +619,21 @@ func (sm *SyncManager) StopTrackerHealthRefresh(instanceID int) {
 		delete(sm.trackerHealthCancel, instanceID)
 	}
 	delete(sm.trackerHealthKick, instanceID)
+	delete(sm.trackerHealthSeen, instanceID)
+	delete(sm.trackerHealthPassAt, instanceID)
 	delete(sm.trackerHealthCache, instanceID)
 	delete(sm.trackerHealthFlagged, instanceID)
 	delete(sm.automationTrackerDetails, instanceID)
 }
 
-// trackerHealthRefreshLoop runs in the background and periodically refreshes tracker health counts.
-func (sm *SyncManager) trackerHealthRefreshLoop(ctx context.Context, instanceID int, kick <-chan struct{}) {
+func (sm *SyncManager) trackerHealthRefreshLoop(ctx context.Context, instanceID int, kick <-chan struct{}, seen <-chan seenTrackers) {
 	log.Debug().Int("instanceID", instanceID).Msg("Starting tracker health refresh loop")
 
-	// Do an initial refresh immediately
 	sm.refreshTrackerHealthCounts(ctx, instanceID)
 
 	ticker := time.NewTicker(sm.trackerHealthRefresh)
 	defer ticker.Stop()
 
-	// Kicks that arrive while a kicked pass is pending join it and push it out,
-	// so every kick gets the full settle delay.
 	kickTimer := time.NewTimer(0)
 	kickTimer.Stop()
 	var lastKicked time.Time
@@ -764,15 +649,12 @@ func (sm *SyncManager) trackerHealthRefreshLoop(ctx context.Context, instanceID 
 		case <-kickTimer.C:
 			lastKicked = time.Now()
 			sm.refreshTrackerHealthCounts(ctx, instanceID)
+		case s := <-seen:
+			sm.applySeenTrackers(ctx, instanceID, s)
 		}
 	}
 }
 
-// refreshTrackerHealthCounts fetches tracker data and calculates health counts
-// and hash sets. Each pass is bounded by trackerHealthRefreshTimeout. On
-// qBittorrent 5.2+ it fetches details only for torrents whose announce flags
-// changed; on 5.1 it fetches the whole library. Tracker domains come from the
-// sync/maindata trackers map on every version.
 func (sm *SyncManager) refreshTrackerHealthCounts(ctx context.Context, instanceID int) {
 	started := time.Now()
 	refreshCtx, cancel := context.WithTimeout(ctx, trackerHealthRefreshTimeout)
@@ -784,10 +666,9 @@ func (sm *SyncManager) refreshTrackerHealthCounts(ctx context.Context, instanceI
 		return
 	}
 
-	torrents := syncManager.GetTorrents(qbt.TorrentFilterOptions{})
+	torrents := snapshotTorrents(syncManager.Snapshot())
 	mainData := resolveMainData(syncManager, mainDataReadCached)
 
-	// Only refresh for clients that support IncludeTrackers (qBittorrent 5.1+)
 	if !client.Supports(CapTrackerHealth) {
 		if sm.storeTrackerMapping(instanceID, sm.trackerMappingFromMainData(torrents, mainData)) {
 			sm.notifyTrackerHealthUpdated(instanceID)
@@ -800,17 +681,16 @@ func (sm *SyncManager) refreshTrackerHealthCounts(ctx context.Context, instanceI
 		return
 	}
 
-	hydrated := torrents
+	var details TrackerLookup
 	var fetchErr error
 	if client.Supports(CapAnnounceFlags) {
-		fetchErr = sm.hydrateTrackerDetails(refreshCtx, client, sm.trackerDetailsFor(sm.trackerHealthFlagged, instanceID), torrents, true)
+		details, fetchErr = sm.hydrateTrackerDetails(refreshCtx, client, sm.trackerDetailsFor(sm.trackerHealthFlagged, instanceID), torrents, true)
 	} else {
-		hydrated, fetchErr = client.refreshTrackers(refreshCtx, torrents)
+		details, fetchErr = client.refreshTrackers(refreshCtx, torrents)
 	}
 	if err := refreshCtx.Err(); err != nil {
 		event := log.Warn()
 		if ctx.Err() != nil {
-			// The loop stopped, so the instance was removed or qui is shutting down.
 			event = log.Debug()
 		}
 		event.
@@ -821,7 +701,6 @@ func (sm *SyncManager) refreshTrackerHealthCounts(ctx context.Context, instanceI
 			Msg("Tracker health refresh stopped before it completed, keeping previous snapshot")
 		return
 	}
-	// Keep the previous snapshot rather than publish a library with no tracker data.
 	if fetchErr != nil {
 		log.Warn().
 			Err(fetchErr).
@@ -832,19 +711,17 @@ func (sm *SyncManager) refreshTrackerHealthCounts(ctx context.Context, instanceI
 		return
 	}
 
-	if sm.applyTrackerHealthRefreshResult(instanceID, hydrated, mainData, started, client.Supports(CapAnnounceFlags)) {
+	if sm.applyTrackerHealthRefreshResult(instanceID, torrents, details, mainData, started, client.Supports(CapAnnounceFlags)) {
 		sm.notifyTrackerHealthUpdated(instanceID)
 	}
 }
 
-// applyTrackerHealthRefreshResult stores the health of a hydrated pass and the
-// tracker mapping from MainData. It reports whether either one changed.
-func (sm *SyncManager) applyTrackerHealthRefreshResult(instanceID int, torrents []qbt.Torrent, mainData *qbt.MainData, started time.Time, fetchedByHash bool) bool {
+func (sm *SyncManager) applyTrackerHealthRefreshResult(instanceID int, torrents []*qbt.Torrent, details TrackerLookup, mainData *qbt.MainData, started time.Time, fetchedByHash bool) bool {
 	now := time.Now()
 	byHash := make(map[string]TrackerHealth)
-	for i := range torrents {
-		if health := trackerHealthOf(&torrents[i], now); health != "" {
-			byHash[torrents[i].Hash] = health
+	for _, torrent := range torrents {
+		if health := trackerHealthOf(torrent, details.Trackers(torrent.Hash), now); health != "" {
+			byHash[torrent.Hash] = health
 		}
 	}
 	snapshot := NewTrackerHealthSnapshot(byHash)
@@ -854,24 +731,15 @@ func (sm *SyncManager) applyTrackerHealthRefreshResult(instanceID int, torrents 
 	previous := sm.trackerHealthCache[instanceID]
 	healthChanged := previous == nil || !maps.Equal(previous.byHash, byHash)
 	sm.trackerHealthCache[instanceID] = snapshot
+	sm.trackerHealthPassAt[instanceID] = started
 	sm.trackerHealthMu.Unlock()
 
-	// Queue icon fetches for discovered tracker domains. We do this here (in the
-	// background refresh) so icons get fetched even when API requests use the
-	// validated mapping path (which doesn't walk MainData.Trackers). Read the
-	// mapping before publishing it: once stored, concurrent tracker edits mutate
-	// these maps under validatedTrackerMu, and an unlocked iteration here would
-	// race them (concurrent map read and write is a runtime fatal).
 	for domain := range mapping.DomainToHashes {
 		trackericons.QueueFetch(domain, "")
 	}
 	domainCount := len(mapping.DomainToHashes)
 	mappingChanged := sm.storeTrackerMapping(instanceID, mapping)
 
-	// The one summary line per pass. It escalates on its own when a pass runs
-	// long, because no per-pass start line remains to show a stalled instance.
-	// A pass that fetches by hash is slow when it sends many short requests,
-	// which does not stall qBittorrent, so it stays at debug.
 	elapsed := time.Since(started)
 	level := trackerHealthRefreshLevel(elapsed)
 	if fetchedByHash {
@@ -891,27 +759,18 @@ func (sm *SyncManager) applyTrackerHealthRefreshResult(instanceID int, torrents 
 	return healthChanged || mappingChanged
 }
 
-// notifyTrackerHealthUpdated wakes stream subscribers after tracker health cache writes.
 func (sm *SyncManager) notifyTrackerHealthUpdated(instanceID int) {
 	if sink := sm.getSyncEventSink(); sink != nil {
 		sink.HandleTrackerHealthUpdated(instanceID)
 	}
 }
 
-// GetTrackerHealthSnapshot returns the stored tracker health of an instance,
-// or nil when no pass has stored one yet. The snapshot never changes, so the
-// caller can read it without a lock.
 func (sm *SyncManager) GetTrackerHealthSnapshot(instanceID int) *TrackerHealthSnapshot {
 	sm.trackerHealthMu.RLock()
 	defer sm.trackerHealthMu.RUnlock()
 	return sm.trackerHealthCache[instanceID]
 }
 
-// clearTrackerHealthAndRefetch runs after a delete or a tracker edit. It has
-// two jobs: it removes the verdicts of the hashes at once, so the labels and
-// the sidebar counts drop before the next pass, and it marks the hashes as
-// edited, so the next pass fetches their trackers again. It publishes a
-// tracker-health update only when a verdict was removed.
 func (sm *SyncManager) clearTrackerHealthAndRefetch(instanceID int, hashes []string) {
 	sm.trackerHealthMu.Lock()
 	for _, cache := range []*trackerDetails{sm.trackerHealthFlagged[instanceID], sm.automationTrackerDetails[instanceID]} {
@@ -929,8 +788,6 @@ func (sm *SyncManager) clearTrackerHealthAndRefetch(instanceID int, hashes []str
 	snapshot := sm.trackerHealthCache[instanceID]
 	changed := snapshot != nil && slices.ContainsFunc(hashes, func(hash string) bool { return snapshot.byHash[hash] != "" })
 	if changed {
-		// The copy holds only the torrents with tracker health. The stored
-		// snapshot stays as it is for the readers that hold it.
 		byHash := maps.Clone(snapshot.byHash)
 		for _, hash := range hashes {
 			delete(byHash, hash)
@@ -944,8 +801,6 @@ func (sm *SyncManager) clearTrackerHealthAndRefetch(instanceID int, hashes []str
 	}
 }
 
-// getValidatedTrackerMapping returns a deep copy of the validated tracker mapping for an instance.
-// Returns nil if no mapping is cached yet.
 func (sm *SyncManager) getValidatedTrackerMapping(instanceID int) *ValidatedTrackerMapping {
 	sm.validatedTrackerMu.RLock()
 	defer sm.validatedTrackerMu.RUnlock()
@@ -955,7 +810,6 @@ func (sm *SyncManager) getValidatedTrackerMapping(instanceID int) *ValidatedTrac
 		return nil
 	}
 
-	// Deep copy to prevent data races when caller iterates over the maps
 	mappingCopy := &ValidatedTrackerMapping{
 		HashToDomains:  make(map[string]map[string]struct{}, len(original.HashToDomains)),
 		DomainToHashes: make(map[string]map[string]struct{}, len(original.DomainToHashes)),
@@ -981,20 +835,6 @@ func (sm *SyncManager) getValidatedTrackerMapping(instanceID int) *ValidatedTrac
 	return mappingCopy
 }
 
-// getAuthoritativeDomainToHashes returns a copy of the domain to hash sets of the
-// tracker mapping, without the HashToDomains half that counts never read.
-// The copy is memoized per mapping generation: counts recompute on every sync
-// tick while mapping writes are rare, so without the memo each tick rebuilt a
-// library-sized map only to read it once. Callers must treat it as read-only.
-//
-// The write lock, not the read lock, so the generation cannot move under the
-// copy (every generation bump happens under this lock) and the snapshot can be
-// stored in the same critical section. The copy this serializes is exactly the
-// once-per-generation work the memo makes rare.
-//
-// A nil result means there is no mapping yet and the caller must fall back to
-// MainData. A non-nil empty map means the mapping has no domains, which is not
-// the same thing.
 func (sm *SyncManager) getAuthoritativeDomainToHashes(instanceID int) map[string]map[string]struct{} {
 	sm.validatedTrackerMu.Lock()
 	defer sm.validatedTrackerMu.Unlock()
@@ -1009,7 +849,6 @@ func (sm *SyncManager) getAuthoritativeDomainToHashes(instanceID int) map[string
 		return original.domainSnapshot
 	}
 
-	// Deep copy so callers can iterate without holding the lock.
 	domainToHashes := make(map[string]map[string]struct{}, len(original.DomainToHashes))
 	for domain, hashes := range original.DomainToHashes {
 		domainToHashes[domain] = maps.Clone(hashes)
@@ -1019,13 +858,10 @@ func (sm *SyncManager) getAuthoritativeDomainToHashes(instanceID int) map[string
 	return domainToHashes
 }
 
-// setValidatedTrackerMapping stores the validated tracker mapping for an instance.
 func (sm *SyncManager) setValidatedTrackerMapping(instanceID int, mapping *ValidatedTrackerMapping) {
 	sm.setValidatedTrackerMappingWithMetrics(instanceID, mapping, 0, time.Time{}, "")
 }
 
-// newValidatedTrackerMapping creates an empty mutable tracker mapping stamped at
-// construction time.
 func newValidatedTrackerMapping() *ValidatedTrackerMapping {
 	return &ValidatedTrackerMapping{
 		HashToDomains:  make(map[string]map[string]struct{}),
@@ -1034,9 +870,6 @@ func newValidatedTrackerMapping() *ValidatedTrackerMapping {
 	}
 }
 
-// setValidatedTrackerMappingWithMetrics stores the validated mapping and logs a
-// race-safe summary. Callers can pass the refresh start time and source when the
-// store is part of tracker health population.
 func (sm *SyncManager) setValidatedTrackerMappingWithMetrics(instanceID int, mapping *ValidatedTrackerMapping, torrentCount int, started time.Time, source string) {
 	sm.validatedTrackerMu.Lock()
 	sm.trackerMappingGen.Add(1)
@@ -1068,26 +901,21 @@ func (sm *SyncManager) setValidatedTrackerMappingWithMetrics(instanceID int, map
 	event.Msg("Stored validated tracker mapping")
 }
 
-// hasTrackerMapping reports whether counts have a tracker mapping to read.
 func (sm *SyncManager) hasTrackerMapping(instanceID int) bool {
 	sm.validatedTrackerMu.RLock()
 	defer sm.validatedTrackerMu.RUnlock()
 	return sm.validatedTrackerMapping[instanceID] != nil
 }
 
-// trackerMappingFromMainData maps the current torrents to their tracker
-// domains from the sync/maindata trackers map. go-qbittorrent removes each
-// tracker and each torrent that qBittorrent removes, so the map is current.
-func (sm *SyncManager) trackerMappingFromMainData(torrents []qbt.Torrent, mainData *qbt.MainData) *ValidatedTrackerMapping {
+func (sm *SyncManager) trackerMappingFromMainData(torrents []*qbt.Torrent, mainData *qbt.MainData) *ValidatedTrackerMapping {
 	mapping := newValidatedTrackerMapping()
 	if mainData == nil || len(mainData.Trackers) == 0 {
 		return mapping
 	}
 
-	// GetTorrents and MainData are two reads, so a torrent can be in one only.
 	current := make(map[string]struct{}, len(torrents))
-	for i := range torrents {
-		current[torrents[i].Hash] = struct{}{}
+	for _, torrent := range torrents {
+		current[torrent.Hash] = struct{}{}
 	}
 	for trackerURL, hashes := range mainData.Trackers {
 		domain := sm.ExtractDomainFromURL(trackerURL)
@@ -1111,9 +939,6 @@ func (sm *SyncManager) trackerMappingFromMainData(torrents []qbt.Torrent, mainDa
 	return mapping
 }
 
-// storeTrackerMapping stores mapping when it differs from the stored one, and
-// reports whether it did. An unchanged mapping keeps its generation, so cached
-// counts stay valid.
 func (sm *SyncManager) storeTrackerMapping(instanceID int, mapping *ValidatedTrackerMapping) bool {
 	sm.validatedTrackerMu.RLock()
 	stored := sm.validatedTrackerMapping[instanceID]
@@ -1126,7 +951,6 @@ func (sm *SyncManager) storeTrackerMapping(instanceID int, mapping *ValidatedTra
 	return true
 }
 
-// updateTrackerMappingForEdit records a tracker edit in the cached mapping.
 func (sm *SyncManager) updateTrackerMappingForEdit(instanceID int, hash, oldDomain, newDomain string) {
 	sm.validatedTrackerMu.Lock()
 	defer sm.validatedTrackerMu.Unlock()
@@ -1137,7 +961,6 @@ func (sm *SyncManager) updateTrackerMappingForEdit(instanceID int, hash, oldDoma
 		return
 	}
 
-	// Remove from old domain (skip "Unknown" - it's never added to the cache)
 	if oldDomain != "" && oldDomain != "Unknown" {
 		if hashes, ok := mapping.DomainToHashes[oldDomain]; ok {
 			delete(hashes, hash)
@@ -1150,7 +973,6 @@ func (sm *SyncManager) updateTrackerMappingForEdit(instanceID int, hash, oldDoma
 		}
 	}
 
-	// Add to new domain
 	if newDomain != "" && newDomain != "Unknown" {
 		if mapping.DomainToHashes[newDomain] == nil {
 			mapping.DomainToHashes[newDomain] = make(map[string]struct{})
@@ -1164,7 +986,6 @@ func (sm *SyncManager) updateTrackerMappingForEdit(instanceID int, hash, oldDoma
 	}
 }
 
-// addHashToTrackerMapping records a hash/domain membership.
 func (sm *SyncManager) addHashToTrackerMapping(instanceID int, hash, domain string) {
 	if domain == "" || domain == "Unknown" {
 		return
@@ -1190,7 +1011,6 @@ func (sm *SyncManager) addHashToTrackerMapping(instanceID int, hash, domain stri
 	mapping.HashToDomains[hash][domain] = struct{}{}
 }
 
-// removeHashFromTrackerMapping removes a hash/domain membership.
 func (sm *SyncManager) removeHashFromTrackerMapping(instanceID int, hash, domain string) {
 	if domain == "" || domain == "Unknown" {
 		return
@@ -1220,7 +1040,6 @@ func (sm *SyncManager) removeHashFromTrackerMapping(instanceID int, hash, domain
 	}
 }
 
-// removeHashFromAllTrackerMappings removes hashes from every cached domain.
 func (sm *SyncManager) removeHashFromAllTrackerMappings(instanceID int, hashes []string) {
 	sm.validatedTrackerMu.Lock()
 	defer sm.validatedTrackerMu.Unlock()
@@ -1275,48 +1094,96 @@ func (sm *SyncManager) getTorrentLookup(ctx context.Context, instanceID int) (to
 	if err != nil {
 		return nil, err
 	}
-	return syncManager, nil
+	return snapshotIndex(syncManager.Snapshot()), nil
 }
 
-// SetTorrentCompletionHandler registers the callbacks for torrent completion events across all clients.
-// notify must not block. handler runs on a queue with a fixed number of workers.
 func (sm *SyncManager) SetTorrentCompletionHandler(notify, handler TorrentCompletionHandler) {
 	if sm == nil || sm.clientPool == nil {
 		return
 	}
-	sm.clientPool.SetTorrentCompletionHandler(notify, handler)
+	sm.clientPool.SetTorrentCompletionHandler(sm.skipHelperFinish(notify), sm.skipHelperFinish(handler))
 }
 
-// SetTorrentAddedHandler registers a callback for torrent added events across all clients.
 func (sm *SyncManager) SetTorrentAddedHandler(handler TorrentAddedHandler) {
 	if sm == nil || sm.clientPool == nil {
 		return
 	}
-	sm.clientPool.SetTorrentAddedHandler(handler)
+	sm.clientPool.SetTorrentAddedHandler(sm.skipHelperAdds(handler))
 }
 
-// InvalidateFileCache invalidates the file cache for a torrent
-func (sm *SyncManager) InvalidateFileCache(ctx context.Context, instanceID int, hash string) error {
-	// Notify after the cached list is gone, so a read that starts on the
-	// notify cannot load the old list.
+func (sm *SyncManager) InvalidateFileCache(ctx context.Context, instanceID int, hash infohash.Hash) error {
 	defer sm.notifyFilesChanged(instanceID, hash)
+	return sm.dropCachedFiles(ctx, instanceID, hash)
+}
+
+func (sm *SyncManager) dropCachedFiles(ctx context.Context, instanceID int, hash infohash.Hash) error {
 	fm := sm.getFilesManager()
 	if fm == nil {
-		return nil // No files manager configured, nothing to do
+		return nil
 	}
-	return fm.InvalidateCache(ctx, instanceID, hash)
+	return sm.filesInvalidations.invalidate(instanceID, hash, func() error {
+		return fm.InvalidateCache(ctx, instanceID, hash.String())
+	})
 }
 
-// GetErrorStore returns the error store for recording errors
+type filesInvalidations struct {
+	mu      sync.RWMutex
+	seq     uint64
+	fetches int
+	dropped map[filesInvalidationKey]uint64
+}
+
+type filesInvalidationKey struct {
+	instanceID int
+	hash       string
+}
+
+func (f *filesInvalidations) mark() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fetches++
+	return f.seq
+}
+
+func (f *filesInvalidations) release() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fetches--
+	if f.fetches == 0 {
+		clear(f.dropped)
+	}
+}
+
+func (f *filesInvalidations) invalidate(instanceID int, hash infohash.Hash, drop func() error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seq++
+	if f.fetches > 0 {
+		if f.dropped == nil {
+			f.dropped = make(map[filesInvalidationKey]uint64)
+		}
+		f.dropped[filesInvalidationKey{instanceID, hash.String()}] = f.seq
+	}
+	return drop()
+}
+
+func (f *filesInvalidations) save(instanceID int, mark uint64, writes map[string]CachedFilesWrite, store func(map[string]CachedFilesWrite) error) error {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	maps.DeleteFunc(writes, func(hash string, _ CachedFilesWrite) bool {
+		return f.dropped[filesInvalidationKey{instanceID, hash}] > mark
+	})
+	if len(writes) == 0 {
+		return nil
+	}
+	return store(writes)
+}
+
 func (sm *SyncManager) GetErrorStore() *models.InstanceErrorStore {
 	return sm.clientPool.GetErrorStore()
 }
 
-// GetTorrents gets torrents with the specified filter options
-// RefreshTorrents discards the incremental sync baseline and waits for fresh data.
 func (sm *SyncManager) RefreshTorrents(ctx context.Context, instanceID int) error {
-	// A normal Sync keeps its RID and cannot repair an incomplete cached row.
-	// Reuse the pool's reconnect path so both clients start with a full snapshot.
 	sm.clientPool.RemoveClient(instanceID)
 	_, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
@@ -1325,38 +1192,40 @@ func (sm *SyncManager) RefreshTorrents(ctx context.Context, instanceID int) erro
 	return syncManager.Sync(ctx)
 }
 
-func (sm *SyncManager) GetTorrents(ctx context.Context, instanceID int, filter qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
-	_, syncManager, _, err := sm.readMainData(ctx, instanceID, mainDataRead)
+func (sm *SyncManager) GetTorrentRefsFresh(ctx context.Context, instanceID int, filter TorrentRefFilter) ([]*qbt.Torrent, error) {
+	syncManager, err := sm.syncFresh(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	if syncManager == nil {
-		return nil, errors.New("sync manager not initialized")
-	}
-
-	// Get torrents with filters
-	return syncManager.GetTorrents(filter), nil
+	return sm.selectRefs(instanceID, filter, syncManager.SnapshotUnchecked()), nil
 }
 
-// GetTorrentsFresh syncs before it reads. GetTorrents returns a stale cache
-// while it refreshes, so it can miss a torrent added since the last sync.
-func (sm *SyncManager) GetTorrentsFresh(ctx context.Context, instanceID int, filter qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
+func (sm *SyncManager) syncFresh(ctx context.Context, instanceID int) (*syncowner.Owner, error) {
 	_, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
-	// Sync twice: the first call can join a sync that was in flight before the
-	// read and return its older snapshot. The second one starts after it.
 	for range 2 {
 		if err := syncManager.Sync(ctx); err != nil {
 			return nil, fmt.Errorf("refresh maindata: %w", err)
 		}
 	}
-	return syncManager.GetTorrentsUnchecked(filter), nil
+	return syncManager, nil
 }
 
-// OmitsTrackersOnExport reports whether the instance exports .torrent files
-// without their trackers (qBittorrent 4.6.x).
+func (sm *SyncManager) GetTorrentRefsWithin(ctx context.Context, instanceID int, filter TorrentRefFilter, maxAge time.Duration) ([]*qbt.Torrent, error) {
+	_, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	if time.Since(syncManager.LastSuccessfulSyncTime()) > maxAge {
+		if err := syncManager.Sync(ctx); err != nil {
+			return nil, fmt.Errorf("refresh maindata: %w", err)
+		}
+	}
+	return sm.selectRefs(instanceID, filter, syncManager.SnapshotUnchecked()), nil
+}
+
 func (sm *SyncManager) OmitsTrackersOnExport(ctx context.Context, instanceID int) (bool, error) {
 	if sm == nil || sm.clientPool == nil {
 		return false, errors.New("client pool unavailable")
@@ -1374,21 +1243,17 @@ func (sm *SyncManager) OmitsTrackersOnExport(ctx context.Context, instanceID int
 	return client.Supports(CapExportOmitsTrackers), nil
 }
 
-// trackerHealthSupportedByClient reports whether qBittorrent supports tracker health.
 func trackerHealthSupportedByClient(client *Client) bool {
 	return client != nil && client.Supports(CapTrackerHealth)
 }
 
-// getClientAndSyncManager gets both client and sync manager with error handling
-func (sm *SyncManager) getClientAndSyncManager(ctx context.Context, instanceID int) (*Client, *qbt.SyncManager, error) {
-	// Get client
+func (sm *SyncManager) getClientAndSyncManager(ctx context.Context, instanceID int) (*Client, *syncowner.Owner, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to get client: %w", err)
 	}
 
-	// Get sync manager
-	syncManager := client.GetSyncManager()
+	syncManager := client.SyncOwner()
 	if syncManager == nil {
 		return nil, nil, errors.New("sync manager not initialized")
 	}
@@ -1396,10 +1261,17 @@ func (sm *SyncManager) getClientAndSyncManager(ctx context.Context, instanceID i
 	return client, syncManager, nil
 }
 
-// validateTorrentsExist checks if the specified torrent hashes exist
-func (sm *SyncManager) validateTorrentsExist(client *Client, hashes []string, operation string) error {
+func (sm *SyncManager) validateTorrentsExist(ctx context.Context, client *Client, requested []string, operation string) error {
+	hashes := infohash.ParseAll(requested)
 	if !client.hasAnyTorrent(hashes) {
-		// Force a fresh sync (needed by backup restore flows) to pick up torrents that were just added and are not yet cached.
+		if client != nil && client.syncManager != nil && postAddBulkActionRetry(ctx) {
+			found, _ := bulkActionSyncRetry(context.WithoutCancel(ctx), ownerSyncer{client.syncManager}, hashes, client.instanceID, operation,
+				bulkActionAddRetryAttempts, bulkActionSyncRetryInterval, countListed(hashes))
+			if found > 0 {
+				return nil
+			}
+			return fmt.Errorf("no valid torrents found to %s", operation)
+		}
 		if client != nil && client.syncManager != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
@@ -1414,22 +1286,32 @@ func (sm *SyncManager) validateTorrentsExist(client *Client, hashes []string, op
 	return nil
 }
 
-// editTorrents is the one path for every edit of existing torrents by hash, so
-// a fix to a shared step reaches each edit. A failed call starts no sync and
-// queues no folder cleanup, as ADR 0025 asks.
-func (sm *SyncManager) editTorrents(ctx context.Context, instanceID int, hashes []string, operation string, cleanup *FolderCleanupOp, call func(*Client) error) error {
+func countListed(hashes []infohash.Hash) func(torrentIndex) (int, int) {
+	return func(index torrentIndex) (int, int) {
+		found := 0
+		for _, torrent := range index.Torrents(hashes) {
+			if torrent != nil {
+				found++
+			}
+		}
+		return found, 0
+	}
+}
+
+func (sm *SyncManager) editTorrents(ctx context.Context, instanceID int, hashes []string, operation string, cleanup *FolderCleanupOp, call func(client *Client, ids []string) error) error {
 	client, _, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return err
 	}
-	if err := sm.validateTorrentsExist(client, hashes, operation); err != nil {
+	if err := sm.validateTorrentsExist(ctx, client, hashes, operation); err != nil {
 		return err
 	}
+	ids := client.torrentIDs(hashes)
 	var folders FolderCleanupBatch
 	if cleanup != nil {
-		folders = sm.PrepareFolderCleanup(ctx, instanceID, *cleanup)
+		folders = sm.PrepareFolderCleanup(ctx, instanceID, cleanup.On(ids))
 	}
-	if err := call(client); err != nil {
+	if err := call(client, ids); err != nil {
 		return err
 	}
 	folders.Queue()
@@ -1437,9 +1319,6 @@ func (sm *SyncManager) editTorrents(ctx context.Context, instanceID int, hashes 
 	return nil
 }
 
-// checkVersion runs check on the client. The edits that check the version
-// before the exist check call it ahead of editTorrents, so that the version
-// error still comes first.
 func (sm *SyncManager) checkVersion(ctx context.Context, instanceID int, check func(*Client) error) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -1448,114 +1327,66 @@ func (sm *SyncManager) checkVersion(ctx context.Context, instanceID int, check f
 	return check(client)
 }
 
-// GetTorrentsWithFilters returns torrents plus sidebar metadata after applying
-// filters, search, sorting, and pagination. When the context requests stale data,
-// torrent and preference metadata are read from the existing sync caches instead
-// of forcing fresh qBittorrent calls; unavailable cached preferences are omitted
-// from the response. When the context skips tracker hydration, cached tracker
-// health is still used for tracker-health filters and state sorting when available.
-func (sm *SyncManager) GetTorrentsWithFilters(ctx context.Context, instanceID int, limit, offset int, sort, order, search string, filters FilterOptions) (*TorrentResponse, error) {
-	var filteredTorrents []qbt.Torrent
-	var allTorrentsForCounts []qbt.Torrent
+func listSnapshot(owner *syncowner.Owner, cacheOnly bool) *qbt.SyncSnapshot {
+	if cacheOnly && !owner.LastSyncTime().IsZero() {
+		return owner.SnapshotUnchecked()
+	}
+	return owner.Snapshot()
+}
+
+func snapshotTorrents(snapshot *qbt.SyncSnapshot) []*qbt.Torrent {
+	if snapshot == nil {
+		return nil
+	}
+	return snapshot.Torrents()
+}
+
+func snapshotMatching(snapshot *qbt.SyncSnapshot, match func(*qbt.Torrent) bool) []*qbt.Torrent {
+	if snapshot == nil {
+		return nil
+	}
+	return snapshot.Matching(match)
+}
+
+func (sm *SyncManager) listInstanceTorrents(ctx context.Context, view *TorrentListView) (*TorrentResponse, error) {
+	instanceID, filters := view.InstanceID, view.Filters
+	var filteredTorrents []*qbt.Torrent
+	var allTorrentsForCounts []*qbt.Torrent
 	var err error
 
-	// Get client and sync manager
 	client, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Loaded before the mainData and torrent snapshots below: a counts entry is
-	// stored under this generation, so any input that changes after this line
-	// also moves the generation past it and invalidates the entry.
 	countsGen := client.countsGen.Load()
 
-	skipFreshData := shouldSkipFreshData(ctx)
-	skipTrackerHydration := shouldSkipTrackerHydration(ctx)
-	// Tracker-health stream ticks skip inline hydration but still need cached
-	// aggregate counts so dashboard health totals update without navigation.
-	includeCachedCounts := !skipTrackerHydration || shouldIncludeCachedCountsWhenSkippingTrackerHydration(ctx)
+	skipFreshData := view.CacheOnly
 
-	// The state sort and the tracker-health filters read the health that the
-	// background pass stores. A request never fetches tracker details.
 	trackerHealthSupported := trackerHealthSupportedByClient(client)
 	var cachedHealth *TrackerHealthSnapshot
 	if trackerHealthSupported {
 		cachedHealth = sm.GetTrackerHealthSnapshot(instanceID)
 	}
 
-	// Get MainData for tracker filtering (if needed)
 	mainData := resolveMainData(syncManager, mainDataModeForRequest(skipFreshData, syncManager.LastSyncTime()))
 
-	// Choose torrent getter based on freshness preference
-	// Use a wrapper for GetTorrentsUnchecked to fall back to GetTorrents if cache is empty
-	getTorrents := syncManager.GetTorrents
-	if skipFreshData {
-		getTorrents = func(opts qbt.TorrentFilterOptions) []qbt.Torrent {
-			if torrents := syncManager.GetTorrentsUnchecked(opts); torrents != nil {
-				return torrents
-			}
-			return syncManager.GetTorrents(opts)
-		}
+	syncSnapshot := listSnapshot(syncManager, skipFreshData)
+	var hidden, hiddenRows snapshotHelpers
+	if !view.WithHelperTorrents {
+		hidden = helpersOf(syncSnapshot, sm.helpers(), instanceID)
+	}
+	if len(filters.Hashes) == 0 {
+		hiddenRows = hidden
 	}
 
-	// Determine if we can use library filtering or need manual filtering
-	// Use library filtering only if we have single filters that the library supports
-	var torrentFilterOptions qbt.TorrentFilterOptions
-	var useManualFiltering bool
-
-	// Check if we need manual filtering for any reason
-	hasMultipleStatusFilters := len(filters.Status) > 1
-	hasMultipleCategoryFilters := len(filters.Categories) > 1
-	hasMultipleTagFilters := len(filters.Tags) > 1
-	hasTrackerFilters := len(filters.Trackers) > 0 // Library doesn't support tracker filtering
-	hasExcludeStatusFilters := len(filters.ExcludeStatus) > 0
-	hasExcludeCategoryFilters := len(filters.ExcludeCategories) > 0
-	hasExcludeTagFilters := len(filters.ExcludeTags) > 0
-	hasExcludeTrackerFilters := len(filters.ExcludeTrackers) > 0
-	hasExprFilters := len(filters.Expr) > 0
-	hasHashFilters := len(filters.Hashes) > 0
-
-	// Determine if any status filter needs manual filtering
-	trackerStatusFilters := filtersRequireTrackerData(filters)
-	needsManualStatusFiltering := trackerStatusFilters
-	if !needsManualStatusFiltering && len(filters.Status) > 0 {
-		for _, status := range filters.Status {
-			switch qbt.TorrentFilter(status) {
-			case qbt.TorrentFilterActive, qbt.TorrentFilterInactive, qbt.TorrentFilterChecking, qbt.TorrentFilterMoving, qbt.TorrentFilterError, qbt.TorrentFilterDownloading, qbt.TorrentFilterUploading:
-				needsManualStatusFiltering = true
-			default:
-				// Every other filter is one qBittorrent applies server-side.
-			}
-
-			if needsManualStatusFiltering {
-				break
-			}
-		}
-	}
-
-	needsManualCategoryFiltering := len(filters.Categories) == 1 && filters.Categories[0] == ""
-
-	needsManualTagFiltering := len(filters.Tags) == 1 && filters.Tags[0] == ""
-
-	useManualFiltering = hasMultipleStatusFilters || hasMultipleCategoryFilters || hasMultipleTagFilters ||
-		hasTrackerFilters || hasExcludeStatusFilters || hasExcludeCategoryFilters || hasExcludeTagFilters || hasExcludeTrackerFilters ||
-		hasExprFilters || needsManualStatusFiltering || needsManualCategoryFiltering || needsManualTagFiltering || hasHashFilters
-
-	// One hash and nothing else set (the details panel's stream): answer from the
-	// per-hash index. A miss falls through to the scan, which does variant matching.
-	// ponytail: single hash only; a multi-hash request still scans.
 	var hashLookupHit bool
-	if len(filters.Hashes) == 1 && !trackerStatusFilters {
+	if len(filters.Hashes) == 1 && syncSnapshot != nil {
 		rest := filters
 		rest.Hashes = nil
-		if rest.IsEmpty() {
-			getTorrent := syncManager.GetTorrent
-			if skipFreshData {
-				getTorrent = syncManager.GetTorrentUnchecked
-			}
-			if torrent, ok := lookupTorrentByExactHash(getTorrent, filters.Hashes[0]); ok {
-				filteredTorrents = []qbt.Torrent{torrent}
+		if hash, err := infohash.Parse(filters.Hashes[0]); err == nil && rest.IsEmpty() {
+			if torrent, ok := snapshotIndex(syncSnapshot).Torrent(hash); ok {
+				filteredTorrents = []*qbt.Torrent{torrent}
 				hashLookupHit = true
 			}
 		}
@@ -1563,194 +1394,109 @@ func (sm *SyncManager) GetTorrentsWithFilters(ctx context.Context, instanceID in
 
 	var counts *TorrentCounts
 
-	// Fetch categories and tags (cached separately for 60s)
-	var categories map[string]qbt.Category
-	var tags []string
-
-	categories, err = sm.GetCategories(ctx, instanceID)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to get categories")
-		categories = make(map[string]qbt.Category)
-	}
-
-	tags, err = sm.GetTags(ctx, instanceID)
-	if err != nil {
-		log.Warn().Err(err).Msg("Failed to get tags")
-		tags = []string{}
-	}
+	categories := readCategories(syncManager, skipFreshData)
+	tags := readTags(syncManager, skipFreshData)
 
 	supportsSubcategories := client.Supports(CapSubcategories)
 	subcategoriesAlwaysEnabled := client.Supports(CapSubcategoriesAlwaysEnabled)
 	useSubcategories := resolveUseSubcategories(supportsSubcategories, subcategoriesAlwaysEnabled, mainData, categories)
 
+	rule := sm.torrentListRuleFor(client, filters, mainData, cachedHealth, useSubcategories)
+
 	switch {
 	case hashLookupHit:
-		useManualFiltering = false
-		log.Trace().
-			Int("instanceID", instanceID).
-			Msg("Using cached hash lookup for a single-hash request")
-	case useManualFiltering:
-		// Use manual filtering - get all torrents and filter manually
-		log.Trace().
-			Int("instanceID", instanceID).
-			Bool("multipleStatus", hasMultipleStatusFilters).
-			Bool("multipleCategories", hasMultipleCategoryFilters).
-			Bool("multipleTags", hasMultipleTagFilters).
-			Bool("hasTrackers", hasTrackerFilters).
-			Bool("hasExcludeStatus", hasExcludeStatusFilters).
-			Bool("hasExcludeCategories", hasExcludeCategoryFilters).
-			Bool("hasExcludeTags", hasExcludeTagFilters).
-			Bool("hasExcludeTrackers", hasExcludeTrackerFilters).
-			Bool("hasExpr", hasExprFilters).
-			Bool("needsManualStatus", needsManualStatusFiltering).
-			Bool("needsManualCategory", needsManualCategoryFiltering).
-			Bool("needsManualTag", needsManualTagFiltering).
-			Bool("hasHashes", hasHashFilters).
-			Int("hashFilters", len(filters.Hashes)).
-			Msg("Using manual filtering due to multiple selections or unsupported filters")
-
-		// Get all torrents
-		torrentFilterOptions.Filter = qbt.TorrentFilterAll
-
-		filteredTorrents = getTorrents(torrentFilterOptions)
-
-		// Keep reference to unfiltered torrents for counts. Filtering returns a
-		// new slice whenever it narrows.
-		allTorrentsForCounts = filteredTorrents
-
-		filteredTorrents = sm.applyManualFiltersWithTrackerHealth(client, filteredTorrents, filters, mainData, categories, useSubcategories, cachedHealth)
+	case rule.none:
+		filteredTorrents = nil
+	case rule.narrows():
+		filteredTorrents = hiddenRows.drop(snapshotMatching(syncSnapshot, rule.match))
 	default:
-		// Use library filtering for single selections
-		log.Trace().
-			Int("instanceID", instanceID).
-			Int("hashFilters", len(filters.Hashes)).
-			Msg("Using library filtering for single selections")
-
-		// Handle single status filter
-		if len(filters.Status) == 1 {
-			status := filters.Status[0]
-			switch status {
-			case "all":
-				torrentFilterOptions.Filter = qbt.TorrentFilterAll
-			case "completed":
-				torrentFilterOptions.Filter = qbt.TorrentFilterCompleted
-			case "running", "resumed":
-				// Use TorrentFilterRunning - go-qbittorrent will translate based on version
-				torrentFilterOptions.Filter = qbt.TorrentFilterRunning
-			case "paused", "stopped":
-				// Use TorrentFilterStopped - go-qbittorrent will translate based on version
-				torrentFilterOptions.Filter = qbt.TorrentFilterStopped
-			case "stalled":
-				torrentFilterOptions.Filter = qbt.TorrentFilterStalled
-			case "uploading":
-				torrentFilterOptions.Filter = qbt.TorrentFilterUploading
-			case "stalled_uploading", "stalled_seeding":
-				torrentFilterOptions.Filter = qbt.TorrentFilterStalledUploading
-			case "downloading":
-				torrentFilterOptions.Filter = qbt.TorrentFilterDownloading
-			case "stalled_downloading":
-				torrentFilterOptions.Filter = qbt.TorrentFilterStalledDownloading
-			case "errored", "error":
-				torrentFilterOptions.Filter = qbt.TorrentFilterError
-			default:
-				// Default to all if unknown status
-				torrentFilterOptions.Filter = qbt.TorrentFilterAll
-			}
-		} else {
-			// Default to all when no status filter is provided
-			torrentFilterOptions.Filter = qbt.TorrentFilterAll
-		}
-
-		// Handle single category filter
-		if len(filters.Categories) == 1 {
-			torrentFilterOptions.Category = filters.Categories[0]
-		}
-
-		// Handle single tag filter
-		if len(filters.Tags) == 1 {
-			torrentFilterOptions.Tag = filters.Tags[0]
-		}
-
-		filteredTorrents = getTorrents(torrentFilterOptions)
-
-		// Nothing narrowed this request, so counts can share this slice instead of
-		// cloning the library again. Every narrowing step below returns a new one.
-		if requestCoversWholeLibrary(torrentFilterOptions) {
-			allTorrentsForCounts = filteredTorrents
-		}
+		filteredTorrents = hidden.drop(snapshotTorrents(syncSnapshot))
+		allTorrentsForCounts = filteredTorrents
 	}
 
-	log.Trace().
-		Int("instanceID", instanceID).
-		Int("totalCount", len(filteredTorrents)).
-		Bool("useManualFiltering", useManualFiltering).
-		Msg("Applied initial filtering")
-
-	// Apply search filter if provided (library doesn't support search)
-	if search != "" {
-		filteredTorrents = sm.filterTorrentsBySearch(filteredTorrents, search)
+	if filters.Expr != "" {
+		filteredTorrents = sm.filterTorrentsByExpr(filteredTorrents, filters.Expr, !view.FullPasskeyAccess)
 	}
 
-	summary := SummaryRequested(ctx)
-	if sort != "" && !summary {
-		sm.sortTorrents(filteredTorrents, sort, order == "desc", trackerHealthSupported, cachedHealth)
+	if view.Search != "" {
+		filteredTorrents = searchTorrents(filteredTorrents, view.Search)
 	}
 
-	// Calculate stats from filtered torrents
-	stats := sm.calculateStats(filteredTorrents)
+	if view.Sort != "" && !view.NoRows {
+		sm.sortTorrents(filteredTorrents, view.Sort, view.Order == "desc", trackerHealthSupported, cachedHealth)
+	}
 
-	// Apply pagination to filtered results; limit <= 0 means "unbounded"
+	var unique *uniqueSizes
+	if view.UniqueSize {
+		unique = sm.copyGroups.Load().uniqueSizes(instanceID)
+	}
+	stats := sm.calculateStats(filteredTorrents, unique)
+
 	totalTorrents := len(filteredTorrents)
-	start := min(max(offset, 0), totalTorrents)
+	start := min(max(view.Offset, 0), totalTorrents)
 
 	end := totalTorrents
-	if limit > 0 {
-		end = min(start+limit, totalTorrents)
+	if view.Limit > 0 {
+		end = min(start+view.Limit, totalTorrents)
 	}
 
 	paginatedTorrents := filteredTorrents[start:end]
 
-	// Check if there are more pages (only meaningful when limit > 0)
-	hasMore := limit > 0 && end < totalTorrents
-	if summary {
+	hasMore := view.Limit > 0 && end < totalTorrents
+	if view.NoRows {
 		paginatedTorrents, hasMore = nil, false
 	}
 
-	if !includeCachedCounts {
-		counts = nil
-	} else {
-		// Counts come from ALL torrents (not filtered) for the sidebar. Called only
-		// on a counts-cache miss; the clone is the expensive part of a cached request.
-		allTorrents := func() []qbt.Torrent {
+	var copyGroupsReady *bool
+	var groupedRows []copyGroupPageRow
+	if view.CopyGroups {
+		groups := sm.copyGroups.Load()
+		copyGroupsReady = new(sm.copyGroupsReady(ctx, groups, []int{instanceID}))
+		if *copyGroupsReady && !view.NoRows {
+			groupedRows, hasMore = collapseInstanceTorrents(filteredTorrents, instanceID, groups, view.Offset, view.Limit)
+			paginatedTorrents = nil
+		}
+	}
+
+	if view.SidebarCounts {
+		allTorrents := func() []*qbt.Torrent {
 			if len(allTorrentsForCounts) > 0 {
 				return allTorrentsForCounts
 			}
 
-			torrents := getTorrents(qbt.TorrentFilterOptions{})
+			torrents := hidden.drop(snapshotTorrents(syncSnapshot))
 			if len(torrents) == 0 {
 				log.Trace().
 					Int("instanceID", instanceID).
-					Bool("useManualFiltering", useManualFiltering).
 					Msg("All torrent list empty when calculating counts")
 			}
 			return torrents
 		}
-		counts = sm.cachedCountsForRequest(ctx, client, countsGen, allTorrents, mainData, trackerHealthSupported, useSubcategories)
+		if view.WithHelperTorrents {
+			counts = sm.cachedCountsForRequest(ctx, client, countsGen, allTorrents, mainData, trackerHealthSupported, useSubcategories)
+		} else {
+			counts = sm.calculateCountsFromTorrentsWithTrackers(ctx, client, allTorrents(), mainData, trackerHealthSupported, useSubcategories)
+		}
 	}
 
 	var paginatedViews []TorrentView
 	if len(paginatedTorrents) > 0 {
 		paginatedViews = make([]TorrentView, len(paginatedTorrents))
-		rows := client.newRowBuilder(len(paginatedTorrents))
+		rows := client.newRowBuilder(len(paginatedTorrents), sm.helpers(), syncSnapshot)
 		for i := range paginatedTorrents {
-			paginatedViews[i] = rows.view(i, &paginatedTorrents[i], cachedHealth.Health(paginatedTorrents[i].Hash))
+			paginatedViews[i] = rows.view(i, paginatedTorrents[i], cachedHealth.Health(paginatedTorrents[i].Hash))
+		}
+	}
+	if len(groupedRows) > 0 {
+		paginatedViews = make([]TorrentView, len(groupedRows))
+		rows := client.newRowBuilder(len(groupedRows), sm.helpers(), syncSnapshot)
+		for i, grouped := range groupedRows {
+			torrent := filteredTorrents[grouped.row]
+			paginatedViews[i] = rows.view(i, torrent, cachedHealth.Health(torrent.Hash))
+			paginatedViews[i].CopyGroup = grouped.group
 		}
 	}
 
-	// Determine cache metadata from the last SUCCESSFUL sync. LastSyncTime
-	// advances on failed syncs too, so deriving freshness from it would report
-	// "fresh" exactly when qBittorrent is failing to sync and the data is
-	// stalest. LastSuccessfulSyncTime only moves when the data actually updated.
 	var cacheMetadata *CacheMetadata
 	var serverState *qbt.ServerState
 	var appInfo *AppInfo
@@ -1779,32 +1525,18 @@ func (sm *SyncManager) GetTorrentsWithFilters(ctx context.Context, instanceID in
 		Total:                  len(filteredTorrents),
 		ActiveTaskCount:        sm.GetActiveTaskCount(ctx, instanceID),
 		Stats:                  stats,
-		Counts:                 counts,      // Include counts for sidebar
-		Categories:             categories,  // Include categories for sidebar
-		Tags:                   tags,        // Include tags for sidebar
-		ServerState:            serverState, // Include server state for Dashboard
-		AppInfo:                appInfo,     // Include application info for frontend consumers
+		Counts:                 counts,
+		Categories:             categories,
+		Tags:                   tags,
+		ServerState:            serverState,
+		AppInfo:                appInfo,
 		UseSubcategories:       useSubcategories,
 		HasMore:                hasMore,
 		CacheMetadata:          cacheMetadata,
 		TrackerHealthSupported: trackerHealthSupported,
 		WebAPIVersions:         map[int]string{instanceID: client.GetWebAPIVersion()},
+		CopyGroupsReady:        copyGroupsReady,
 	}
-
-	// Always compute from fresh all_torrents data
-	// This ensures real-time updates are always reflected
-	// The sync manager is the single source of truth
-
-	freshEvent := log.Trace().
-		Int("instanceID", instanceID).
-		Int("count", len(paginatedViews)).
-		Int("total", len(filteredTorrents)).
-		Str("search", search).
-		Bool("hasMore", hasMore)
-	if !filters.IsEmpty() {
-		freshEvent = freshEvent.Interface("filters", filters)
-	}
-	freshEvent.Msg("Fresh torrent data fetched and cached")
 
 	return response, nil
 }
@@ -1814,14 +1546,12 @@ type TorrentFieldResponse struct {
 	Total  int      `json:"total"`
 }
 
-// GetCachedInstanceTorrents returns a snapshot of torrents for a single instance using cached sync data.
 func (sm *SyncManager) GetCachedInstanceTorrents(ctx context.Context, instanceID int) ([]CrossInstanceTorrentView, error) {
-	instance, err := sm.clientPool.instanceStore.Get(ctx, instanceID)
+	name, err := sm.lookupInstanceName(ctx, instanceID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get instance %d: %w", instanceID, err)
+		return nil, err
 	}
 
-	// Check for cancellation before touching the sync manager.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1831,9 +1561,24 @@ func (sm *SyncManager) GetCachedInstanceTorrents(ctx context.Context, instanceID
 		return nil, err
 	}
 
-	torrents := syncManager.GetTorrents(qbt.TorrentFilterOptions{})
+	return sm.instanceTorrentViews(client, instanceID, name, syncManager.Snapshot()), nil
+}
+
+func (sm *SyncManager) lookupInstanceName(ctx context.Context, instanceID int) (string, error) {
+	if sm.instanceName != nil {
+		return sm.instanceName(ctx, instanceID)
+	}
+	instance, err := sm.clientPool.instanceStore.Get(ctx, instanceID)
+	if err != nil {
+		return "", fmt.Errorf("failed to get instance %d: %w", instanceID, err)
+	}
+	return instance.Name, nil
+}
+
+func (sm *SyncManager) instanceTorrentViews(client *Client, instanceID int, instanceName string, snapshot *qbt.SyncSnapshot) []CrossInstanceTorrentView {
+	torrents := sm.ListSnapshot(instanceID, snapshot)
 	if len(torrents) == 0 {
-		return nil, nil
+		return nil
 	}
 
 	var cachedHealth *TrackerHealthSnapshot
@@ -1841,13 +1586,13 @@ func (sm *SyncManager) GetCachedInstanceTorrents(ctx context.Context, instanceID
 		cachedHealth = sm.GetTrackerHealthSnapshot(instanceID)
 	}
 
-	rows := client.newRowBuilder(len(torrents))
+	rows := client.newRowBuilder(len(torrents), sm.helpers(), snapshot)
 	views := make([]CrossInstanceTorrentView, len(torrents))
 	for i := range torrents {
 		views[i] = CrossInstanceTorrentView{
-			TorrentView:  new(rows.view(i, &torrents[i], cachedHealth.Health(torrents[i].Hash))),
-			InstanceID:   instance.ID,
-			InstanceName: instance.Name,
+			TorrentView:  new(rows.view(i, torrents[i], cachedHealth.Health(torrents[i].Hash))),
+			InstanceID:   instanceID,
+			InstanceName: instanceName,
 		}
 	}
 
@@ -1858,33 +1603,37 @@ func (sm *SyncManager) GetCachedInstanceTorrents(ctx context.Context, instanceID
 		return strings.Compare(a.Hash, b.Hash)
 	})
 
-	return views, nil
+	return views
 }
 
-// GetCrossInstanceTorrentsWithFilters gets torrents matching filters from active instances.
-// When instanceIDs is non-empty, only the provided active instance IDs are included.
-// Without [WithSkipFreshData], each instance with data returns its cached rows
-// at once and, if they are stale, starts a background sync. An instance without
-// data gives no rows and marks the response partial, and its first sync starts
-// in the background.
-func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, limit, offset int, sort, order, search string, filters FilterOptions, instanceIDs []int) (*TorrentResponse, error) {
-	skipFreshData := shouldSkipFreshData(ctx)
+func (sm *SyncManager) listUnifiedTorrents(ctx context.Context, view *TorrentListView) (*TorrentResponse, error) {
+	skipFreshData := view.CacheOnly
+	limit, offset := view.Limit, view.Offset
 
-	// Get all instances
 	instances, err := sm.clientPool.instanceStore.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get instances: %w", err)
 	}
 
-	selectedInstanceIDs := make(map[int]struct{}, len(instanceIDs))
-	for _, instanceID := range instanceIDs {
+	groupCopies := view.CopyGroups
+	instanceView := TorrentListView{
+		Search:             view.Search,
+		Filters:            view.Filters,
+		SidebarCounts:      view.SidebarCounts,
+		CacheOnly:          view.CacheOnly,
+		FullPasskeyAccess:  view.FullPasskeyAccess,
+		WithHelperTorrents: view.WithHelperTorrents,
+	}
+	var requestInstanceIDs []int
+
+	selectedInstanceIDs := make(map[int]struct{}, len(view.InstanceIDs))
+	for _, instanceID := range view.InstanceIDs {
 		if instanceID > 0 {
 			selectedInstanceIDs[instanceID] = struct{}{}
 		}
 	}
 	hasScopedInstanceSelection := len(selectedInstanceIDs) > 0
 
-	// Sort instances by ID for deterministic processing order
 	slices.SortFunc(instances, func(a, b *models.Instance) int {
 		return a.ID - b.ID
 	})
@@ -1900,9 +1649,7 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 	aggregatedTagSet := make(map[string]struct{})
 	webAPIVersions := make(map[int]string)
 
-	// Iterate through all instances and collect matching torrents
 	for _, instance := range instances {
-		// Disabled instances are intentionally excluded from unified views.
 		if instance == nil || !instance.IsActive {
 			continue
 		}
@@ -1911,13 +1658,8 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 				continue
 			}
 		}
+		requestInstanceIDs = append(requestInstanceIDs, instance.ID)
 
-		// If the shared deadline fired mid-aggregation (typically because an
-		// earlier, unreachable instance burned the budget), return what the
-		// reachable instances already gave us instead of discarding everything
-		// and blanking the whole unified view. A genuine cancellation (caller
-		// disconnect or shutdown) is different: the consumer is gone, so surface
-		// the error rather than fabricate a partial success. See discussion #2096.
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return nil, err
@@ -1926,7 +1668,6 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 			break
 		}
 
-		// The checked read of an instance without data waits for its first sync.
 		if !skipFreshData {
 			if client, err := sm.clientPool.GetClientOffline(ctx, instance.ID); err != nil || client.GetLastSyncUpdate().IsZero() {
 				sm.HintMainDataRefresh(instance.ID, "unified view read") //nolint:contextcheck // the first sync must outlive this request
@@ -1935,12 +1676,9 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 			}
 		}
 
-		instanceResponse, err := sm.GetTorrentsWithFilters(ctx, instance.ID, 0, 0, "", "", search, filters)
+		instanceView.InstanceID = instance.ID
+		instanceResponse, err := sm.listInstanceTorrents(ctx, &instanceView)
 		if err != nil {
-			// A caller cancellation mid-fetch (including on the last/only instance,
-			// which the top-of-loop check can't catch on a later iteration) must
-			// surface as an error, not a fabricated partial success. A deadline
-			// (unreachable/too slow) still degrades to partial. See discussion #2096.
 			if errors.Is(ctx.Err(), context.Canceled) {
 				return nil, ctx.Err()
 			}
@@ -1953,7 +1691,6 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 			continue
 		}
 
-		// Convert TorrentView to CrossInstanceTorrentView
 		for _, torrentView := range instanceResponse.Torrents {
 			crossInstanceTorrent := CrossInstanceTorrentView{
 				TorrentView:  &torrentView,
@@ -1974,21 +1711,14 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 		totalCount += len(instanceResponse.Torrents)
 	}
 
-	// The last/only instance can return cached data without observing a
-	// cancellation that landed mid-fetch, so the in-loop checks above miss it.
-	// Surface it here rather than returning a success the gone caller can't use.
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, ctx.Err()
 	}
 
-	// An empty sort column sorts by name, as an unknown column does.
-	sm.sortCrossInstanceTorrents(allTorrents, sort, order == "desc")
+	sm.sortCrossInstanceTorrents(allTorrents, view.Sort, view.Order == "desc")
 
-	// Apply pagination
-	// Clamp offset to valid range [0, len(allTorrents)]
 	start := min(max(offset, 0), len(allTorrents))
 
-	// Handle limit: non-positive means "no limit"
 	var end int
 	if limit <= 0 {
 		end = len(allTorrents)
@@ -1996,13 +1726,21 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 		end = min(start+limit, len(allTorrents))
 	}
 
-	// Ensure start <= end before slicing
 	if start > end {
 		start = end
 	}
 
 	paginatedTorrents := allTorrents[start:end]
 	hasMore := end < len(allTorrents)
+
+	var copyGroupsReady *bool
+	if groupCopies {
+		groups := sm.copyGroups.Load()
+		copyGroupsReady = new(sm.copyGroupsReady(ctx, groups, requestInstanceIDs))
+		if *copyGroupsReady {
+			paginatedTorrents, hasMore = collapseCrossInstanceTorrents(allTorrents, groups, offset, limit)
+		}
+	}
 
 	var categories map[string]qbt.Category
 	if len(aggregatedCategories) > 0 {
@@ -2022,6 +1760,7 @@ func (sm *SyncManager) GetCrossInstanceTorrentsWithFilters(ctx context.Context, 
 		IsCrossInstance:        true,
 		PartialResults:         partialResults,
 		WebAPIVersions:         webAPIVersions,
+		CopyGroupsReady:        copyGroupsReady,
 	}
 
 	return response, nil
@@ -2061,13 +1800,12 @@ func mergeTorrentCounts(base *TorrentCounts, next *TorrentCounts) *TorrentCounts
 
 	if base == nil {
 		base = &TorrentCounts{
-			Status:           make(map[string]int, len(next.Status)),
-			Categories:       make(map[string]int, len(next.Categories)),
-			CategorySizes:    make(map[string]int64, len(next.CategorySizes)),
-			Tags:             make(map[string]int, len(next.Tags)),
-			TagSizes:         make(map[string]int64, len(next.TagSizes)),
-			Trackers:         make(map[string]int, len(next.Trackers)),
-			TrackerTransfers: make(map[string]TrackerTransferStats, len(next.TrackerTransfers)),
+			Status:        make(map[string]int, len(next.Status)),
+			Categories:    make(map[string]int, len(next.Categories)),
+			CategorySizes: make(map[string]int64, len(next.CategorySizes)),
+			Tags:          make(map[string]int, len(next.Tags)),
+			TagSizes:      make(map[string]int64, len(next.TagSizes)),
+			Trackers:      make(map[string]int, len(next.Trackers)),
 		}
 	}
 
@@ -2089,9 +1827,6 @@ func mergeTorrentCounts(base *TorrentCounts, next *TorrentCounts) *TorrentCounts
 	if base.Trackers == nil {
 		base.Trackers = make(map[string]int, len(next.Trackers))
 	}
-	if base.TrackerTransfers == nil {
-		base.TrackerTransfers = make(map[string]TrackerTransferStats, len(next.TrackerTransfers))
-	}
 
 	for key, value := range next.Status {
 		base.Status[key] += value
@@ -2110,17 +1845,6 @@ func mergeTorrentCounts(base *TorrentCounts, next *TorrentCounts) *TorrentCounts
 	}
 	for key, value := range next.Trackers {
 		base.Trackers[key] += value
-	}
-	for key, value := range next.TrackerTransfers {
-		current := base.TrackerTransfers[key]
-		base.TrackerTransfers[key] = TrackerTransferStats{
-			Uploaded:          current.Uploaded + value.Uploaded,
-			Downloaded:        current.Downloaded + value.Downloaded,
-			UploadedSession:   current.UploadedSession + value.UploadedSession,
-			DownloadedSession: current.DownloadedSession + value.DownloadedSession,
-			TotalSize:         current.TotalSize + value.TotalSize,
-			Count:             current.Count + value.Count,
-		}
 	}
 
 	base.Total += next.Total
@@ -2161,42 +1885,49 @@ func sortedTagKeys(values map[string]struct{}) []string {
 	return result
 }
 
-// GetQBittorrentSyncManager returns the underlying qBittorrent sync manager for an instance
-func (sm *SyncManager) GetQBittorrentSyncManager(ctx context.Context, instanceID int) (*qbt.SyncManager, error) {
+func (sm *SyncManager) GetSyncOwner(ctx context.Context, instanceID int) (*syncowner.Owner, error) {
 	_, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	return syncManager, err
 }
 
-// BulkAction performs bulk operations on torrents
 func (sm *SyncManager) BulkAction(ctx context.Context, instanceID int, hashes []string, action string) error {
-	// Get client and sync manager
+	if action == "delete" || action == "deleteWithFiles" {
+		return fmt.Errorf("bulk action %s needs an actor, use DeleteTorrents", action)
+	}
+	return sm.bulkAction(ctx, instanceID, hashes, action, DeleteActor{})
+}
+
+func (sm *SyncManager) bulkAction(ctx context.Context, instanceID int, requested []string, action string, actor DeleteActor) error {
 	client, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return err
 	}
 
-	canonicalHashes := make([]string, 0, len(hashes)) // Hashes to send to qBittorrent API
+	hashes := infohash.ParseAll(requested)
+	var targets []*qbt.Torrent
+	resolvedCount := 0
 	variantResolutions := 0
 
-	// resolveAllHashes attempts to resolve all input hashes using variant-aware resolution.
-	// It resets canonicalHashes and returns the count of resolved and variant-resolved hashes.
-	resolveAllHashes := func(torrentMap map[string]qbt.Torrent) (resolved, variants int) {
-		canonicalHashes = canonicalHashes[:0] // reset slice, keep capacity
-		for _, hash := range hashes {
-			torrent, found := resolveTorrentByVariantHash(torrentMap, hash)
-			if found {
-				canonicalHashes = append(canonicalHashes, torrent.Hash)
-				if !strings.EqualFold(torrent.Hash, hash) {
-					variants++
-				}
+	resolveAllHashes := func(snapshot torrentIndex) (resolved, variants int) {
+		found := snapshot.Torrents(hashes)
+		resolved = 0
+		for i, torrent := range found {
+			if torrent == nil {
+				continue
+			}
+			resolved++
+			if !hashes[i].Is(torrent.Hash) {
+				variants++
 			}
 		}
-		return len(canonicalHashes), variants
+		targets = foundTorrents(found)
+		resolvedCount = resolved
+		return resolved, variants
 	}
 
-	// Fast path: try exact hash match with filtered lookup (efficient for large libraries)
-	torrentMap := syncManager.GetTorrentMap(qbt.TorrentFilterOptions{Hashes: hashes})
-	resolved, variants := resolveAllHashes(torrentMap)
+	syncer := ownerSyncer{syncManager}
+	snapshot := syncer.snapshot()
+	resolved, variants := resolveAllHashes(snapshot)
 	variantResolutions = variants
 	postAddRetry := postAddBulkActionRetry(ctx)
 	retryCtx := ctx
@@ -2204,20 +1935,10 @@ func (sm *SyncManager) BulkAction(ctx context.Context, instanceID int, hashes []
 		retryCtx = context.WithoutCancel(ctx)
 	}
 
-	// If not all found, try variant resolution with full torrent map.
-	// This handles hybrid v1+v2 torrents where caller provides v1 hash but qBittorrent indexes by v2.
-	if resolved < len(hashes) {
-		torrentMap = syncManager.GetTorrentMap(qbt.TorrentFilterOptions{})
-		resolved, variants = resolveAllHashes(torrentMap)
-		variantResolutions = variants
-	}
-
-	// If still missing (or no sync data), force sync and retry. Most callers use
-	// the short budget; post-add paths can opt into a longer visibility wait.
-	if resolved < len(hashes) || len(torrentMap) == 0 {
+	if resolved < len(hashes) || snapshot.Len() == 0 {
 		_, variantResolutions = bulkActionSyncRetry(
 			retryCtx,
-			syncManager,
+			syncer,
 			hashes,
 			instanceID,
 			action,
@@ -2227,12 +1948,10 @@ func (sm *SyncManager) BulkAction(ctx context.Context, instanceID int, hashes []
 		)
 	}
 
-	resolvedCount := len(canonicalHashes)
 	if resolvedCount == 0 {
 		return fmt.Errorf("no valid torrents found for bulk action: %s", action)
 	}
 
-	// Log debug info when variant resolution was used (helps diagnose hybrid hash issues)
 	if variantResolutions > 0 {
 		log.Debug().
 			Int("instanceID", instanceID).
@@ -2241,7 +1960,6 @@ func (sm *SyncManager) BulkAction(ctx context.Context, instanceID int, hashes []
 			Msg("BulkAction resolved hashes via InfohashV1/V2 variant lookup")
 	}
 
-	// Log warning for any missing torrents
 	if resolvedCount < len(hashes) {
 		log.Warn().
 			Int("instanceID", instanceID).
@@ -2251,34 +1969,25 @@ func (sm *SyncManager) BulkAction(ctx context.Context, instanceID int, hashes []
 			Msg("Some torrents not found for bulk action")
 	}
 
-	// Reduce canonical hash duplicates (e.g., hybrid v1+v2 inputs that resolve to the same torrent)
-	if len(canonicalHashes) > 1 {
-		seen := make(map[string]struct{}, len(canonicalHashes))
-		unique := canonicalHashes[:0]
-		for _, hash := range canonicalHashes {
-			key := canonicalizeHash(hash)
-			if key == "" {
-				continue
-			}
-			if _, ok := seen[key]; ok {
-				continue
-			}
-			seen[key] = struct{}{}
-			unique = append(unique, hash)
+	canonicalHashes := make([]string, len(targets))
+	targetHashes := make([]infohash.Hash, 0, len(targets))
+	for i, torrent := range targets {
+		canonicalHashes[i] = torrent.Hash
+		if hash, err := infohash.Parse(torrent.Hash); err == nil {
+			targetHashes = append(targetHashes, hash)
 		}
-		canonicalHashes = unique
 	}
 
 	var folders FolderCleanupBatch
 	if action == "deleteWithFiles" {
-		folders = sm.PrepareFolderCleanup(ctx, instanceID, FolderCleanupOp{Kind: FolderCleanupDelete, Hashes: canonicalHashes})
+		folders = sm.PrepareFolderCleanup(ctx, instanceID, FolderCleanupOp{Kind: FolderCleanupDelete, Hashes: targetHashes})
 	}
 
 	if action == "recheck" && postAddRetry {
 		if err := waitForPostAddRecheckReady(
 			retryCtx,
-			syncManager,
-			canonicalHashes,
+			syncer,
+			targetHashes,
 			instanceID,
 			postAddRecheckReadyAttempts,
 			postAddRecheckReadyInterval,
@@ -2291,39 +2000,38 @@ func (sm *SyncManager) BulkAction(ctx context.Context, instanceID int, hashes []
 		}
 	}
 
-	// Apply optimistic update immediately for instant UI feedback
-	// Use canonical hashes for cache consistency
-	sm.applyOptimisticCacheUpdate(instanceID, canonicalHashes, action, nil)
+	sm.applyOptimisticCacheUpdate(instanceID, targetHashes, action, nil)
 
-	// Perform action based on type - use canonicalHashes for API calls
 	switch action {
 	case "pause":
 		err = client.PauseCtx(ctx, canonicalHashes)
 	case "resume":
 		err = client.ResumeCtx(ctx, canonicalHashes)
 	case "delete":
+		sm.beforeTorrentChange(ctx, instanceID, canonicalHashes, TorrentChangeDelete)
+		sm.noteDelete(instanceID, canonicalHashes, actor)
 		err = client.DeleteTorrentsCtx(ctx, canonicalHashes, false)
-		// Invalidate caches for deleted torrents
 		if err == nil {
 			sm.clearTrackerHealthAndRefetch(instanceID, canonicalHashes)
 			sm.removeHashFromAllTrackerMappings(instanceID, canonicalHashes)
-			for _, hash := range canonicalHashes {
+			for _, hash := range targetHashes {
 				if invalidateErr := sm.InvalidateFileCache(ctx, instanceID, hash); invalidateErr != nil {
-					log.Warn().Err(invalidateErr).Int("instanceID", instanceID).Str("hash", hash).
+					log.Warn().Err(invalidateErr).Int("instanceID", instanceID).Str("hash", hash.String()).
 						Msg("Failed to invalidate file cache after torrent deletion")
 				}
 			}
 		}
 	case "deleteWithFiles":
+		sm.beforeTorrentChange(ctx, instanceID, canonicalHashes, TorrentChangeDelete)
+		sm.noteDelete(instanceID, canonicalHashes, actor)
 		err = client.DeleteTorrentsCtx(ctx, canonicalHashes, true)
-		// Invalidate caches for deleted torrents
 		if err == nil {
 			folders.Queue()
 			sm.clearTrackerHealthAndRefetch(instanceID, canonicalHashes)
 			sm.removeHashFromAllTrackerMappings(instanceID, canonicalHashes)
-			for _, hash := range canonicalHashes {
+			for _, hash := range targetHashes {
 				if invalidateErr := sm.InvalidateFileCache(ctx, instanceID, hash); invalidateErr != nil {
-					log.Warn().Err(invalidateErr).Int("instanceID", instanceID).Str("hash", hash).
+					log.Warn().Err(invalidateErr).Int("instanceID", instanceID).Str("hash", hash.String()).
 						Msg("Failed to invalidate file cache after torrent deletion")
 				}
 			}
@@ -2355,10 +2063,6 @@ func (sm *SyncManager) BulkAction(ctx context.Context, instanceID int, hashes []
 		return fmt.Errorf("unknown bulk action: %s", action)
 	}
 
-	// Refresh the sync cache shortly after any visible mutation. The list read path
-	// never applies optimistic state and never blocks for fresh data, so without
-	// this the frontend's post-action refetch races the 2s sync loop and can serve
-	// the pre-action state (reannounce is excluded: no visible state change).
 	if err == nil && action != "reannounce" {
 		sm.syncAfterModification(instanceID, client, action)
 	}
@@ -2376,13 +2080,10 @@ func bulkActionRetryAttempts(ctx context.Context, resolved, requested int) int {
 	return bulkActionSyncRetryAttempts
 }
 
-// waitForPostAddRecheckReady refreshes qBittorrent state until every hash is
-// visible and no longer checking resume data. A running piece check is ready:
-// the caller still issues the explicitly requested recheck.
 func waitForPostAddRecheckReady(
 	ctx context.Context,
 	syncManager bulkActionTorrentSyncer,
-	hashes []string,
+	hashes []infohash.Hash,
 	instanceID int,
 	maxAttempts int,
 	retryInterval time.Duration,
@@ -2394,7 +2095,6 @@ func waitForPostAddRecheckReady(
 	var lastSyncErr error
 	notReady := func() error {
 		if lastSyncErr != nil {
-			// %v, not %w: a wrapped sync deadline would read as the caller's own cancellation in BulkAction.
 			return fmt.Errorf("%w: last sync failed: %v", errPostAddRecheckNotReady, lastSyncErr) //nolint:errorlint // see above
 		}
 		return errPostAddRecheckNotReady
@@ -2417,15 +2117,13 @@ func waitForPostAddRecheckReady(
 		syncCtx, cancel := context.WithTimeout(overallCtx, syncTimeout)
 		lastSyncErr = syncManager.Sync(syncCtx)
 		cancel()
-		// Only the caller's cancellation stops here: a sync that succeeded as the
-		// overall wait expired still has fresh state to check.
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if lastSyncErr != nil {
 			log.Trace().Err(lastSyncErr).Int("instanceID", instanceID).
 				Int("attempt", attempt).Msg("Post-add recheck readiness sync failed")
-		} else if postAddRecheckReady(syncManager.GetTorrentMap(qbt.TorrentFilterOptions{Hashes: hashes}), hashes) {
+		} else if postAddRecheckReady(syncManager.snapshot(), hashes) {
 			return nil
 		}
 
@@ -2454,15 +2152,9 @@ func postAddRecheckReadyTimeout(maxAttempts int, retryInterval, syncTimeout time
 	return syncTimeout
 }
 
-// postAddRecheckReady reports whether every hash is visible and past resume-data
-// validation.
-func postAddRecheckReady(torrentMap map[string]qbt.Torrent, hashes []string) bool {
-	for _, hash := range hashes {
-		torrent, found := resolveTorrentByVariantHash(torrentMap, hash)
-		if !found {
-			return false
-		}
-		if torrent.State == qbt.TorrentStateCheckingResumeData {
+func postAddRecheckReady(snapshot torrentIndex, hashes []infohash.Hash) bool {
+	for _, torrent := range snapshot.Torrents(hashes) {
+		if torrent == nil || torrent.State == qbt.TorrentStateCheckingResumeData {
 			return false
 		}
 	}
@@ -2470,16 +2162,15 @@ func postAddRecheckReady(torrentMap map[string]qbt.Torrent, hashes []string) boo
 	return true
 }
 
-// bulkActionSyncRetry forces a sync and retries hash resolution.
 func bulkActionSyncRetry(
 	ctx context.Context,
 	syncManager bulkActionTorrentSyncer,
-	hashes []string,
+	hashes []infohash.Hash,
 	instanceID int,
 	action string,
 	maxAttempts int,
 	retryInterval time.Duration,
-	resolveAllHashes func(map[string]qbt.Torrent) (int, int),
+	resolveAllHashes func(torrentIndex) (int, int),
 ) (resolved, variants int) {
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		select {
@@ -2494,11 +2185,9 @@ func bulkActionSyncRetry(
 		if syncErr != nil {
 			log.Trace().Err(syncErr).Int("instanceID", instanceID).Str("action", action).
 				Int("attempt", attempt).Msg("BulkAction: forced sync failed")
-			// Continue to retry even if sync failed
 		}
 
-		torrentMap := syncManager.GetTorrentMap(qbt.TorrentFilterOptions{})
-		resolved, variants = resolveAllHashes(torrentMap)
+		resolved, variants = resolveAllHashes(syncManager.snapshot())
 		if resolved == len(hashes) {
 			return resolved, variants
 		}
@@ -2517,29 +2206,23 @@ func bulkActionSyncRetry(
 	return resolved, variants
 }
 
-// AddTorrent adds a new torrent from file content
 func (sm *SyncManager) AddTorrent(ctx context.Context, instanceID int, fileContent []byte, options map[string]string) (*qbt.TorrentAddResponse, error) {
-	// Get client and sync manager
 	client, _, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Use AddTorrentFromMemoryCtx which accepts byte array
 	resp, err := client.AddTorrentFromMemoryCtx(ctx, fileContent, options)
 	if err != nil {
 		return nil, err
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "add_torrent_from_memory")
 
 	return resp, nil
 }
 
-// AddTorrentFromURLs adds new torrents from URLs or magnet links
 func (sm *SyncManager) AddTorrentFromURLs(ctx context.Context, instanceID int, urls []string, options map[string]string) (*qbt.TorrentAddResponse, error) {
-	// Get client and sync manager
 	client, _, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
@@ -2550,7 +2233,6 @@ func (sm *SyncManager) AddTorrentFromURLs(ctx context.Context, instanceID int, u
 		return nil, fmt.Errorf("failed to add torrent(s) from %s: %w", addTorrentURLsErrorSummary(urls), err)
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "add_torrent_from_urls")
 
 	return resp, nil
@@ -2560,19 +2242,18 @@ func addTorrentURLsErrorSummary(urls []string) string {
 	return fmt.Sprintf("%d URL(s)", len(urls))
 }
 
-// GetCategories gets all categories
 func (sm *SyncManager) GetCategories(ctx context.Context, instanceID int) (map[string]qbt.Category, error) {
-	// Get client and sync manager
 	_, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	skipFreshData := shouldSkipFreshData(ctx)
+	return readCategories(syncManager, false), nil
+}
 
-	// Get categories from sync manager
+func readCategories(syncManager *syncowner.Owner, cacheOnly bool) map[string]qbt.Category {
 	var categories map[string]qbt.Category
-	if skipFreshData {
+	if cacheOnly {
 		categories = syncManager.GetCategoriesUnchecked()
 	} else {
 		categories = syncManager.GetCategories()
@@ -2580,23 +2261,21 @@ func (sm *SyncManager) GetCategories(ctx context.Context, instanceID int) (map[s
 	if categories == nil {
 		categories = make(map[string]qbt.Category)
 	}
-
-	return categories, nil
+	return categories
 }
 
-// GetTags gets all tags
 func (sm *SyncManager) GetTags(ctx context.Context, instanceID int) ([]string, error) {
-	// Get client and sync manager
 	_, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	skipFreshData := shouldSkipFreshData(ctx)
+	return readTags(syncManager, false), nil
+}
 
-	// Get tags from sync manager
+func readTags(syncManager *syncowner.Owner, cacheOnly bool) []string {
 	var tags []string
-	if skipFreshData {
+	if cacheOnly {
 		tags = syncManager.GetTagsUnchecked()
 	} else {
 		tags = syncManager.GetTags()
@@ -2606,19 +2285,15 @@ func (sm *SyncManager) GetTags(ctx context.Context, instanceID int) ([]string, e
 	}
 
 	slices.SortFunc(tags, stringutils.CompareFold)
-
-	return tags, nil
+	return tags
 }
 
-// GetTorrentProperties gets detailed properties for a specific torrent
 func (sm *SyncManager) GetTorrentProperties(ctx context.Context, instanceID int, hash string) (*qbt.TorrentProperties, error) {
-	// Get client and sync manager
 	client, _, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get properties (real-time)
 	props, err := client.GetTorrentPropertiesCtx(ctx, hash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get torrent properties: %w", err)
@@ -2627,21 +2302,23 @@ func (sm *SyncManager) GetTorrentProperties(ctx context.Context, instanceID int,
 	return &props, nil
 }
 
-// GetTorrentTrackers gets trackers for a specific torrent
 func (sm *SyncManager) GetTorrentTrackers(ctx context.Context, instanceID int, hash string) ([]qbt.TorrentTracker, error) {
-	// Get client and sync manager
-	client, _, err := sm.getClientAndSyncManager(ctx, instanceID)
+	client, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Get trackers (real-time)
+	id, _ := infohash.Parse(hash)
+	noteRead := sm.beginTrackersRead(instanceID, syncManager, id)
 	trackers, err := client.GetTorrentTrackersCtx(ctx, hash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get torrent trackers: %w", err)
 	}
 
-	// Queue icon fetches for discovered trackers
+	if trackers != nil {
+		noteRead(trackers)
+	}
+
 	for _, tracker := range trackers {
 		if tracker.Url != "" {
 			domain := sm.ExtractDomainFromURL(tracker.Url)
@@ -2654,7 +2331,6 @@ func (sm *SyncManager) GetTorrentTrackers(ctx context.Context, instanceID int, h
 	return trackers, nil
 }
 
-// GetTorrentWebSeeds returns the web seeds (HTTP sources) for a torrent
 func (sm *SyncManager) GetTorrentWebSeeds(ctx context.Context, instanceID int, hash string) ([]qbt.WebSeed, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -2669,17 +2345,17 @@ func (sm *SyncManager) GetTorrentWebSeeds(ctx context.Context, instanceID int, h
 	return webseeds, nil
 }
 
-// GetTorrentPeers gets peers for a specific torrent with incremental updates
 func (sm *SyncManager) GetTorrentPeers(ctx context.Context, instanceID int, hash string) (*qbt.TorrentPeersResponse, error) {
-	// Get client
 	clientWrapper, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get client: %w", err)
 	}
 
-	// Fetch and merge the latest peer data. Concurrent readers of one hash share
-	// the fetch, which keeps the merges in order.
-	peers, err := clientWrapper.SyncPeers(ctx, hash)
+	id, err := infohash.Parse(hash)
+	if err != nil {
+		return nil, fmt.Errorf("failed to sync torrent peers: %w", err)
+	}
+	peers, err := clientWrapper.SyncPeers(ctx, id)
 	if err != nil {
 		return nil, fmt.Errorf("failed to sync torrent peers: %w", err)
 	}
@@ -2687,8 +2363,6 @@ func (sm *SyncManager) GetTorrentPeers(ctx context.Context, instanceID int, hash
 	return peers, nil
 }
 
-// GetTorrentPieceStates returns the download state of each piece for a torrent.
-// States: 0 = not downloaded, 1 = downloading, 2 = downloaded
 func (sm *SyncManager) GetTorrentPieceStates(ctx context.Context, instanceID int, hash string) ([]qbt.PieceState, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -2703,17 +2377,6 @@ func (sm *SyncManager) GetTorrentPieceStates(ctx context.Context, instanceID int
 	return pieceStates, nil
 }
 
-// GetTorrentFilesBatch fetches file lists for many torrents using cache-aware batching.
-// Semantics:
-//   - Partial results are normal: the returned map only includes hashes that successfully produced files.
-//     Callers must compare requested hashes against the map keys to detect misses.
-//   - Context cancellations/timeouts short-circuit and return the error immediately; other per-hash fetch
-//     errors are logged and excluded from the map without failing the call.
-//   - WithPostAddFileFetchRetry retries API errors and empty responses during qBittorrent's post-add
-//     visibility window, then returns joined terminal per-hash errors alongside any partial results.
-//   - Cached entries are returned first; only cache misses are fetched concurrently. Empty/whitespace hashes
-//     are ignored defensively.
-//   - A cache read error fails a batch of two or more torrents. A single torrent falls back to qBittorrent.
 func (sm *SyncManager) GetTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string) (map[string]qbt.TorrentFiles, error) {
 	attempts := 1
 	interval := time.Duration(0)
@@ -2725,8 +2388,6 @@ func (sm *SyncManager) GetTorrentFilesBatch(ctx context.Context, instanceID int,
 	return sm.getTorrentFilesBatch(ctx, instanceID, hashes, attempts, interval)
 }
 
-// getTorrentFilesBatch applies a caller-supplied retry budget while preserving
-// GetTorrentFilesBatch's cache and partial-result contract.
 func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int, hashes []string, attempts int, interval time.Duration) (map[string]qbt.TorrentFiles, error) {
 	start := time.Now()
 
@@ -2735,32 +2396,41 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 		return nil, err
 	}
 
-	normalized := normalizeHashes(hashes)
-	if len(normalized.canonical) == 0 {
+	canonical := infohash.UniqueStrings(hashes)
+	if len(canonical) == 0 {
 		return map[string]qbt.TorrentFiles{}, nil
 	}
 
-	filesByHash := make(map[string]qbt.TorrentFiles, len(normalized.canonical))
-	hashesToFetch := normalized.canonical
+	filesByHash := make(map[string]qbt.TorrentFiles, len(canonical))
+	hashesToFetch := canonical
 	cacheHits := 0
 
-	forceRefresh := forceFilesRefresh(ctx)
+	fm := sm.getFilesManager()
+	var prints map[string]int64
 
-	if fm := sm.getFilesManager(); fm != nil && !forceRefresh {
-		if cached, missing, cacheErr := fm.GetCachedFilesBatch(ctx, instanceID, normalized.canonical, filesCacheMaxAge(ctx)); cacheErr != nil {
-			// A failed cache read must not turn into one qBittorrent request per
-			// torrent. A single torrent still costs one request, so it falls back.
-			if len(normalized.canonical) > 1 {
+	if fm != nil && !forceFilesRefresh(ctx) {
+		var (
+			cached   map[string]qbt.TorrentFiles
+			missing  []string
+			cacheErr error
+		)
+		if mode := filesCacheModeOf(ctx); mode != filesCacheByAge {
+			prints = readFilesPrints(client, canonical)
+			cached, missing, cacheErr = sm.cachedFilesUntilChanged(ctx, fm, instanceID, canonical, prints, mode)
+		} else {
+			cached, missing, cacheErr = fm.GetCachedFilesBatch(ctx, instanceID, canonical, filesCacheMaxAge(ctx))
+		}
+		if cacheErr != nil {
+			if len(canonical) > 1 {
 				return nil, fmt.Errorf("load cached torrent files: %w", cacheErr)
 			}
 			log.Warn().
 				Err(cacheErr).
 				Int("instanceID", instanceID).
-				Int("hashes", len(normalized.canonical)).
+				Int("hashes", len(canonical)).
 				Msg("Failed to load cached torrent files in batch")
 		} else {
 			for hash, files := range cached {
-				// Clone cached slices to avoid aliasing across callers.
 				cloned := make(qbt.TorrentFiles, len(files))
 				copy(cloned, files)
 				filesByHash[hash] = cloned
@@ -2773,7 +2443,12 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 	if len(hashesToFetch) == 0 {
 		return filesByHash, nil
 	}
+	if fm != nil && prints == nil {
+		prints = readFilesPrints(client, hashesToFetch)
+	}
 
+	fetchMark := sm.filesInvalidations.mark()
+	defer sm.filesInvalidations.release()
 	g, gctx := errgroup.WithContext(ctx)
 	limit := fileFetchConcurrency(len(hashesToFetch))
 	if ctxLimit := fileFetchLimit(ctx); ctxLimit > 0 {
@@ -2785,19 +2460,6 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 	var fetchErrors []error
 
 	for _, hash := range hashesToFetch {
-		canonicalHash := canonicalizeHash(hash)
-		if canonicalHash == "" {
-			continue
-		}
-		requestHash := normalized.canonicalToPreferred[canonicalHash]
-		if requestHash == "" {
-			requestHash = canonicalHash
-		}
-
-		// Capture per-iteration values for goroutine to avoid closure races.
-		ch := canonicalHash
-		rh := requestHash
-
 		g.Go(func() error {
 			release, acquireErr := sm.acquireFileFetchSlot(gctx, instanceID)
 			if acquireErr != nil {
@@ -2805,7 +2467,7 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 			}
 			defer release()
 
-			files, fetchErr := fetchTorrentFilesWithRetry(gctx, client, rh, attempts, interval)
+			files, fetchErr := fetchTorrentFilesWithRetry(gctx, client, hash, attempts, interval)
 			if fetchErr != nil {
 				if errors.Is(fetchErr, context.Canceled) || errors.Is(fetchErr, context.DeadlineExceeded) {
 					return fetchErr
@@ -2816,19 +2478,15 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 				return nil
 			}
 
-			// Clone the API response once. This clone is shared between the caller's
-			// result map and the cache. Callers must treat returned slices as read-only.
 			callerCopy := make(qbt.TorrentFiles, len(*files))
 			copy(callerCopy, *files)
 
-			// Defense-in-depth: encoding/json already coerces invalid UTF-8 to U+FFFD on
-			// decode, so this only matters if the client library's decoding ever changes.
 			for i := range callerCopy {
 				callerCopy[i].Name = stringutils.SanitizeUTF8(callerCopy[i].Name)
 			}
 
 			mu.Lock()
-			filesByHash[ch] = callerCopy
+			filesByHash[hash] = callerCopy
 			mu.Unlock()
 			return nil
 		})
@@ -2836,20 +2494,20 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 
 	waitErr := g.Wait()
 
-	// Cache all newly fetched files in batch, also after a cancel: the next
-	// caller then does not fetch them again. The save outlives the caller.
-	// Fresh fetches share the cloned slice between caller and cache (one clone total).
-	// Cache hits (handled earlier) return isolated clones.
-	// IMPORTANT: Callers must treat qbt.TorrentFiles as read-only to avoid cache corruption.
-	if fm := sm.getFilesManager(); fm != nil && len(hashesToFetch) > 0 {
-		fetchedFiles := make(map[string]qbt.TorrentFiles)
+	if fm != nil {
+		fetchedFiles := make(map[string]CachedFilesWrite)
 		for _, canonicalHash := range hashesToFetch {
-			if files, ok := filesByHash[canonicalHash]; ok {
-				fetchedFiles[canonicalHash] = files
+			files, fetched := filesByHash[canonicalHash]
+			filesPrint, printed := prints[canonicalHash]
+			if fetched && printed {
+				fetchedFiles[canonicalHash] = CachedFilesWrite{Files: files, Print: new(filesPrint)}
 			}
 		}
 		if len(fetchedFiles) > 0 {
-			if err := fm.CacheFilesBatch(context.WithoutCancel(ctx), instanceID, fetchedFiles); err != nil {
+			store := func(writes map[string]CachedFilesWrite) error {
+				return fm.CacheFilesBatch(context.WithoutCancel(ctx), instanceID, writes)
+			}
+			if err := sm.filesInvalidations.save(instanceID, fetchMark, fetchedFiles, store); err != nil {
 				log.Warn().
 					Err(err).
 					Int("instanceID", instanceID).
@@ -2867,7 +2525,7 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 			Err(errors.Join(fetchErrors[:min(len(fetchErrors), 3)]...)).
 			Int("instanceID", instanceID).
 			Int("missing", len(fetchErrors)).
-			Int("requested", len(normalized.canonical)).
+			Int("requested", len(canonical)).
 			Msg("Completed batch torrent file fetch with partial failures")
 	}
 
@@ -2876,7 +2534,7 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 		fetchedCount := max(len(filesByHash)-cacheHits, 0)
 		log.Debug().
 			Int("instanceID", instanceID).
-			Int("requested", len(normalized.canonical)).
+			Int("requested", len(canonical)).
 			Int("cacheHits", cacheHits).
 			Int("fetched", fetchedCount).
 			Int("fetchErrors", len(fetchErrors)).
@@ -2891,9 +2549,82 @@ func (sm *SyncManager) getTorrentFilesBatch(ctx context.Context, instanceID int,
 	return filesByHash, nil
 }
 
-// fetchTorrentFilesWithRetry returns the first usable file response within the
-// supplied retry budget. Post-add contexts also reject empty file lists; other
-// contexts preserve qBittorrent's non-nil empty response.
+const (
+	filesNoPrintMaxAge = time.Hour
+	filesBackstop      = 23 * time.Hour
+)
+
+type filesCacheMode int
+
+const (
+	filesCacheByAge filesCacheMode = iota
+	filesCacheUntilChanged
+	filesCacheUntilChangedOrStale
+)
+
+func FilesPrint(t qbt.Torrent) int64 {
+	buf := make([]byte, 0, 16+len(t.ContentPath))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(t.TotalSize))
+	buf = binary.LittleEndian.AppendUint64(buf, uint64(t.Size))
+	buf = append(buf, t.ContentPath[strings.LastIndexAny(t.ContentPath, `/\`)+1:]...)
+	h := fnv.New64a()
+	_, _ = h.Write(buf)
+	return int64(h.Sum64())
+}
+
+func filesBackstopFor(hash string) time.Duration {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(hash))
+	half := filesBackstop / 2
+	return half + time.Duration(h.Sum64()%uint64(half/time.Second))*time.Second
+}
+
+func (mode filesCacheMode) current(hash string, entry CachedFilesEntry, live *int64, now time.Time) bool {
+	age := now.Sub(entry.SyncedAt)
+	switch {
+	case entry.Print != nil && live != nil:
+		if *entry.Print != *live {
+			return false
+		}
+		return mode == filesCacheUntilChanged || age < filesBackstopFor(hash)
+	case live != nil && mode == filesCacheUntilChanged:
+		return false
+	}
+	return mode == filesCacheUntilChanged || age < filesNoPrintMaxAge
+}
+
+func readFilesPrints(client torrentFilesClient, hashes []string) map[string]int64 {
+	torrents := client.getTorrentsByHashesUnchecked(infohash.ParseAll(hashes))
+	prints := make(map[string]int64, len(torrents))
+	for _, torrent := range torrents {
+		prints[torrent.Hash] = FilesPrint(*torrent)
+	}
+	return prints
+}
+
+func (sm *SyncManager) cachedFilesUntilChanged(ctx context.Context, fm FilesManager, instanceID int, hashes []string, prints map[string]int64, mode filesCacheMode) (map[string]qbt.TorrentFiles, []string, error) {
+	entries, err := fm.GetCachedFilesBatchWithMeta(ctx, instanceID, hashes)
+	if err != nil {
+		return nil, nil, err
+	}
+	now := time.Now()
+	cached := make(map[string]qbt.TorrentFiles, len(entries))
+	var missing []string
+	for _, hash := range hashes {
+		entry, ok := entries[hash]
+		var live *int64
+		if p, printed := prints[hash]; printed {
+			live = new(p)
+		}
+		if ok && mode.current(hash, entry, live, now) {
+			cached[hash] = entry.Files
+			continue
+		}
+		missing = append(missing, hash)
+	}
+	return cached, missing, nil
+}
+
 func fetchTorrentFilesWithRetry(ctx context.Context, client torrentFilesClient, hash string, attempts int, interval time.Duration) (*qbt.TorrentFiles, error) {
 	var lastErr error
 	for attempt := range attempts {
@@ -2935,42 +2666,29 @@ func fetchTorrentFilesWithRetry(ctx context.Context, client torrentFilesClient, 
 	return nil, lastErr
 }
 
-// GetTorrentFiles gets files information for a specific torrent
 func (sm *SyncManager) GetTorrentFiles(ctx context.Context, instanceID int, hash string) (*qbt.TorrentFiles, error) {
-	normalizedHash := canonicalizeHash(hash)
-	filesByHash, err := sm.GetTorrentFilesBatch(ctx, instanceID, []string{normalizedHash})
+	filesByHash, err := sm.GetTorrentFilesBatch(ctx, instanceID, []string{hash})
 	if err != nil {
 		return nil, err
 	}
 
-	files, ok := filesByHash[normalizedHash]
+	id, _ := infohash.Parse(hash)
+	files, ok := filesByHash[id.String()]
 	if !ok {
 		return nil, nil
 	}
 	return &files, nil
 }
 
-// HasTorrentByAnyHash returns the first torrent whose hash or infohash variant matches any of the provided hashes.
-// Hash comparisons are case-insensitive and trimmed.
-func (sm *SyncManager) HasTorrentByAnyHash(ctx context.Context, instanceID int, hashes []string) (*qbt.Torrent, bool, error) {
+func (sm *SyncManager) HasTorrentByAnyHash(ctx context.Context, instanceID int, hashes []infohash.Hash) (*qbt.Torrent, bool, error) {
 	lookup, err := sm.getTorrentLookup(ctx, instanceID)
 	if err != nil {
 		return nil, false, err
 	}
 
-	normalized := normalizeHashes(hashes)
-	if len(normalized.canonical) == 0 {
-		return nil, false, nil
-	}
-
-	for _, variant := range normalized.lookup {
-		torrent, ok := lookup.GetTorrent(variant)
-		if !ok {
-			continue
-		}
-
-		if matchesAnyHash(torrent, normalized.canonicalSet) {
-			return &torrent, true, nil
+	for _, torrent := range lookup.Torrents(hashes) {
+		if torrent != nil {
+			return new(*torrent), true, nil
 		}
 	}
 
@@ -2989,130 +2707,6 @@ func fileFetchConcurrency(requestCount int) int {
 	return limit
 }
 
-type normalizedHashes struct {
-	canonical            []string
-	canonicalSet         map[string]struct{}
-	canonicalToPreferred map[string]string
-	lookup               []string
-}
-
-func canonicalizeHash(hash string) string {
-	return strings.ToLower(strings.TrimSpace(hash))
-}
-
-func normalizeHashes(hashes []string) normalizedHashes {
-	result := normalizedHashes{
-		canonical:            make([]string, 0, len(hashes)),
-		canonicalSet:         make(map[string]struct{}, len(hashes)),
-		canonicalToPreferred: make(map[string]string, len(hashes)),
-		lookup:               make([]string, 0, len(hashes)),
-	}
-
-	seenLookup := make(map[string]struct{}, len(hashes)*2)
-
-	for _, hash := range hashes {
-		trimmed := strings.TrimSpace(hash)
-		canonical := canonicalizeHash(trimmed)
-		if canonical == "" {
-			continue
-		}
-
-		if _, exists := result.canonicalSet[canonical]; !exists {
-			result.canonicalSet[canonical] = struct{}{}
-			result.canonical = append(result.canonical, canonical)
-			result.canonicalToPreferred[canonical] = trimmed
-		}
-
-		for _, variant := range []string{trimmed, canonical, strings.ToUpper(trimmed)} {
-			if variant == "" {
-				continue
-			}
-			if _, ok := seenLookup[variant]; ok {
-				continue
-			}
-			seenLookup[variant] = struct{}{}
-			result.lookup = append(result.lookup, variant)
-		}
-	}
-
-	return result
-}
-
-// lookupTorrentByExactHash reads one row by its cache key. Keys are
-// case-sensitive, so the input is tried as given, lower and upper. It does not
-// match infohash_v1/v2 variants; resolveTorrentByVariantHash scans for those.
-func lookupTorrentByExactHash(get func(string) (qbt.Torrent, bool), hash string) (qbt.Torrent, bool) {
-	trimmed := strings.TrimSpace(hash)
-	if trimmed == "" {
-		return qbt.Torrent{}, false
-	}
-	for _, variant := range []string{trimmed, strings.ToLower(trimmed), strings.ToUpper(trimmed)} {
-		if torrent, ok := get(variant); ok {
-			return torrent, true
-		}
-	}
-	return qbt.Torrent{}, false
-}
-
-func matchesAnyHash(torrent qbt.Torrent, targetSet map[string]struct{}) bool {
-	if len(targetSet) == 0 {
-		return false
-	}
-
-	for _, candidate := range []string{
-		torrent.Hash,
-		torrent.InfohashV1,
-		torrent.InfohashV2,
-	} {
-		if candidate == "" {
-			continue
-		}
-		if _, ok := targetSet[canonicalizeHash(candidate)]; ok {
-			return true
-		}
-	}
-
-	return false
-}
-
-// resolveTorrentByVariantHash attempts to find a torrent by checking its Hash, InfohashV1, and InfohashV2 fields.
-// This handles hybrid v1+v2 torrents where the provided hash might be a v1 hash but qBittorrent indexes by v2 (or vice versa).
-// Returns the torrent and true if found, zero value and false otherwise.
-func resolveTorrentByVariantHash(torrentMap map[string]qbt.Torrent, inputHash string) (qbt.Torrent, bool) {
-	trimmed := strings.TrimSpace(inputHash)
-	if trimmed == "" {
-		return qbt.Torrent{}, false
-	}
-
-	// Try exact match variants (case-insensitive) - fast path for common case
-	// Maps are case-sensitive, so try original, lowercase, and uppercase
-	for _, variant := range []string{trimmed, strings.ToLower(trimmed), strings.ToUpper(trimmed)} {
-		if torrent, exists := torrentMap[variant]; exists {
-			return torrent, true
-		}
-	}
-
-	// Normalize for variant matching
-	normalized := canonicalizeHash(trimmed)
-
-	// Check all torrents for variant matches (InfohashV1, InfohashV2)
-	// Use map key to avoid copying torrent struct on each iteration
-	for key := range torrentMap {
-		torrent := torrentMap[key]
-		// Check if input matches InfohashV1
-		if torrent.InfohashV1 != "" && canonicalizeHash(torrent.InfohashV1) == normalized {
-			return torrent, true
-		}
-		// Check if input matches InfohashV2
-		if torrent.InfohashV2 != "" && canonicalizeHash(torrent.InfohashV2) == normalized {
-			return torrent, true
-		}
-	}
-
-	return qbt.Torrent{}, false
-}
-
-// ExportTorrent returns the raw .torrent data along with a display name suggestion
 func (sm *SyncManager) ExportTorrent(ctx context.Context, instanceID int, hash string) ([]byte, string, string, error) {
 	if hash == "" {
 		return nil, "", "", errors.New("torrent hash is required")
@@ -3123,11 +2717,13 @@ func (sm *SyncManager) ExportTorrent(ctx context.Context, instanceID int, hash s
 		return nil, "", "", err
 	}
 
-	// Attempt to derive a human readable name from cached torrent data
 	suggestedName := strings.TrimSpace(hash)
 	trackerDomain := ""
-	if torrents := client.getTorrentsByHashes([]string{hash}); len(torrents) > 0 {
+	exportID := hash
+	id, _ := infohash.Parse(hash)
+	if torrents := client.getTorrentsByHashes([]infohash.Hash{id}); len(torrents) > 0 {
 		torrent := torrents[0]
+		exportID = torrent.Hash
 		if name := strings.TrimSpace(torrent.Name); name != "" {
 			suggestedName = name
 		}
@@ -3135,7 +2731,7 @@ func (sm *SyncManager) ExportTorrent(ctx context.Context, instanceID int, hash s
 		trackerDomain = sm.primaryTrackerDomain(torrent)
 	}
 
-	data, err := client.ExportTorrentCtx(ctx, hash)
+	data, err := client.ExportTorrentCtx(ctx, exportID)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("failed to export torrent: %w", err)
 	}
@@ -3143,7 +2739,7 @@ func (sm *SyncManager) ExportTorrent(ctx context.Context, instanceID int, hash s
 	return data, suggestedName, trackerDomain, nil
 }
 
-func (sm *SyncManager) primaryTrackerDomain(torrent qbt.Torrent) string {
+func (sm *SyncManager) primaryTrackerDomain(torrent *qbt.Torrent) string {
 	candidates := make([]string, 0, 1+len(torrent.Trackers))
 	candidates = append(candidates, torrent.Tracker)
 	for _, tracker := range torrent.Trackers {
@@ -3182,67 +2778,26 @@ func trackerMessageMatches(message string, patterns []string) bool {
 	return false
 }
 
-func statusFiltersRequireTrackerData(statuses []string) bool {
-	for _, status := range statuses {
-		switch status {
-		case "unregistered", "tracker_down", "tracker_error":
-			return true
-		}
-	}
-
-	return false
-}
-
-// helper to make it possible to filter by tracker-derived states in FilterSidebar
-func filtersRequireTrackerData(filters FilterOptions) bool {
-	return statusFiltersRequireTrackerData(filters.Status) ||
-		statusFiltersRequireTrackerData(filters.ExcludeStatus)
-}
-
-func (sm *SyncManager) enrichTorrentsWithTrackerData(ctx context.Context, client *Client, torrents []qbt.Torrent, trackerMap map[string][]qbt.TorrentTracker) ([]qbt.Torrent, map[string][]qbt.TorrentTracker, []string) {
+func trackerDetailsFromManager(ctx context.Context, client *Client, torrents []*qbt.Torrent) TrackerLookup {
 	if client == nil || len(torrents) == 0 {
-		return torrents, trackerMap, nil
+		return nil
 	}
 
-	// PERFORMANCE FIX: Only support tracker health for qBittorrent 5.1+ (Web API 2.11.4+)
-	// that has the IncludeTrackers option. Older versions would require individual API
-	// calls per torrent which is catastrophic for performance on large instances.
 	if !client.Supports(CapTrackerHealth) {
 		log.Trace().
 			Int("instanceID", client.instanceID).
 			Str("webAPIVersion", client.GetWebAPIVersion()).
 			Msg("Skipping tracker hydration - version does not support IncludeTrackers (requires qBittorrent 5.1+)")
-		return torrents, trackerMap, nil
+		return nil
 	}
 
-	if trackerMap == nil {
-		trackerMap = make(map[string][]qbt.TorrentTracker)
-	}
-
-	// Use existing tracker data if already present on torrents
-	for i := range torrents {
-		if len(torrents[i].Trackers) > 0 {
-			trackerMap[torrents[i].Hash] = torrents[i].Trackers
-		}
-	}
-
-	enriched, trackerData, remaining, err := client.hydrateTorrentsWithTrackers(ctx, torrents)
+	lookup, err := client.trackerDetails(ctx, trackerManagerInput(torrents))
 	if err != nil {
 		log.Debug().Err(err).Int("count", len(torrents)).Msg("Failed to fetch tracker details for enrichment")
 	}
-
-	maps.Copy(trackerMap, trackerData)
-
-	for i := range enriched {
-		if trackers, ok := trackerMap[enriched[i].Hash]; ok {
-			enriched[i].Trackers = trackers
-		}
-	}
-
-	return enriched, trackerMap, remaining
+	return lookup
 }
 
-// TrackerTransferStats holds aggregated upload/download stats for a tracker domain
 type TrackerTransferStats struct {
 	Uploaded          int64 `json:"uploaded"`
 	Downloaded        int64 `json:"downloaded"`
@@ -3252,49 +2807,31 @@ type TrackerTransferStats struct {
 	Count             int   `json:"count"`
 }
 
-// TorrentCounts represents counts for filtering sidebar
 type TorrentCounts struct {
-	Status           map[string]int                  `json:"status"`
-	Categories       map[string]int                  `json:"categories"`
-	CategorySizes    map[string]int64                `json:"categorySizes,omitempty"`
-	Tags             map[string]int                  `json:"tags"`
-	TagSizes         map[string]int64                `json:"tagSizes,omitempty"`
-	Trackers         map[string]int                  `json:"trackers"`
-	TrackerTransfers map[string]TrackerTransferStats `json:"trackerTransfers,omitempty"`
-	Total            int                             `json:"total"`
+	Status        map[string]int   `json:"status"`
+	Categories    map[string]int   `json:"categories"`
+	CategorySizes map[string]int64 `json:"categorySizes,omitempty"`
+	Tags          map[string]int   `json:"tags"`
+	TagSizes      map[string]int64 `json:"tagSizes,omitempty"`
+	Trackers      map[string]int   `json:"trackers"`
+	Total         int              `json:"total"`
 }
 
-// ExtractDomainFromURL calls the package-level ExtractDomainFromURL.
 func (sm *SyncManager) ExtractDomainFromURL(urlStr string) string {
 	return ExtractDomainFromURL(urlStr)
 }
 
-// ExtractDomainFromURL extracts the domain from a BitTorrent tracker URL with caching.
-// The Trackers filter sidebar and the automation tracker conditions both call it, so
-// they agree on which trackers a torrent belongs to.
-// Handles multiple formats:
-//   - Standard URLs with schemes (http, https, udp, ws, wss)
-//   - Scheme-less URLs (tracker.example.com/announce)
-//   - IPv6 literals with or without brackets
-//
-// Fallback strategy: url.Parse → prepend "//" and retry → manual host extraction → port stripping
-//
-// Known limitation: IPv6 addresses with ports but without brackets (e.g., 2001:db8::1:8080)
-// may be parsed incorrectly. Standard format is [2001:db8::1]:8080.
 func ExtractDomainFromURL(urlStr string) string {
 	urlStr = strings.TrimSpace(urlStr)
 	if urlStr == "" {
 		return ""
 	}
 
-	// qBittorrent may emit pseudo tracker labels (e.g. "[DHT]", "[PeX]", "[LSD]").
-	// These are peer-discovery mechanisms, not real tracker domains.
 	if IsPseudoTrackerLabel(urlStr) {
 		urlCache.Set(urlStr, "", ttlcache.DefaultTTL)
 		return ""
 	}
 
-	// Check cache first
 	if cachedDomain, found := urlCache.Get(urlStr); found {
 		return cachedDomain
 	}
@@ -3302,14 +2839,12 @@ func ExtractDomainFromURL(urlStr string) string {
 	const unknown = "Unknown"
 	domain := unknown
 
-	// Strategy 1: Standard URL parsing with scheme
 	if u, err := url.Parse(urlStr); err == nil {
 		if hostname := u.Hostname(); hostname != "" {
 			domain = hostname
 		}
 	}
 
-	// Strategy 2: Handle scheme-less trackers like "tracker.example.com/announce"
 	if domain == unknown && !strings.Contains(urlStr, "://") {
 		if u, err := url.Parse("//" + urlStr); err == nil {
 			if hostname := u.Hostname(); hostname != "" {
@@ -3318,8 +2853,6 @@ func ExtractDomainFromURL(urlStr string) string {
 		}
 	}
 
-	// Strategy 3: Manual extraction as final fallback
-	// Extract the first segment before a path/query as the domain
 	if domain == unknown {
 		candidate := urlStr
 		if idx := strings.IndexAny(candidate, "/?#"); idx != -1 {
@@ -3329,15 +2862,12 @@ func ExtractDomainFromURL(urlStr string) string {
 		candidate = strings.TrimSpace(candidate)
 
 		if candidate != "" {
-			// Try to split host:port using net.SplitHostPort
 			if host, _, err := net.SplitHostPort(candidate); err == nil {
 				domain = host
 			} else {
-				// Preserve IPv6 literals like "2001:db8::1" which lack brackets/port information
 				if ip := net.ParseIP(candidate); ip != nil && strings.Contains(candidate, ":") {
 					domain = candidate
 				} else {
-					// Strip port from IPv4/hostname (e.g., "tracker.com:8080" → "tracker.com")
 					if idx := strings.Index(candidate, ":"); idx != -1 {
 						candidate = candidate[:idx]
 					}
@@ -3359,54 +2889,14 @@ func ExtractDomainFromURL(urlStr string) string {
 		domain = unknown
 	}
 
-	// Cache the result
 	urlCache.Set(urlStr, domain, ttlcache.DefaultTTL)
 	return domain
 }
 
-// IsPseudoTrackerLabel reports whether value is one of qBittorrent's DHT/PeX/LSD
-// pseudo-tracker labels (e.g. "** [DHT] **"). These are peer-discovery mechanisms,
-// not real trackers, and should be ignored when evaluating per-tracker conditions.
 func IsPseudoTrackerLabel(value string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(value))
-	normalized = strings.Trim(normalized, "*")
-	normalized = strings.TrimSpace(normalized)
-	if strings.HasPrefix(normalized, "[") && strings.HasSuffix(normalized, "]") {
-		normalized = strings.TrimPrefix(normalized, "[")
-		normalized = strings.TrimSuffix(normalized, "]")
-		normalized = strings.TrimSpace(normalized)
-	}
-
-	switch normalized {
-	case "dht", "pex", "lsd":
-		return true
-	default:
-		return false
-	}
+	return secrets.IsPseudoTrackerLabel(value)
 }
 
-// torrentBelongsToTrackerDomain checks if a torrent currently has a tracker in the given domain.
-// Checks the Trackers slice (populated by enrichTorrentsWithTrackerData for multi-tracker support),
-// falling back to the primary Tracker field when the slice is empty.
-// This validates against stale MainData.Trackers entries that may persist after tracker changes.
-func (sm *SyncManager) torrentBelongsToTrackerDomain(torrent *qbt.Torrent, domain string) bool {
-	if torrent == nil {
-		return false
-	}
-	if len(torrent.Trackers) > 0 {
-		for _, tracker := range torrent.Trackers {
-			if sm.ExtractDomainFromURL(tracker.Url) == domain {
-				return true
-			}
-		}
-		return false
-	}
-	// Fall back to primary tracker field
-	return sm.ExtractDomainFromURL(torrent.Tracker) == domain
-}
-
-// recordTrackerTransition records temporary exclusions for the old domain while
-// ensuring the new domain remains visible for the affected torrents.
 func (sm *SyncManager) recordTrackerTransition(client *Client, oldURL, newURL string, hashes []string) {
 	if client == nil || len(hashes) == 0 {
 		return
@@ -3422,7 +2912,6 @@ func (sm *SyncManager) recordTrackerTransition(client *Client, oldURL, newURL st
 		return
 	}
 
-	// If the domain didn't change, there's nothing to hide.
 	if oldDomain == newDomain {
 		return
 	}
@@ -3430,101 +2919,15 @@ func (sm *SyncManager) recordTrackerTransition(client *Client, oldURL, newURL st
 	client.addTrackerExclusions(oldDomain, hashes)
 }
 
-// statusCounter counts the library per torrent state, which expandInto turns
-// into status keys once. A library has thousands of torrents and about fifteen
-// states, so that is one string map increment per torrent instead of eight.
-type statusCounter struct {
-	byState   map[qbt.TorrentState]int
-	completed int
-}
-
-// countTorrentStatuses counts torrent statuses efficiently in a single pass
-func (sm *SyncManager) countTorrentStatuses(torrent *qbt.Torrent, counter *statusCounter) {
-	counter.byState[torrent.State]++
-
-	if torrent.Progress == 1 {
-		counter.completed++
-	}
-}
-
-// expandInto adds the accumulated counts to the status map.
-func (c *statusCounter) expandInto(counts map[string]int) {
-	for state, count := range c.byState {
-		counts["all"] += count
-
-		if slices.Contains(torrentStateCategories[qbt.TorrentFilterActive], state) {
-			counts["active"] += count
-		} else {
-			counts["inactive"] += count
-		}
-
-		// A torrent is stopped if it is in either the old paused states or the new
-		// stopped ones. Running is the inverse.
-		isPausedOrStopped := slices.Contains(torrentStateCategories[qbt.TorrentFilterPaused], state) ||
-			slices.Contains(torrentStateCategories[qbt.TorrentFilterStopped], state)
-		if isPausedOrStopped {
-			counts["stopped"] += count
-			counts["paused"] += count // For backward compatibility
-		} else {
-			counts["running"] += count
-			counts["resumed"] += count // For backward compatibility
-		}
-
-		for _, status := range countableStatusesForState[state] {
-			counts[status] += count
-		}
-	}
-
-	counts["completed"] += c.completed
-}
-
-// countableStatusesForState inverts torrentStateCategories so counting a
-// torrent is one map lookup instead of a scan of every category. "active",
-// "paused" and "stopped" are left out because countTorrentStatuses counts them
-// directly, including their inverses.
-var countableStatusesForState = func() map[qbt.TorrentState][]string {
-	byState := make(map[qbt.TorrentState][]string)
-	for status, states := range torrentStateCategories {
-		if status == qbt.TorrentFilterActive || status == qbt.TorrentFilterPaused || status == qbt.TorrentFilterStopped {
-			continue
-		}
-		for _, state := range states {
-			byState[state] = append(byState[state], string(status))
-		}
-	}
-	return byState
-}()
-
-// cachedInstanceCounts holds one instance's sidebar counts together with the
-// generation of every input they were computed from.
 type cachedInstanceCounts struct {
-	clientGen  uint64
-	mappingGen uint64
-	// trackerHealthSupported belongs to the key because the three tracker-health
-	// status keys are baked into counts at compute time. An entry computed with
-	// health support serves different numbers than one computed without it.
+	clientGen              uint64
+	mappingGen             uint64
 	trackerHealthSupported bool
 	useSubcategories       bool
 	counts                 *TorrentCounts
 }
 
-// cachedCountsForRequest returns the sidebar counts for a list request, reusing
-// the previous result while nothing that feeds it has changed. The counts pass
-// walks the whole library and produces a byte-identical result for every
-// request between sync ticks, so one computation per tick serves all of them.
-//
-// The MainData fallback branch is never cached, because it also queues tracker
-// icon fetches.
-//
-// The cached TorrentCounts is shared between requests, so nothing downstream
-// may write to it. The one writer, the tracker-health overwrite, gets a copied
-// Status map on every hit.
-// clientGen must be read by the caller BEFORE it takes the snapshots this counts
-// pass describes. This runs after them, so re-reading here and requiring the two
-// to agree rejects a request whose rows and generation came from different
-// libraries: it neither serves nor stores a cache entry, at the cost of one
-// uncached counts pass.
-func (sm *SyncManager) cachedCountsForRequest(ctx context.Context, client *Client, clientGen uint64, allTorrents func() []qbt.Torrent, mainData *qbt.MainData, trackerHealthSupported bool, useSubcategories bool) *TorrentCounts {
+func (sm *SyncManager) cachedCountsForRequest(ctx context.Context, client *Client, clientGen uint64, allTorrents func() []*qbt.Torrent, mainData *qbt.MainData, trackerHealthSupported bool, useSubcategories bool) *TorrentCounts {
 	if client == nil || client.countsGen.Load() != clientGen || !sm.hasTrackerMapping(client.instanceID) {
 		return sm.calculateCountsFromTorrentsWithTrackers(ctx, client, allTorrents(), mainData, trackerHealthSupported, useSubcategories)
 	}
@@ -3533,8 +2936,6 @@ func (sm *SyncManager) cachedCountsForRequest(ctx context.Context, client *Clien
 
 	if entry := client.countsCache.Load(); entry != nil && entry.clientGen == clientGen && entry.mappingGen == mappingGen && entry.trackerHealthSupported == trackerHealthSupported && entry.useSubcategories == useSubcategories {
 		counts := entry.counts
-		// The tracker-health cache refreshes on its own schedule, so its three
-		// status keys are layered on at read time instead of frozen at store time.
 		if trackerHealthSupported {
 			if snapshot := sm.GetTrackerHealthSnapshot(client.instanceID); snapshot != nil {
 				withHealth := *counts
@@ -3559,290 +2960,158 @@ func (sm *SyncManager) cachedCountsForRequest(ctx context.Context, client *Clien
 	return counts
 }
 
-// calculateCountsFromTorrentsWithTrackers calculates counts using MainData's tracker information.
-// This gives us the REAL tracker-to-torrent mapping from qBittorrent.
-//
-// Tracker health counts (unregistered, tracker_down) are fetched from a background cache
-// that is refreshed every 60 seconds per instance. This avoids blocking API requests
-// while still providing accurate counts in the sidebar for qBittorrent 5.1+ users.
-func (sm *SyncManager) calculateCountsFromTorrentsWithTrackers(_ context.Context, client *Client, allTorrents []qbt.Torrent, mainData *qbt.MainData, trackerHealthSupported bool, useSubcategories bool) *TorrentCounts {
-	// Initialize counts
-	counts := &TorrentCounts{
-		Status: map[string]int{
-			"all": 0, "downloading": 0, "seeding": 0, "completed": 0, "paused": 0,
-			"active": 0, "inactive": 0, "resumed": 0, "running": 0, "stopped": 0, "stalled": 0,
-			"stalled_uploading": 0, "stalled_downloading": 0, "errored": 0,
-			"checking": 0, "moving": 0, "unregistered": 0, "tracker_down": 0, "tracker_error": 0,
-		},
-		Categories:    make(map[string]int),
-		CategorySizes: make(map[string]int64),
-		Tags:          make(map[string]int),
-		TagSizes:      make(map[string]int64),
-		Trackers:      make(map[string]int),
-		Total:         len(allTorrents),
+func (sm *SyncManager) calculateCountsFromTorrentsWithTrackers(_ context.Context, client *Client, allTorrents []*qbt.Torrent, mainData *qbt.MainData, trackerHealthSupported bool, useSubcategories bool) *TorrentCounts {
+	in := torrentCountsInput{
+		torrents:         allTorrents,
+		useSubcategories: useSubcategories,
+		trackers:         sm.trackerSources(client, mainData),
 	}
-
-	sharedContentPaths := findSharedContentPaths(allTorrents)
-
-	// Process tracker counts using validated tracker mapping if available,
-	// falling back to MainData.Trackers otherwise. That fallback is permanent
-	// below qBittorrent 5.1 and on instances whose hydration keeps failing.
-	var exclusions map[string]map[string]struct{}
 	if client != nil {
-		exclusions = client.getTrackerExclusionsCopy()
-	}
-
-	// Try to use the pre-validated tracker mapping (built in background refresh)
-	var domainToHashes map[string]map[string]struct{}
-	if client != nil {
-		domainToHashes = sm.getAuthoritativeDomainToHashes(client.instanceID)
-	}
-
-	// Only the tracker passes look torrents up by hash, so the index is not
-	// built without one. Positions rather than pointers, because
-	// sharedContentPaths is indexed the same way.
-	var torrentIndex map[string]int
-	if domainToHashes != nil || (mainData != nil && mainData.Trackers != nil) {
-		torrentIndex = make(map[string]int, len(allTorrents))
-		for i := range allTorrents {
-			torrentIndex[allTorrents[i].Hash] = i
+		in.domainToHashes = sm.getAuthoritativeDomainToHashes(client.instanceID)
+		if trackerHealthSupported {
+			in.health = sm.GetTrackerHealthSnapshot(client.instanceID)
 		}
 	}
 
-	if domainToHashes != nil {
-		// Count torrents per tracker domain using pre-validated mapping.
-		// DomainToHashes holds a set per domain, so a hash arrives once per
-		// domain and the totals are summed in this pass, pruning empty domains.
-		var domainsToClear []string
-		counts.TrackerTransfers = make(map[string]TrackerTransferStats, len(domainToHashes))
-		for domain, hashSet := range domainToHashes {
-			// Exclusions are per domain (no need for torrentBelongsToTrackerDomain - already validated)
-			hashesToSkip := exclusions[domain]
+	result := countTorrents(in)
 
-			var stats trackerDomainStats
-			for hash := range hashSet {
-				// Only count if the torrent exists in our current torrent list
-				idx, exists := torrentIndex[hash]
-				if !exists {
-					continue
-				}
-				if _, skip := hashesToSkip[hash]; skip {
-					continue
-				}
-				stats.add(&allTorrents[idx], sharedContentPaths[idx])
-			}
-
-			if stats.sum.Count == 0 {
-				continue
-			}
-			counts.Trackers[domain] = stats.sum.Count
-			counts.TrackerTransfers[domain] = stats.totals()
-		}
-
-		// If the domain disappeared entirely after exclusions, clear the override so future syncs don't skip it unnecessarily
-		if len(exclusions) > 0 {
-			for domain := range exclusions {
-				if _, exists := counts.Trackers[domain]; !exists {
-					domainsToClear = append(domainsToClear, domain)
-				}
-			}
-		}
-
-		if len(domainsToClear) > 0 && client != nil {
-			for _, domain := range domainsToClear {
-				for hash := range exclusions[domain] {
-					sm.removeHashFromTrackerMapping(client.instanceID, hash, domain)
-				}
-			}
-			client.clearTrackerExclusions(domainsToClear)
-		}
-	} else if mainData != nil && mainData.Trackers != nil {
-		// Fallback: MainData.Trackers. Permanent below qBittorrent 5.1 and on
-		// instances whose tracker hydration keeps failing, not just a cold start.
-		log.Trace().
-			Int("trackerCount", len(mainData.Trackers)).
-			Msg("Using MainData.Trackers for counting (fallback, no authoritative mapping)")
-
-		// Count torrents per tracker domain. Several tracker URLs can share a
-		// domain, so the same hash can arrive twice and the map dedupes it.
-		trackerDomainCounts := make(map[string]map[string]int) // domain -> hash -> position in allTorrents
-		trackerDomainSources := make(map[string]string)        // domain -> example tracker URL for icon fetching
-		for trackerURL, torrentHashes := range mainData.Trackers {
-			// Extract domain from tracker URL
-			domain := sm.ExtractDomainFromURL(trackerURL)
-			if domain == "" {
-				continue
-			}
-
-			// Track one tracker URL per domain for icon fetching
-			if domain != "" && domain != "Unknown" {
-				if _, exists := trackerDomainSources[domain]; !exists {
-					trackerDomainSources[domain] = trackerURL
-				}
-			}
-
-			// Add all torrent hashes for this tracker to the domain's set
-			for _, hash := range torrentHashes {
-				// Only count if the torrent exists in our current torrent list
-				if idx, exists := torrentIndex[hash]; exists {
-					// Validate torrent actually belongs to this tracker domain.
-					// MainData.Trackers can be stale when trackers are modified.
-					if !sm.torrentBelongsToTrackerDomain(&allTorrents[idx], domain) {
-						continue
-					}
-					if _, skip := exclusions[domain][hash]; skip {
-						continue
-					}
-					if trackerDomainCounts[domain] == nil {
-						trackerDomainCounts[domain] = make(map[string]int)
-					}
-					trackerDomainCounts[domain][hash] = idx
-				}
-			}
-		}
-
-		// Queue icon fetches for discovered tracker domains
-		for domain, trackerURL := range trackerDomainSources {
-			trackericons.QueueFetch(domain, trackerURL)
-		}
-
-		var domainsToClear []string
-		// Convert sets to counts and aggregate transfer stats, pruning empty domains
-		counts.TrackerTransfers = make(map[string]TrackerTransferStats, len(trackerDomainCounts))
-		for domain, hashSet := range trackerDomainCounts {
-			if len(hashSet) == 0 {
-				continue
-			}
-			counts.Trackers[domain] = len(hashSet)
-
-			var stats trackerDomainStats
-			for _, idx := range hashSet {
-				stats.add(&allTorrents[idx], sharedContentPaths[idx])
-			}
-			counts.TrackerTransfers[domain] = stats.totals()
-		}
-
-		// If the domain disappeared entirely after exclusions, clear the override so future syncs don't skip it unnecessarily
-		if len(exclusions) > 0 {
-			for domain := range exclusions {
-				if _, exists := trackerDomainCounts[domain]; !exists {
-					domainsToClear = append(domainsToClear, domain)
-				}
-			}
-		}
-
-		if len(domainsToClear) > 0 && client != nil {
-			client.clearTrackerExclusions(domainsToClear)
-		}
+	for domain, trackerURL := range result.icons {
+		trackericons.QueueFetch(domain, trackerURL)
 	}
-
-	categoryStats := make(map[string]*countWithSize)
-	tagStats := make(map[string]*countWithSize)
-	statusCounts := &statusCounter{byState: map[qbt.TorrentState]int{}}
-
-	// Process each torrent for other counts (status, categories, tags)
-	for i := range allTorrents {
-		torrent := &allTorrents[i]
-		sharedPath := sharedContentPaths[i]
-
-		// Count statuses
-		sm.countTorrentStatuses(torrent, statusCounts)
-
-		// Category count and size (deduplicated by ContentPath)
-		addStat(categoryStats, torrent.Category, torrent, sharedPath)
-
-		// Tag counts and sizes (deduplicated by ContentPath)
-		if torrent.Tags == "" {
-			addStat(tagStats, "", torrent, sharedPath)
-		} else {
-			torrentTags := strings.SplitSeq(torrent.Tags, ",")
-			for tag := range torrentTags {
-				tag = strings.TrimSpace(tag)
-				if tag != "" {
-					addStat(tagStats, tag, torrent, sharedPath)
-				}
+	if client != nil && len(result.emptiedDomains) > 0 {
+		for domain, hashes := range result.unmap {
+			for _, hash := range hashes {
+				sm.removeHashFromTrackerMapping(client.instanceID, hash, domain)
 			}
 		}
+		client.clearTrackerExclusions(result.emptiedDomains)
 	}
-
-	statusCounts.expandInto(counts.Status)
-
-	for category, stats := range categoryStats {
-		counts.Categories[category] = stats.count
-		counts.CategorySizes[category] = stats.size.total()
-	}
-	for tag, stats := range tagStats {
-		counts.Tags[tag] = stats.count
-		counts.TagSizes[tag] = stats.size.total()
-	}
-
-	// If subcategories are enabled, aggregate subcategory counts and sizes into parent categories
-	if useSubcategories {
-		// Build temporary maps to hold aggregated counts and sizes
-		aggregatedCounts := make(map[string]int)
-		aggregatedSizes := make(map[string]int64)
-
-		// First, copy all existing counts and sizes
-		maps.Copy(aggregatedCounts, counts.Categories)
-		maps.Copy(aggregatedSizes, counts.CategorySizes)
-
-		// Find all parent categories and ensure they exist in the map
-		// Also aggregate subcategory counts and sizes into parent categories
-		for cat, count := range counts.Categories {
-			if cat != "" && strings.Contains(cat, "/") {
-				// This is a subcategory - ensure all parent paths exist and aggregate counts
-				segments := strings.Split(cat, "/")
-				size := counts.CategorySizes[cat]
-				for i := 1; i <= len(segments)-1; i++ {
-					parentPath := strings.Join(segments[:i], "/")
-					// Add subcategory count and size to parent
-					aggregatedCounts[parentPath] += count
-					aggregatedSizes[parentPath] += size
-				}
-			}
-		}
-
-		// Replace the original counts and sizes with aggregated ones
-		counts.Categories = aggregatedCounts
-		counts.CategorySizes = aggregatedSizes
-	}
-
-	// Use cached tracker health counts for unregistered/tracker_down
-	// These are refreshed in the background to avoid blocking API requests
-	if client != nil && trackerHealthSupported {
-		if snapshot := sm.GetTrackerHealthSnapshot(client.instanceID); snapshot != nil {
-			snapshot.writeCounts(counts.Status)
-		}
-	}
-
-	return counts
+	return result.counts
 }
 
-// Helper methods
+func (sm *SyncManager) TrackerGroups(ctx context.Context, instanceID int, mapper *trackergroup.Mapper) (map[trackergroup.Group]TrackerTransferStats, error) {
+	client, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
+	if err != nil {
+		return nil, err
+	}
+	mainData := resolveMainData(syncManager, mainDataModeForRequest(false, syncManager.LastSyncTime()))
+	in := torrentCountsInput{
+		torrents:       snapshotTorrents(syncManager.Snapshot()),
+		domainToHashes: sm.getAuthoritativeDomainToHashes(instanceID),
+		trackers:       sm.trackerSources(client, mainData),
+	}
+	return groupTrackers(in, mapper), nil
+}
 
-// applyOptimisticCacheUpdate applies optimistic updates for the given instance and hashes
-func (sm *SyncManager) applyOptimisticCacheUpdate(instanceID int, hashes []string, action string, payload map[string]any) {
-	// Get client for this instance
+func (sm *SyncManager) torrentListRuleFor(client *Client, filters FilterOptions, mainData *qbt.MainData, health *TrackerHealthSnapshot, useSubcategories bool) *torrentListRule {
+	var trackers trackerSources
+	if hasTrackerFilter(filters) {
+		trackers = sm.trackerSources(client, mainData)
+		if client != nil {
+			if mapping := sm.getValidatedTrackerMapping(client.instanceID); mapping != nil {
+				trackers.mapping = mapping.HashToDomains
+			}
+		}
+	}
+	return newTorrentListRule(filters, health, useSubcategories, trackers)
+}
+
+func (sm *SyncManager) trackerSources(client *Client, mainData *qbt.MainData) trackerSources {
+	src := trackerSources{mainData: mainData, extractDomain: sm.ExtractDomainFromURL}
+	if client != nil {
+		src.exclusions = client.getTrackerExclusionsCopy()
+	}
+	return src
+}
+
+func (sm *SyncManager) filterTorrentsByExpr(torrents []*qbt.Torrent, expression string, hidePasskeys bool) []*qbt.Torrent {
+	program, ok := sm.exprCache.Get(expression)
+	if !ok {
+		var err error
+		program, err = expr.Compile(expression, expr.Env(qbt.Torrent{}), expr.AsBool())
+		if err != nil {
+			log.Error().Err(err).Str("expr", expression).Msg("Failed to compile expression")
+			return nil
+		}
+		if !sm.exprCache.Set(expression, program, 5*time.Minute) {
+			log.Warn().Str("expr", expression).Msg("Failed to cache expression")
+		}
+	}
+
+	var runErr error
+	failures := 0
+	var matched []int
+	for i := range torrents {
+		env := *torrents[i]
+		if hidePasskeys {
+			env = torrentWithoutPasskeys(torrents[i])
+			env.MagnetURI = ""
+		}
+		result, err := expr.Run(program, env)
+		if err != nil {
+			runErr = cmp.Or(runErr, err)
+			failures++
+			continue
+		}
+		if accepted, _ := result.(bool); accepted {
+			matched = append(matched, i)
+		}
+	}
+	if failures > 0 {
+		log.Error().
+			Err(runErr).
+			Int("failedTorrents", failures).
+			Int("totalTorrents", len(torrents)).
+			Str("expr", expression).
+			Msg("Failed to evaluate expression")
+	}
+
+	if len(matched) == len(torrents) {
+		return torrents
+	}
+	filtered := make([]*qbt.Torrent, len(matched))
+	for pos, idx := range matched {
+		filtered[pos] = torrents[idx]
+	}
+	return filtered
+}
+
+func (sm *SyncManager) applyOptimisticCacheUpdate(instanceID int, hashes []infohash.Hash, action string, payload map[string]any) {
 	client, err := sm.clientPool.GetClient(context.Background(), instanceID)
 	if err != nil {
 		log.Warn().Err(err).Int("instanceID", instanceID).Msg("Failed to get client for optimistic update")
 		return
 	}
 
-	// Delegate to client's optimistic update method
 	client.applyOptimisticCacheUpdate(hashes, action, payload)
 }
 
-// syncDebounceMaxWait bounds how long hints can keep postponing a sync.
 const syncDebounceMaxWait = time.Second
 
-// syncAfterModification performs a background sync after a modification operation.
-// Calls are debounced per instance to avoid excessive syncs during bursts of mutations.
 func (sm *SyncManager) syncAfterModification(instanceID int, client *Client, operation string) {
 	if sm == nil {
 		return
 	}
+	sm.NoteWrite(instanceID)
+	sm.scheduleSync(instanceID, client, operation)
+}
 
+func (sm *SyncManager) NoteWrite(instanceID int) {
+	sm.writeTimesMu.Lock()
+	defer sm.writeTimesMu.Unlock()
+	if sm.writeTimes == nil {
+		sm.writeTimes = make(map[int]time.Time)
+	}
+	sm.writeTimes[instanceID] = time.Now()
+}
+
+func (sm *SyncManager) lastWriteAt(instanceID int) time.Time {
+	sm.writeTimesMu.Lock()
+	defer sm.writeTimesMu.Unlock()
+	return sm.writeTimes[instanceID]
+}
+
+func (sm *SyncManager) scheduleSync(instanceID int, client *Client, operation string) {
 	delay := sm.syncDebounceDelay
 	if delay <= 0 {
 		delay = 200 * time.Millisecond
@@ -3859,12 +3128,9 @@ func (sm *SyncManager) syncAfterModification(instanceID int, client *Client, ope
 	}
 
 	if existing, ok := sm.debouncedSyncTimers[instanceID]; ok {
-		// Best-effort stop; if the timer has already fired, we let its callback run once.
 		existing.Stop()
 	}
 
-	// Hints that keep arriving within the delay would otherwise postpone the
-	// sync for as long as they last.
 	now := time.Now()
 	since, ok := sm.syncDebounceSince[instanceID]
 	if !ok {
@@ -3875,11 +3141,8 @@ func (sm *SyncManager) syncAfterModification(instanceID int, client *Client, ope
 
 	var timer *time.Timer
 	timer = time.AfterFunc(delay, func() {
-		// Read timer under the mutex: AfterFunc can fire before the assignment
-		// below completes (the creator holds the lock until it returns).
 		sm.syncDebounceMu.Lock()
 		self := timer
-		// A timer that fired after a newer hint replaced it leaves that hint's window alone.
 		if sm.debouncedSyncTimers[instanceID] == self {
 			delete(sm.syncDebounceSince, instanceID)
 		}
@@ -3908,18 +3171,12 @@ func (sm *SyncManager) runDebouncedSync(instanceID int, client *Client, operatio
 		}
 	}
 
-	if syncManager := c.GetSyncManager(); syncManager != nil {
-		// Small delay to let qBittorrent process the command
+	if syncManager := c.SyncOwner(); syncManager != nil {
 		jitter := sm.syncDebounceMinJitter
 		if jitter <= 0 {
 			jitter = 10 * time.Millisecond
 		}
 		time.Sleep(jitter)
-		// Sync twice: the first call can collapse onto a periodic sync that was
-		// already in flight when the modification ran (go-qbt singleflight) and
-		// inherit its pre-modification snapshot. The second call starts after
-		// that leader finished, so at least one maindata fetch begins after the
-		// modification. The extra call is a cheap rid-based delta request.
 		if err := syncManager.Sync(ctx); err != nil {
 			log.Warn().Err(err).Int("instanceID", instanceID).Str("operation", operation).Msg("Failed to sync after modification")
 		}
@@ -3978,7 +3235,6 @@ func (sm *SyncManager) getFileFetchSemaphore(instanceID int) chan struct{} {
 	return sem
 }
 
-// ResumeWhenComplete monitors the provided hashes and resumes torrents once data is 100% complete.
 func (sm *SyncManager) ResumeWhenComplete(instanceID int, hashes []string, opts ResumeWhenCompleteOptions) {
 	if sm == nil || len(hashes) == 0 {
 		return
@@ -3993,17 +3249,11 @@ func (sm *SyncManager) ResumeWhenComplete(instanceID int, hashes []string, opts 
 		timeout = 10 * time.Minute
 	}
 
-	pending := make(map[string]*resumeWhenCompletePending, len(hashes))
-	for _, hash := range hashes {
-		canonicalHash := strings.TrimSpace(hash)
-		normalizedHash := strings.ToLower(canonicalHash)
-		if normalizedHash == "" {
-			continue
+	pending := make(map[infohash.Hash]*resumeWhenCompletePending, len(hashes))
+	for _, hash := range infohash.ParseAll(hashes) {
+		if _, exists := pending[hash]; !exists && !hash.IsZero() {
+			pending[hash] = &resumeWhenCompletePending{hash: hash.String()}
 		}
-		if _, exists := pending[normalizedHash]; exists {
-			continue
-		}
-		pending[normalizedHash] = &resumeWhenCompletePending{hash: canonicalHash}
 	}
 
 	if len(pending) == 0 {
@@ -4023,7 +3273,6 @@ func (sm *SyncManager) ResumeWhenComplete(instanceID int, hashes []string, opts 
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
-		// lastSeen stops one snapshot, or one taken before this call, from counting as a stable poll.
 		lastSeen := syncMgr.LastSuccessfulSyncTime()
 		for len(pending) > 0 {
 			select {
@@ -4033,7 +3282,6 @@ func (sm *SyncManager) ResumeWhenComplete(instanceID int, hashes []string, opts 
 			case <-ticker.C:
 			}
 
-			// Pollers for the same instance share the sync; fetch maindata only when no new sync landed since the last poll.
 			if !syncMgr.LastSuccessfulSyncTime().After(lastSeen) {
 				if err := syncMgr.Sync(ctx); err != nil {
 					log.Debug().Err(err).Int("instanceID", instanceID).Msg("ResumeWhenComplete: sync failed")
@@ -4041,25 +3289,19 @@ func (sm *SyncManager) ResumeWhenComplete(instanceID int, hashes []string, opts 
 				}
 			}
 
-			requested := make([]string, 0, len(pending))
-			for _, req := range pending {
-				requested = append(requested, req.hash)
-			}
-
-			torrentMap := syncMgr.GetTorrentMap(qbt.TorrentFilterOptions{Hashes: requested})
-			if len(torrentMap) < len(requested) {
-				torrentMap = syncMgr.GetTorrentMap(qbt.TorrentFilterOptions{})
-			}
+			snapshot := snapshotIndex(syncMgr.Snapshot())
 			lastSeen = syncMgr.LastSuccessfulSyncTime()
-			if len(torrentMap) == 0 {
+			if snapshot.Len() == 0 {
 				continue
 			}
 
 			var resumeList []string
-			var resumeKeys []string
-			for key, req := range pending {
-				torrent, found := resolveTorrentByVariantHash(torrentMap, req.hash)
-				if !found {
+			var resumeKeys []infohash.Hash
+			keys := slices.Collect(maps.Keys(pending))
+			for i, torrent := range snapshot.Torrents(keys) {
+				key := keys[i]
+				req := pending[key]
+				if torrent == nil {
 					continue
 				}
 
@@ -4069,7 +3311,6 @@ func (sm *SyncManager) ResumeWhenComplete(instanceID int, hashes []string, opts 
 					req.resumeConfirmedPolls = 0
 					continue
 				default:
-					// Every other state is one the poll can make progress from.
 				}
 
 				if req.awaitingResumeConfirmation {
@@ -4119,7 +3360,7 @@ func (sm *SyncManager) ResumeWhenComplete(instanceID int, hashes []string, opts 
 				continue
 			}
 
-			sm.applyOptimisticCacheUpdate(instanceID, resumeList, "resume", nil)
+			sm.applyOptimisticCacheUpdate(instanceID, infohash.ParseAll(resumeList), "resume", nil)
 			sm.syncAfterModification(instanceID, client, "resume_when_complete")
 
 			for _, key := range resumeKeys {
@@ -4163,52 +3404,52 @@ func resumeWhenCompleteStopped(state qbt.TorrentState) bool {
 	return false
 }
 
-// GetAllTorrents returns the current torrent list for an instance without pagination,
-// with optimistic updates applied. A cache past the fresh window is synced first, but
-// the rows can still predate a change made during the fresh window or during a sync
-// that was already in flight. GetTorrentsFresh closes both gaps at the cost of two requests.
-func (sm *SyncManager) GetAllTorrents(ctx context.Context, instanceID int) ([]qbt.Torrent, error) {
-	// Get client and sync manager
+func (sm *SyncManager) GetAllTorrentRefs(ctx context.Context, instanceID int) ([]*qbt.Torrent, error) {
 	client, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		return nil, err
 	}
 
-	// The checked getter serves the stale cache and refreshes behind it, so on a
-	// headless instance these callers saw a snapshot as old as their own interval.
-	// An instance the SSE loop keeps warm is inside the window and pays nothing.
 	if time.Since(syncManager.LastSuccessfulSyncTime()) > torrentResponseFreshWindow {
 		if err := syncManager.Sync(ctx); err != nil {
 			return nil, fmt.Errorf("refresh maindata: %w", err)
 		}
 	}
-	torrents := syncManager.GetTorrentsUnchecked(qbt.TorrentFilterOptions{})
+	snapshot := syncManager.SnapshotUnchecked()
+	if snapshot == nil {
+		return nil, nil
+	}
+	torrents := sm.ListSnapshot(instanceID, snapshot)
 
-	// NOTE: Tracker health counts (unregistered/tracker_down) are handled via
-	// background cache refresh, not inline enrichment. See StartTrackerHealthRefresh.
-
-	// Build a map for O(1) lookups during optimistic updates
-	torrentMap := make(map[string]*qbt.Torrent, len(torrents))
-	for i := range torrents {
-		torrentMap[torrents[i].Hash] = &torrents[i]
+	if expected := sm.pendingStates(instanceID, client, syncManager.LastSyncTime(), snapshot); len(expected) > 0 {
+		for i, torrent := range torrents {
+			if state, ok := expected[torrent.Hash]; ok {
+				pending := *torrent
+				pending.State = state
+				torrents[i] = &pending
+			}
+		}
 	}
 
-	// Apply optimistic updates using the torrent map for O(1) lookups
-	if instanceUpdates := client.getOptimisticUpdates(); len(instanceUpdates) > 0 {
-		// Get the last sync time to detect if backend has responded since our optimistic update
-		// This provides much more accurate clearing than a fixed timeout
-		lastSyncTime := syncManager.LastSyncTime()
+	log.Trace().Int("instanceID", instanceID).Int("torrents", len(torrents)).Msg("GetAllTorrentRefs: Read the Sync snapshot with pending states")
 
+	return torrents, nil
+}
+
+func (sm *SyncManager) pendingStates(instanceID int, client *Client, lastSyncTime time.Time, snapshot *qbt.SyncSnapshot) map[string]qbt.TorrentState {
+	var expected map[string]qbt.TorrentState
+	if instanceUpdates := client.getOptimisticUpdates(); len(instanceUpdates) > 0 {
+		expected = make(map[string]qbt.TorrentState, len(instanceUpdates))
 		optimisticCount := 0
 		removedCount := 0
 
+		index := snapshotIndex(snapshot)
 		for hash, optimisticUpdate := range instanceUpdates {
-			// Use O(1) map lookup instead of iterating through all torrents
-			if torrent, exists := torrentMap[hash]; exists {
+			id, _ := infohash.Parse(hash)
+			if torrent, exists := index.Torrent(id); exists {
 				shouldClear := false
 				timeSinceUpdate := time.Since(optimisticUpdate.UpdatedAt)
 
-				// Clear if backend state indicates the operation was successful
 				if sm.shouldClearOptimisticUpdate(torrent.State, optimisticUpdate.OriginalState, optimisticUpdate.State, optimisticUpdate.Action) {
 					shouldClear = true
 					log.Trace().
@@ -4221,7 +3462,6 @@ func (sm *SyncManager) GetAllTorrents(ctx context.Context, instanceID int) ([]qb
 						Dur("timeSinceUpdate", timeSinceUpdate).
 						Msg("Clearing optimistic update - backend state indicates operation success")
 				} else if timeSinceUpdate > 60*time.Second {
-					// Safety net: still clear after 60 seconds if something went wrong
 					shouldClear = true
 					log.Trace().
 						Str("hash", hash).
@@ -4229,7 +3469,6 @@ func (sm *SyncManager) GetAllTorrents(ctx context.Context, instanceID int) ([]qb
 						Dur("timeSinceUpdate", timeSinceUpdate).
 						Msg("Clearing stale optimistic update (safety net)")
 				} else {
-					// Debug: show why we're not clearing yet
 					log.Trace().
 						Str("hash", hash).
 						Time("optimisticAt", optimisticUpdate.UpdatedAt).
@@ -4245,7 +3484,6 @@ func (sm *SyncManager) GetAllTorrents(ctx context.Context, instanceID int) ([]qb
 					client.clearOptimisticUpdate(hash)
 					removedCount++
 				} else {
-					// Apply the optimistic state change to the torrent in our slice
 					log.Trace().
 						Str("hash", hash).
 						Str("oldState", string(torrent.State)).
@@ -4253,11 +3491,10 @@ func (sm *SyncManager) GetAllTorrents(ctx context.Context, instanceID int) ([]qb
 						Str("action", optimisticUpdate.Action).
 						Msg("Applying optimistic update")
 
-					torrent.State = optimisticUpdate.State
+					expected[hash] = optimisticUpdate.State
 					optimisticCount++
 				}
 			} else {
-				// Torrent no longer exists - clear the optimistic update
 				log.Trace().
 					Str("hash", hash).
 					Str("action", optimisticUpdate.Action).
@@ -4269,7 +3506,7 @@ func (sm *SyncManager) GetAllTorrents(ctx context.Context, instanceID int) ([]qb
 		}
 
 		if optimisticCount > 0 {
-			log.Debug().Int("instanceID", instanceID).Int("optimisticCount", optimisticCount).Msg("Applied optimistic updates to torrent data")
+			log.Debug().Int("instanceID", instanceID).Int("optimisticCount", optimisticCount).Msg("Found optimistic updates to apply to torrent data")
 		}
 
 		if removedCount > 0 {
@@ -4277,768 +3514,53 @@ func (sm *SyncManager) GetAllTorrents(ctx context.Context, instanceID int) ([]qb
 		}
 	}
 
-	log.Trace().Int("instanceID", instanceID).Int("torrents", len(torrents)).Msg("GetAllTorrents: Fetched from sync manager with optimistic updates")
-
-	return torrents, nil
+	return expected
 }
 
-// AttachTrackerURLs sets one tracker entry with only the URL for each tracker of
-// each torrent, from the MainData trackers map. It sends no request to
-// qBittorrent. Below qBittorrent 5.1 it sets nothing, as HydrateTorrentTrackers
-// does, so the tracker conditions keep reading only the primary tracker there.
-func (sm *SyncManager) AttachTrackerURLs(ctx context.Context, instanceID int, torrents []qbt.Torrent) []qbt.Torrent {
+func (sm *SyncManager) TrackerURLs(ctx context.Context, instanceID int) TrackerLookup {
 	client, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil || !client.Supports(CapTrackerHealth) {
-		return torrents
+		return nil
 	}
 	mainData := resolveMainData(syncManager, mainDataReadCached)
 	if mainData == nil {
-		return torrents
+		return nil
 	}
 
-	byHash := make(map[string][]qbt.TorrentTracker, len(torrents))
+	size := 0
+	if snapshot := syncManager.SnapshotUnchecked(); snapshot != nil {
+		size = snapshot.Len()
+	}
+	lookup := make(TrackerLookup, size)
 	for trackerURL, hashes := range mainData.Trackers {
 		for _, hash := range hashes {
-			byHash[hash] = append(byHash[hash], qbt.TorrentTracker{Url: trackerURL})
+			lookup[hash] = append(lookup[hash], qbt.TorrentTracker{Url: trackerURL})
 		}
 	}
-	for i := range torrents {
-		if trackers, ok := byHash[torrents[i].Hash]; ok {
-			torrents[i].Trackers = trackers
-		}
-	}
-	return torrents
+	return lookup
 }
 
-// HydrateTorrentTrackers enriches torrents with per-tracker status/message data when supported.
-// Returns the original slice unchanged when hydration is unavailable. On
-// qBittorrent 5.2+ it returns an error when a fetch fails, because some
-// torrents then have no tracker data.
-func (sm *SyncManager) HydrateTorrentTrackers(ctx context.Context, instanceID int, torrents []qbt.Torrent) ([]qbt.Torrent, error) {
+func (sm *SyncManager) TrackerDetails(ctx context.Context, instanceID int, torrents []*qbt.Torrent) (TrackerLookup, error) {
 	if len(torrents) == 0 {
-		return torrents, nil
+		return nil, nil
 	}
 
 	client, _, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
 		log.Debug().Err(err).Int("instanceID", instanceID).Msg("Skipping tracker hydration for automations")
-		return torrents, nil
+		return nil, nil
 	}
 
 	if client.Supports(CapAnnounceFlags) {
-		// On qBittorrent 5.2+ no health pass fetches the whole library, so
-		// automations keep their own cache of every torrent's details.
 		cache := sm.trackerDetailsFor(sm.automationTrackerDetails, instanceID)
-		if err := sm.hydrateTrackerDetails(ctx, client, cache, torrents, false); err != nil {
-			return torrents, fmt.Errorf("fetch tracker details: %w", err)
-		}
-		return torrents, nil
-	}
-
-	enriched, _, _ := sm.enrichTorrentsWithTrackerData(ctx, client, torrents, nil)
-	return enriched, nil
-}
-
-func isSearchSeparator(c byte) bool {
-	switch c {
-	case '.', '_', '-', '[', ']', '(', ')', '{', '}', ' ', '\t', '\n', '\v', '\f', '\r':
-		return true
-	}
-	return false
-}
-
-// normalizeForSearch lower-cases text, turns common torrent separators into
-// spaces and collapses runs of whitespace. Torrent names are effectively always
-// ASCII, so that case gets a single-pass implementation; anything else falls
-// back to the string-rewriting version to keep Unicode folding identical.
-func normalizeForSearch(text string) string {
-	for i := range len(text) {
-		if text[i] >= utf8.RuneSelf {
-			return normalizeForSearchUnicode(text)
-		}
-	}
-
-	var out strings.Builder
-	out.Grow(len(text))
-	pendingSpace := false
-	for i := range len(text) {
-		c := text[i]
-		if isSearchSeparator(c) {
-			pendingSpace = out.Len() > 0
-			continue
-		}
-		if pendingSpace {
-			out.WriteByte(' ')
-			pendingSpace = false
-		}
-		if c >= 'A' && c <= 'Z' {
-			c += 'a' - 'A'
-		}
-		out.WriteByte(c)
-	}
-	return out.String()
-}
-
-func normalizeForSearchUnicode(text string) string {
-	// Replace common torrent separators with spaces
-	replacers := []string{".", "_", "-", "[", "]", "(", ")", "{", "}"}
-	normalized := strings.ToLower(text)
-	for _, r := range replacers {
-		normalized = strings.ReplaceAll(normalized, r, " ")
-	}
-	// Collapse multiple spaces
-	return strings.Join(strings.Fields(normalized), " ")
-}
-
-// isASCIIFolded reports whether s is already what fuzzysearch's
-// normalize+fold transformer would produce: plain lower-case ASCII, so NFD,
-// combining-mark removal, NFC and case folding all collapse to the identity.
-func isASCIIFolded(s string) bool {
-	for i := range len(s) {
-		if s[i] >= utf8.RuneSelf || (s[i] >= 'A' && s[i] <= 'Z') {
-			return false
-		}
-	}
-	return true
-}
-
-// rankFuzzy returns fuzzysearch's match rank, or -1 when target does not match.
-// fuzzy.RankMatchNormalizedFold rebuilds a Unicode transform chain and rewrites
-// both strings on every call, which dominates search over a large library. When
-// both strings are already folded ASCII the transform is a no-op, so the plain
-// RankMatch gives an identical result for free. TestRankFuzzyMatchesLibrary
-// pins that equivalence.
-func rankFuzzy(source, target string, sourceIsFolded bool) int {
-	if sourceIsFolded && isASCIIFolded(target) {
-		return fuzzy.RankMatch(source, target)
-	}
-	if rank := fuzzy.RankMatchNormalizedFold(source, target); rank >= 0 {
-		return rank
-	}
-	// Rank refuses a source with more BYTES than the target before folding, so
-	// the fold-first Match decides membership.
-	if fuzzy.MatchNormalizedFold(source, target) {
-		return 0
-	}
-	return -1
-}
-
-// filterTorrentsBySearch filters torrents by search string with smart matching
-func (sm *SyncManager) filterTorrentsBySearch(torrents []qbt.Torrent, search string) []qbt.Torrent {
-	if search == "" {
-		return torrents
-	}
-
-	// Check if search contains glob patterns
-	if strings.ContainsAny(search, "*?[") {
-		return sm.filterTorrentsByGlob(torrents, search)
-	}
-
-	searchLower := strings.ToLower(search)
-	searchNormalized := normalizeForSearch(search)
-	searchWords := strings.Fields(searchNormalized)
-	searchIsFolded := isASCIIFolded(searchNormalized)
-
-	// Hashes are hex, so a search with any other character cannot match one.
-	// Skipping their three scans per torrent halves the exact-match work.
-	searchCouldBeHash := !strings.ContainsFunc(searchLower, func(r rune) bool {
-		return (r < '0' || r > '9') && (r < 'a' || r > 'f')
-	})
-
-	// Categories and tags repeat across the whole library, so normalize each
-	// distinct value once instead of once per torrent.
-	normalizedCache := make(map[string]string)
-	normalizeCached := func(value string) string {
-		if value == "" {
-			return ""
-		}
-		if cached, ok := normalizedCache[value]; ok {
-			return cached
-		}
-		normalized := normalizeForSearch(value)
-		normalizedCache[value] = normalized
-		return normalized
-	}
-
-	var matched []int
-	for i := range torrents {
-		torrent := &torrents[i]
-
-		// Method 1: Exact substring match (highest priority)
-		if stringutils.ContainsFold(torrent.Name, searchLower) ||
-			stringutils.ContainsFold(torrent.Category, searchLower) ||
-			stringutils.ContainsFold(torrent.Tags, searchLower) ||
-			(searchCouldBeHash &&
-				(stringutils.ContainsFold(torrent.Hash, searchLower) ||
-					stringutils.ContainsFold(torrent.InfohashV1, searchLower) ||
-					stringutils.ContainsFold(torrent.InfohashV2, searchLower))) {
-			matched = append(matched, i)
-			continue
-		}
-
-		// Method 2: Normalized match (handles dots, underscores, etc)
-		nameNormalized := normalizeForSearch(torrent.Name)
-		categoryNormalized := normalizeCached(torrent.Category)
-		tagsNormalized := normalizeCached(torrent.Tags)
-
-		if strings.Contains(nameNormalized, searchNormalized) ||
-			strings.Contains(categoryNormalized, searchNormalized) ||
-			strings.Contains(tagsNormalized, searchNormalized) {
-			matched = append(matched, i)
-			continue
-		}
-
-		// Method 3: All words present (for multi-word searches)
-		if len(searchWords) > 1 {
-			allWordsFound := true
-			for _, word := range searchWords {
-				if !strings.Contains(nameNormalized, word) &&
-					!strings.Contains(categoryNormalized, word) &&
-					!strings.Contains(tagsNormalized, word) {
-					allWordsFound = false
-					break
-				}
-			}
-			if allWordsFound {
-				matched = append(matched, i)
-				continue
-			}
-		}
-
-		// Method 4: Fuzzy match only on the normalized name (not the full text)
-		// This prevents matching random letter combinations across the entire text.
-		// Only accept good fuzzy matches (score < 10 is quite good); rankFuzzy
-		// returns -1 when the name does not match at all.
-		if score := rankFuzzy(searchNormalized, nameNormalized, searchIsFolded); score >= 0 && score < 10 {
-			matched = append(matched, i)
-		}
-	}
-
-	// Everything matched, so the input already is the result. Skipping the copy
-	// matters while a user types: the first characters match the whole library,
-	// and the copy is the full library again on every keystroke.
-	if len(matched) == len(torrents) {
-		return torrents
-	}
-
-	filtered := make([]qbt.Torrent, len(matched))
-	for i, idx := range matched {
-		filtered[i] = torrents[idx]
-	}
-
-	log.Trace().
-		Str("search", search).
-		Int("totalTorrents", len(torrents)).
-		Int("matchedTorrents", len(filtered)).
-		Msg("Search completed")
-
-	return filtered
-}
-
-// filterTorrentsByGlob filters torrents using glob pattern matching
-func (sm *SyncManager) filterTorrentsByGlob(torrents []qbt.Torrent, pattern string) []qbt.Torrent {
-	var filtered []qbt.Torrent
-
-	// Convert to lowercase for case-insensitive matching
-	patternLower := strings.ToLower(pattern)
-
-	for _, torrent := range torrents {
-		nameLower := strings.ToLower(torrent.Name)
-
-		// Try to match the pattern against the torrent name
-		matched, err := filepath.Match(patternLower, nameLower)
+		lookup, err := sm.hydrateTrackerDetails(ctx, client, cache, torrents, false)
 		if err != nil {
-			// Invalid pattern, log and skip
-			log.Trace().
-				Str("pattern", pattern).
-				Err(err).
-				Msg("Invalid glob pattern")
-			continue
+			return lookup, fmt.Errorf("fetch tracker details: %w", err)
 		}
-
-		if matched {
-			filtered = append(filtered, torrent)
-			continue
-		}
-
-		// Also try matching against category and tags
-		if torrent.Category != "" {
-			categoryLower := strings.ToLower(torrent.Category)
-			if matched, _ := filepath.Match(patternLower, categoryLower); matched {
-				filtered = append(filtered, torrent)
-				continue
-			}
-		}
-
-		if torrent.Tags != "" {
-			tagsLower := strings.ToLower(torrent.Tags)
-			// For tags, try matching against individual tags
-			tags := strings.SplitSeq(tagsLower, ", ")
-			for tag := range tags {
-				if matched, _ := filepath.Match(patternLower, strings.TrimSpace(tag)); matched {
-					filtered = append(filtered, torrent)
-					break
-				}
-			}
-		}
+		return lookup, nil
 	}
 
-	log.Trace().
-		Str("pattern", pattern).
-		Int("totalTorrents", len(torrents)).
-		Int("matchedTorrents", len(filtered)).
-		Msg("Glob pattern search completed")
-
-	return filtered
-}
-
-// torrentHasAnyTag reports whether the comma-separated tag string contains any
-// of the wanted tags. strings.SplitSeq and TrimSpace both return sub-slices of
-// the original string, so this walks the tags without allocating.
-func torrentHasAnyTag(tags string, wanted map[string]struct{}) bool {
-	if len(wanted) == 0 {
-		return false
-	}
-	for tag := range strings.SplitSeq(tags, ",") {
-		if _, ok := wanted[strings.TrimSpace(tag)]; ok {
-			return true
-		}
-	}
-	return false
-}
-
-// applyManualFilters applies all filters manually when library filtering is insufficient.
-// With no tracker health snapshot, the tracker health statuses match no torrent.
-func (sm *SyncManager) applyManualFilters(
-	client *Client,
-	torrents []qbt.Torrent,
-	filters FilterOptions,
-	mainData *qbt.MainData,
-	categories map[string]qbt.Category,
-	useSubcategories bool,
-) []qbt.Torrent {
-	return sm.applyManualFiltersWithTrackerHealth(client, torrents, filters, mainData, categories, useSubcategories, nil)
-}
-
-// applyManualFiltersWithTrackerHealth applies manual filters. The tracker
-// health statuses match the verdicts in cachedHealth.
-func (sm *SyncManager) applyManualFiltersWithTrackerHealth(
-	client *Client,
-	torrents []qbt.Torrent,
-	filters FilterOptions,
-	mainData *qbt.MainData,
-	categories map[string]qbt.Category,
-	useSubcategories bool,
-	cachedHealth *TrackerHealthSnapshot,
-) []qbt.Torrent {
-	var matched []int
-
-	// A bad expression fails identically for every torrent, so record the first
-	// failure and report once after the loop instead of per torrent.
-	var exprErr error
-	exprFailures := 0
-
-	hashFilterSet := make(map[string]struct{}, len(filters.Hashes))
-	for _, h := range filters.Hashes {
-		if h == "" {
-			continue
-		}
-		hashFilterSet[strings.ToUpper(h)] = struct{}{}
-	}
-
-	var categoryNames []string
-	if useSubcategories {
-		categoryNames = collectCategoryNames(mainData, categories)
-	}
-
-	// Category set for O(1) lookups
-	categorySet := make(map[string]struct{}, len(filters.Categories))
-	for _, c := range filters.Categories {
-		categorySet[c] = struct{}{}
-		if useSubcategories && c != "" {
-			expandCategorySet(categorySet, c, categoryNames)
-		}
-	}
-
-	excludeCategorySet := make(map[string]struct{}, len(filters.ExcludeCategories))
-	for _, c := range filters.ExcludeCategories {
-		excludeCategorySet[c] = struct{}{}
-		if useSubcategories && c != "" {
-			expandCategorySet(excludeCategorySet, c, categoryNames)
-		}
-	}
-
-	// Prepare tag filter sets so each torrent's tag string is split once,
-	// instead of once per filter tag.
-	includeUntagged := false
-	includeTags := make(map[string]struct{}, len(filters.Tags))
-	for _, t := range filters.Tags {
-		if t == "" {
-			includeUntagged = true
-		}
-		// The empty tag stays in the include set: matching it against an empty
-		// segment of a tag string (e.g. "movies,") is existing behavior.
-		includeTags[t] = struct{}{}
-	}
-
-	excludeUntagged := false
-	excludeTags := make(map[string]struct{}, len(filters.ExcludeTags))
-	for _, t := range filters.ExcludeTags {
-		if t == "" {
-			excludeUntagged = true
-			continue
-		}
-		excludeTags[t] = struct{}{}
-	}
-
-	// Precompute tracker filter set for O(1) lookups
-	trackerFilterSet := make(map[string]struct{}, len(filters.Trackers))
-	for _, t := range filters.Trackers {
-		trackerFilterSet[t] = struct{}{}
-	}
-
-	excludeTrackerSet := make(map[string]struct{}, len(filters.ExcludeTrackers))
-	for _, t := range filters.ExcludeTrackers {
-		excludeTrackerSet[t] = struct{}{}
-	}
-
-	// Precompute a map from torrent hash -> set of tracker domains
-	// Uses cached validated mapping when available, falling back to MainData.Trackers
-	torrentHashToDomains := map[string]map[string]struct{}{}
-	var trackerExclusions map[string]map[string]struct{}
-	if client != nil {
-		trackerExclusions = client.getTrackerExclusionsCopy()
-	}
-
-	// Only build the mapping if tracker filters are active
-	if len(filters.Trackers) != 0 || len(filters.ExcludeTrackers) != 0 {
-		// Try to use the pre-validated tracker mapping (built in background refresh)
-		var validatedMapping *ValidatedTrackerMapping
-		if client != nil {
-			validatedMapping = sm.getValidatedTrackerMapping(client.instanceID)
-		}
-
-		if validatedMapping != nil {
-			// Use cached HashToDomains - already validated, no need for torrentBelongsToTrackerDomain
-			for _, torrent := range torrents {
-				if domains, ok := validatedMapping.HashToDomains[torrent.Hash]; ok {
-					for domain := range domains {
-						// If filters are set and this domain isn't in either include or exclude sets, skip it
-						if len(trackerFilterSet) > 0 || len(excludeTrackerSet) > 0 {
-							if _, inFilter := trackerFilterSet[domain]; !inFilter {
-								if _, inExclude := excludeTrackerSet[domain]; !inExclude {
-									continue
-								}
-							}
-						}
-
-						// Check exclusions
-						if hashesToSkip, hasExclusions := trackerExclusions[domain]; hasExclusions {
-							if _, skip := hashesToSkip[torrent.Hash]; skip {
-								continue
-							}
-						}
-
-						if torrentHashToDomains[torrent.Hash] == nil {
-							torrentHashToDomains[torrent.Hash] = make(map[string]struct{})
-						}
-						torrentHashToDomains[torrent.Hash][domain] = struct{}{}
-					}
-				}
-			}
-		} else if mainData != nil && mainData.Trackers != nil {
-			// Fallback: MainData.Trackers. Permanent below qBittorrent 5.1 and on
-			// instances whose tracker hydration keeps failing, not just a cold start.
-			// Build torrentMap for O(1) lookups to validate tracker membership
-			torrentMap := make(map[string]*qbt.Torrent, len(torrents))
-			for i := range torrents {
-				torrentMap[torrents[i].Hash] = &torrents[i]
-			}
-
-			for trackerURL, hashes := range mainData.Trackers {
-				domain := sm.ExtractDomainFromURL(trackerURL)
-				if domain == "" {
-					continue
-				}
-
-				// If filters are set and this domain isn't in either include or exclude sets, skip storing it
-				if len(trackerFilterSet) > 0 || len(excludeTrackerSet) > 0 {
-					if _, ok := trackerFilterSet[domain]; !ok {
-						if _, excludeMatch := excludeTrackerSet[domain]; !excludeMatch {
-							continue
-						}
-					}
-				}
-
-				for _, h := range hashes {
-					// Validate torrent actually belongs to this tracker domain.
-					// MainData.Trackers can be stale when trackers are modified.
-					if torrent, exists := torrentMap[h]; exists {
-						if !sm.torrentBelongsToTrackerDomain(torrent, domain) {
-							continue
-						}
-					}
-
-					if hashesToSkip, ok := trackerExclusions[domain]; ok {
-						if _, skip := hashesToSkip[h]; skip {
-							continue
-						}
-					}
-
-					if torrentHashToDomains[h] == nil {
-						torrentHashToDomains[h] = make(map[string]struct{})
-					}
-					torrentHashToDomains[h][domain] = struct{}{}
-				}
-			}
-		}
-	}
-
-	var program *vm.Program
-	var compileErr error
-	if len(filters.Expr) > 0 {
-		if p, ok := sm.exprCache.Get(filters.Expr); ok {
-			log.Trace().Str("expr", filters.Expr).Msg("Using cached expression")
-			program = p
-		} else {
-			// User expressions see raw qbt.Torrent fields, including the
-			// never-completed sentinels in CompletionOn/SeenComplete
-			// (NormalizeCompletionTimestamp); guarding here would silently
-			// rewrite user-authored comparisons, so they are excluded.
-			program, compileErr = expr.Compile(filters.Expr, expr.Env(qbt.Torrent{}), expr.AsBool())
-			if compileErr != nil {
-				log.Error().Err(compileErr).Msg("Failed to compile expression")
-			} else if ok := sm.exprCache.Set(filters.Expr, program, 5*time.Minute); !ok {
-				log.Warn().Str("expr", filters.Expr).Msg("Failed to cache expression")
-			}
-		}
-	}
-
-torrentsLoop:
-	for i := range torrents {
-		torrent := &torrents[i]
-
-		if len(hashFilterSet) > 0 {
-			match := false
-			candidates := []string{torrent.Hash, torrent.InfohashV1, torrent.InfohashV2}
-			for _, candidate := range candidates {
-				if candidate == "" {
-					continue
-				}
-				if _, ok := hashFilterSet[strings.ToUpper(candidate)]; ok {
-					match = true
-					break
-				}
-			}
-			if !match {
-				continue
-			}
-		}
-
-		// Status filters (OR logic)
-		if len(filters.Status) > 0 {
-			matched := false
-			for _, status := range filters.Status {
-				if sm.matchTorrentStatusWithTrackerHealth(torrent, status, cachedHealth) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-
-		if len(filters.ExcludeStatus) > 0 {
-			for _, status := range filters.ExcludeStatus {
-				if sm.matchTorrentStatusWithTrackerHealth(torrent, status, cachedHealth) {
-					continue torrentsLoop
-				}
-			}
-		}
-
-		// Category filters (OR logic)
-		if len(filters.Categories) > 0 {
-			if _, ok := categorySet[torrent.Category]; !ok {
-				continue
-			}
-		}
-
-		if len(excludeCategorySet) > 0 {
-			if _, ok := excludeCategorySet[torrent.Category]; ok {
-				continue
-			}
-		}
-
-		// Tag filters (OR logic)
-		if len(filters.Tags) > 0 {
-			if torrent.Tags == "" {
-				if !includeUntagged {
-					continue
-				}
-			} else {
-				if !torrentHasAnyTag(torrent.Tags, includeTags) {
-					continue
-				}
-			}
-		}
-
-		// Exclude tags (AND logic - any match should exclude the torrent)
-		if excludeUntagged || len(excludeTags) > 0 {
-			if torrent.Tags == "" {
-				if excludeUntagged {
-					continue
-				}
-			} else {
-				if torrentHasAnyTag(torrent.Tags, excludeTags) {
-					continue
-				}
-			}
-		}
-
-		// Tracker filters (OR logic)
-		if len(filters.Trackers) > 0 {
-			// If we precomputed MainData domains, use them
-			if len(torrentHashToDomains) > 0 {
-				if domains, ok := torrentHashToDomains[torrent.Hash]; ok && len(domains) > 0 {
-					found := false
-					for domain := range domains {
-						if _, ok := trackerFilterSet[domain]; ok {
-							found = true
-							break
-						}
-					}
-					if !found {
-						continue
-					}
-				} else {
-					// No trackers known for this torrent
-					if _, ok := trackerFilterSet[""]; !ok {
-						continue
-					}
-				}
-			} else {
-				// Fallback to torrent.Tracker
-				if torrent.Tracker == "" {
-					if _, ok := trackerFilterSet[""]; !ok {
-						continue
-					}
-				} else {
-					trackerDomain := sm.ExtractDomainFromURL(torrent.Tracker)
-					if trackerDomain == "" {
-						continue
-					}
-					if _, ok := trackerFilterSet[trackerDomain]; !ok {
-						continue
-					}
-				}
-			}
-		}
-
-		if len(excludeTrackerSet) > 0 {
-			if len(torrentHashToDomains) > 0 {
-				if domains, ok := torrentHashToDomains[torrent.Hash]; ok && len(domains) > 0 {
-					excluded := false
-					for domain := range domains {
-						if _, ok := excludeTrackerSet[domain]; ok {
-							excluded = true
-							break
-						}
-					}
-					if excluded {
-						continue
-					}
-				} else {
-					// No trackers known for this torrent
-					if _, ok := excludeTrackerSet[""]; ok {
-						continue
-					}
-				}
-			} else {
-				// Fallback to torrent.Tracker metadata
-				if torrent.Tracker == "" {
-					if _, ok := excludeTrackerSet[""]; ok {
-						continue
-					}
-				} else {
-					trackerDomain := sm.ExtractDomainFromURL(torrent.Tracker)
-					if trackerDomain != "" {
-						if _, ok := excludeTrackerSet[trackerDomain]; ok {
-							continue
-						}
-					}
-				}
-			}
-		}
-
-		if len(filters.Expr) > 0 && compileErr == nil {
-			env := *torrent
-			if filters.HideTrackerPasskeys {
-				env = torrentWithoutPasskeys(torrent)
-				env.MagnetURI = ""
-			}
-			result, err := expr.Run(program, env)
-			if err != nil {
-				if exprErr == nil {
-					exprErr = err
-				}
-				exprFailures++
-				continue
-			}
-
-			expResult, ok := result.(bool)
-			if !ok {
-				if exprErr == nil {
-					exprErr = errors.New("expression result is not a boolean")
-				}
-				exprFailures++
-				continue
-			}
-
-			if !expResult {
-				continue
-			}
-		}
-
-		// If we reach here, torrent passed all active filters
-		matched = append(matched, i)
-	}
-
-	// Collecting indices first keeps the growth cost on an int slice; the
-	// result is then materialized once at exactly the right size instead of
-	// repeatedly doubling a slice of ~600-byte structs. When every torrent
-	// passed, the input already is the result and no copy happens at all.
-	filtered := torrents
-	if len(matched) != len(torrents) {
-		filtered = make([]qbt.Torrent, len(matched))
-		for pos, idx := range matched {
-			filtered[pos] = torrents[idx]
-		}
-	}
-
-	if exprFailures > 0 {
-		log.Error().
-			Err(exprErr).
-			Int("failedTorrents", exprFailures).
-			Int("totalTorrents", len(torrents)).
-			Str("expr", filters.Expr).
-			Msg("Failed to evaluate expression")
-	}
-
-	log.Trace().
-		Int("inputTorrents", len(torrents)).
-		Int("filteredTorrents", len(filtered)).
-		Int("statusFilters", len(filters.Status)).
-		Int("excludeStatusFilters", len(filters.ExcludeStatus)).
-		Int("categoryFilters", len(filters.Categories)).
-		Int("excludeCategoryFilters", len(filters.ExcludeCategories)).
-		Int("tagFilters", len(filters.Tags)).
-		Int("excludeTagFilters", len(filters.ExcludeTags)).
-		Int("trackerFilters", len(filters.Trackers)).
-		Int("excludeTrackerFilters", len(filters.ExcludeTrackers)).
-		Msg("Applied manual filtering with multiple selections")
-
-	return filtered
+	return trackerDetailsFromManager(ctx, client, torrents), nil
 }
 
 func hasNestedCategories(categories map[string]qbt.Category) bool {
@@ -5074,66 +3596,6 @@ func resolveUseSubcategories(supports bool, alwaysEnabled bool, mainData *qbt.Ma
 	return false
 }
 
-func collectCategoryNames(mainData *qbt.MainData, categories map[string]qbt.Category) []string {
-	var mainCount int
-	if mainData != nil && mainData.Categories != nil {
-		mainCount = len(mainData.Categories)
-	}
-	if len(categories) == 0 && mainCount == 0 {
-		return nil
-	}
-
-	names := make([]string, 0, len(categories)+mainCount)
-	seen := make(map[string]struct{}, len(categories))
-
-	for name := range categories {
-		names = append(names, name)
-		seen[name] = struct{}{}
-	}
-
-	if mainCount > 0 {
-		for name := range mainData.Categories {
-			if _, exists := seen[name]; exists {
-				continue
-			}
-			names = append(names, name)
-			seen[name] = struct{}{}
-		}
-	}
-
-	return names
-}
-
-func expandCategorySet(target map[string]struct{}, parent string, categoryNames []string) {
-	if len(categoryNames) == 0 {
-		return
-	}
-
-	prefix := parent + "/"
-	for _, name := range categoryNames {
-		if strings.HasPrefix(name, prefix) {
-			target[name] = struct{}{}
-		}
-	}
-}
-
-// Torrent state categories for fast lookup
-var torrentStateCategories = map[qbt.TorrentFilter][]qbt.TorrentState{
-	qbt.TorrentFilterDownloading:        {qbt.TorrentStateDownloading, qbt.TorrentStateStalledDl, qbt.TorrentStateMetaDl, qbt.TorrentStateQueuedDl, qbt.TorrentStateAllocating, qbt.TorrentStateCheckingDl, qbt.TorrentStateForcedDl},
-	qbt.TorrentFilterUploading:          {qbt.TorrentStateUploading, qbt.TorrentStateStalledUp, qbt.TorrentStateQueuedUp, qbt.TorrentStateCheckingUp, qbt.TorrentStateForcedUp},
-	qbt.TorrentFilter("seeding"):        {qbt.TorrentStateUploading, qbt.TorrentStateStalledUp, qbt.TorrentStateQueuedUp, qbt.TorrentStateCheckingUp, qbt.TorrentStateForcedUp},
-	qbt.TorrentFilterPaused:             {qbt.TorrentStatePausedDl, qbt.TorrentStatePausedUp, qbt.TorrentStateStoppedDl, qbt.TorrentStateStoppedUp},
-	qbt.TorrentFilterActive:             {qbt.TorrentStateDownloading, qbt.TorrentStateUploading, qbt.TorrentStateForcedDl, qbt.TorrentStateForcedUp},
-	qbt.TorrentFilterStalled:            {qbt.TorrentStateStalledDl, qbt.TorrentStateStalledUp},
-	qbt.TorrentFilterChecking:           {qbt.TorrentStateCheckingDl, qbt.TorrentStateCheckingUp, qbt.TorrentStateCheckingResumeData},
-	qbt.TorrentFilterError:              {qbt.TorrentStateError, qbt.TorrentStateMissingFiles},
-	qbt.TorrentFilterMoving:             {qbt.TorrentStateMoving},
-	qbt.TorrentFilterStalledUploading:   {qbt.TorrentStateStalledUp},
-	qbt.TorrentFilterStalledDownloading: {qbt.TorrentStateStalledDl},
-	qbt.TorrentFilterStopped:            {qbt.TorrentStateStoppedDl, qbt.TorrentStateStoppedUp},
-	// TorrentFilterRunning is handled specially in matchTorrentStatus as inverse of stopped
-}
-
 var torrentStateSortOrder = map[qbt.TorrentState]int{
 	qbt.TorrentStateDownloading:        20,
 	qbt.TorrentStateMetaDl:             21,
@@ -5157,7 +3619,6 @@ var torrentStateSortOrder = map[qbt.TorrentState]int{
 	qbt.TorrentStateMissingFiles:       81,
 }
 
-// Action state categories for optimistic update clearing
 var actionSuccessCategories = map[string]string{
 	"resume":       "active",
 	"force_resume": "active",
@@ -5165,13 +3626,9 @@ var actionSuccessCategories = map[string]string{
 	"recheck":      "checking",
 }
 
-// shouldClearOptimisticUpdate checks if an optimistic update should be cleared based on the action and current state
 func (sm *SyncManager) shouldClearOptimisticUpdate(currentState qbt.TorrentState, originalState qbt.TorrentState, optimisticState qbt.TorrentState, action string) bool {
-	// Check if originalState is set (not zero value)
 	var zeroState qbt.TorrentState
 	if originalState != zeroState {
-		// Clear the optimistic update if the current state is different from the original state
-		// This indicates that the backend has acknowledged and processed the operation
 		if currentState != originalState {
 			log.Trace().
 				Str("currentState", string(currentState)).
@@ -5182,10 +3639,9 @@ func (sm *SyncManager) shouldClearOptimisticUpdate(currentState qbt.TorrentState
 			return true
 		}
 	} else {
-		// Fallback to category-based logic if originalState is not set
 		if successCategory, exists := actionSuccessCategories[action]; exists {
-			if categoryStates, categoryExists := torrentStateCategories[qbt.TorrentFilter(successCategory)]; categoryExists {
-				if slices.Contains(categoryStates, currentState) {
+			if def, categoryExists := namedStatuses[successCategory]; categoryExists {
+				if def.matchesState(currentState) {
 					log.Trace().
 						Str("currentState", string(currentState)).
 						Str("originalState", string(originalState)).
@@ -5199,50 +3655,7 @@ func (sm *SyncManager) shouldClearOptimisticUpdate(currentState qbt.TorrentState
 		}
 	}
 
-	// Final fallback: use exact state match
 	return currentState == optimisticState
-}
-
-// matchTorrentStatus checks if a torrent matches a specific status filter
-// matchTorrentStatusWithTrackerHealth uses cached tracker-health data only for
-// tracker-health statuses; all qBittorrent state filters keep their normal
-// state-based matching.
-func (sm *SyncManager) matchTorrentStatusWithTrackerHealth(torrent *qbt.Torrent, status string, cachedHealth *TrackerHealthSnapshot) bool {
-	switch health := TrackerHealth(strings.ToLower(status)); health {
-	case TrackerHealthUnregistered, TrackerHealthDown, TrackerHealthError:
-		return cachedHealth.Health(torrent.Hash) == health
-	}
-
-	// Handle special cases first
-	switch qbt.TorrentFilter(status) {
-	case qbt.TorrentFilterAll:
-		return true
-	case qbt.TorrentFilterCompleted:
-		return torrent.Progress == 1
-	case qbt.TorrentFilterInactive:
-		// Inactive is the inverse of active
-		return !slices.Contains(torrentStateCategories[qbt.TorrentFilterActive], torrent.State)
-	case qbt.TorrentFilterRunning, qbt.TorrentFilterResumed:
-		// Running/Resumed means "not paused and not stopped"
-		pausedStates := torrentStateCategories[qbt.TorrentFilterPaused]
-		stoppedStates := torrentStateCategories[qbt.TorrentFilterStopped]
-		return !slices.Contains(pausedStates, torrent.State) && !slices.Contains(stoppedStates, torrent.State)
-	case qbt.TorrentFilterStopped, qbt.TorrentFilterPaused:
-		// Stopped/Paused includes both paused and stopped states
-		pausedStates := torrentStateCategories[qbt.TorrentFilterPaused]
-		stoppedStates := torrentStateCategories[qbt.TorrentFilterStopped]
-		return slices.Contains(pausedStates, torrent.State) || slices.Contains(stoppedStates, torrent.State)
-	default:
-		// Grouped categories and direct state names fall through below.
-	}
-
-	// For grouped status categories, check if state is in the category
-	if category, exists := torrentStateCategories[qbt.TorrentFilter(status)]; exists {
-		return slices.Contains(category, torrent.State)
-	}
-
-	// For everything else, just do direct equality with the string representation
-	return string(torrent.State) == status
 }
 
 func stateSortPriority(state qbt.TorrentState) int {
@@ -5253,25 +3666,7 @@ func stateSortPriority(state qbt.TorrentState) int {
 	return 1000
 }
 
-// requestCoversWholeLibrary reports whether these options ask the library for
-// every torrent. Sidebar counts describe the whole library, so they may only
-// share the result of a request that narrowed nothing.
-func requestCoversWholeLibrary(options qbt.TorrentFilterOptions) bool {
-	return options.Category == "" && options.Tag == "" && options.Filter == qbt.TorrentFilterAll
-}
-
-// findSharedContentPaths marks the torrents whose content path another torrent in
-// the same slice also claims. Only those need their size deduplicated. Every
-// other torrent adds its size with no bookkeeping at all.
-//
-// How many get marked depends on how the instance cross-seeds. Regular mode
-// reuses the matched torrent's path, so those collect here. Hardlink and reflink
-// mode link the files into a tree of their own, so they never do, and their
-// shared bytes are counted once per torrent.
-//
-// The result is indexed by position, so it belongs to the slice it was built
-// from and does not survive a re-sort.
-func findSharedContentPaths(torrents []qbt.Torrent) []bool {
+func findSharedContentPaths(torrents []*qbt.Torrent) []bool {
 	shared := make([]bool, len(torrents))
 	firstAt := make(map[string]int, len(torrents))
 	for i := range torrents {
@@ -5285,10 +3680,6 @@ func findSharedContentPaths(torrents []qbt.Torrent) []bool {
 	return shared
 }
 
-// dedupedSize totals torrent sizes while counting each content path once, so
-// cross-seeds of the same data do not inflate a sidebar total. When cross-seeds
-// disagree on the size of a path the largest wins, which keeps the total the same
-// whatever order the torrents arrive in.
 type dedupedSize struct {
 	unshared   int64
 	sizeByPath map[string]int64
@@ -5315,15 +3706,11 @@ func (d *dedupedSize) total() int64 {
 	return total
 }
 
-// countWithSize is the sidebar count and deduplicated size of one category or one
-// tag. Torrents with no content path share the empty one, so they deduplicate
-// together, which is how the sidebar has always counted them.
 type countWithSize struct {
 	count int
 	size  dedupedSize
 }
 
-// addStat counts a torrent under one category or tag key, hashing that key once.
 func addStat(stats map[string]*countWithSize, key string, torrent *qbt.Torrent, sharedPath bool) {
 	entry := stats[key]
 	if entry == nil {
@@ -5335,10 +3722,6 @@ func addStat(stats map[string]*countWithSize, key string, torrent *qbt.Torrent, 
 	entry.size.add(torrent, sharedPath)
 }
 
-// trackerDomainStats aggregates per-tracker transfer totals as torrents arrive,
-// so the counts path does not build a hash set per domain and then walk it a
-// second time. Empty content paths are counted per torrent because they are
-// unknown identities, not proof of shared data.
 type trackerDomainStats struct {
 	sum  TrackerTransferStats
 	size dedupedSize
@@ -5354,15 +3737,28 @@ func (t *trackerDomainStats) add(torrent *qbt.Torrent, sharedPath bool) {
 	t.size.add(torrent, sharedPath && torrent.ContentPath != "")
 }
 
+func (t *trackerDomainStats) merge(o *trackerDomainStats) {
+	t.sum.Count += o.sum.Count
+	t.sum.Uploaded += o.sum.Uploaded
+	t.sum.Downloaded += o.sum.Downloaded
+	t.sum.UploadedSession += o.sum.UploadedSession
+	t.sum.DownloadedSession += o.sum.DownloadedSession
+	t.size.unshared += o.size.unshared
+	for path, size := range o.size.sizeByPath {
+		if t.size.sizeByPath == nil {
+			t.size.sizeByPath = make(map[string]int64)
+		}
+		t.size.sizeByPath[path] = max(t.size.sizeByPath[path], size)
+	}
+}
+
 func (t *trackerDomainStats) totals() TrackerTransferStats {
 	stats := t.sum
 	stats.TotalSize += t.size.total()
 	return stats
 }
 
-// calculateStats calculates torrent statistics from a list of torrents.
-// Sizes are deduplicated by ContentPath to avoid inflating totals with cross-seeds.
-func (sm *SyncManager) calculateStats(torrents []qbt.Torrent) *TorrentStats {
+func (sm *SyncManager) calculateStats(torrents []*qbt.Torrent, unique *uniqueSizes) *TorrentStats {
 	stats := &TorrentStats{
 		Total: len(torrents),
 	}
@@ -5371,19 +3767,17 @@ func (sm *SyncManager) calculateStats(torrents []qbt.Torrent) *TorrentStats {
 	sharedContentPaths := findSharedContentPaths(torrents)
 
 	for i := range torrents {
-		torrent := &torrents[i]
+		torrent := torrents[i]
 		sharedPath := sharedContentPaths[i]
 
-		// Add speeds and session data (not deduplicated - each torrent has its own)
 		stats.TotalDownloadSpeed += int(torrent.DlSpeed)
 		stats.TotalUploadSpeed += int(torrent.UpSpeed)
 		stats.TotalDownloadData += torrent.DownloadedSession
 		stats.TotalUploadData += torrent.UploadedSession
 
-		// Add size (deduplicated by ContentPath)
 		totalSize.add(torrent, sharedPath)
 
-		// Count states and calculate specific sizes
+		seeding := false
 		switch torrent.State {
 		case qbt.TorrentStateDownloading:
 			stats.Downloading++
@@ -5392,13 +3786,11 @@ func (sm *SyncManager) calculateStats(torrents []qbt.Torrent) *TorrentStats {
 			stats.Downloading++
 			stats.TotalRemainingSize += torrent.AmountLeft
 		case qbt.TorrentStateStalledDl, qbt.TorrentStateMetaDl, qbt.TorrentStateQueuedDl, qbt.TorrentStateAllocating:
-			// These are downloading states but not actively downloading
 		case qbt.TorrentStateUploading, qbt.TorrentStateForcedUp:
 			stats.Seeding++
-			// Seeding size deduplicated by ContentPath
+			seeding = true
 			seedingSize.add(torrent, sharedPath)
 		case qbt.TorrentStateStalledUp, qbt.TorrentStateQueuedUp:
-			// These are seeding states but not actively seeding
 		case qbt.TorrentStatePausedDl, qbt.TorrentStatePausedUp, qbt.TorrentStateStoppedDl, qbt.TorrentStateStoppedUp:
 			stats.Paused++
 		case qbt.TorrentStateError, qbt.TorrentStateMissingFiles:
@@ -5406,63 +3798,53 @@ func (sm *SyncManager) calculateStats(torrents []qbt.Torrent) *TorrentStats {
 		case qbt.TorrentStateCheckingDl, qbt.TorrentStateCheckingUp, qbt.TorrentStateCheckingResumeData:
 			stats.Checking++
 		default:
-			// Unknown or transitional states count towards the totals only.
 		}
+		unique.add(torrent, sharedPath, seeding)
 	}
 
 	stats.TotalSize = totalSize.total()
 	stats.TotalSeedingSize = seedingSize.total()
+	if unique != nil {
+		total, seeding := unique.totals()
+		stats.UniqueSize, stats.UniqueSeedingSize = new(total), new(seeding)
+	}
 
 	return stats
 }
 
-// AddTags adds tags to the specified torrents (keeps existing tags)
 func (sm *SyncManager) AddTags(ctx context.Context, instanceID int, hashes []string, tags string) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "add tags", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "add tags", nil, func(client *Client, hashes []string) error {
 		return client.AddTagsCtx(ctx, hashes, tags)
 	})
 }
 
-// RemoveTags removes specific tags from the specified torrents
 func (sm *SyncManager) RemoveTags(ctx context.Context, instanceID int, hashes []string, tags string) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "remove tags", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "remove tags", nil, func(client *Client, hashes []string) error {
 		return client.RemoveTagsCtx(ctx, hashes, tags)
 	})
 }
 
-// SetTags sets tags on the specified torrents (replaces all existing tags)
-// This uses the new qBittorrent 5.1+ API if available, otherwise falls back to RemoveTags + AddTags
 func (sm *SyncManager) SetTags(ctx context.Context, instanceID int, hashes []string, tags string) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "set tags", nil, func(client *Client) error {
-		// Check version support before attempting API call
+	return sm.editTorrents(ctx, instanceID, hashes, "set tags", nil, func(client *Client, hashes []string) error {
 		if client.Supports(CapSetTags) {
-			if err := client.SetTags(ctx, hashes, tags); err != nil {
-				return err
-			}
-			log.Debug().Str("webAPIVersion", client.GetWebAPIVersion()).Msg("Used SetTags API directly")
-			return nil
+			return client.SetTags(ctx, hashes, tags)
 		}
 
 		return sm.setTagsFallback(ctx, instanceID, client, hashes, tags)
 	})
 }
 
-// setTagsFallback replaces the tags with Remove Tags and Add Tags on
-// qBittorrent older than 5.1, which has no Set Tags.
 func (sm *SyncManager) setTagsFallback(ctx context.Context, instanceID int, client *Client, hashes []string, tags string) error {
 	log.Debug().
 		Str("webAPIVersion", client.GetWebAPIVersion()).
 		Msg("SetTags: qBittorrent version < 2.11.4, using fallback RemoveTags + AddTags")
 
-	// The removal list comes from these tags, so a tag added outside qui
-	// since the last sync must be in them.
-	torrents, err := sm.GetTorrentsFresh(ctx, instanceID, qbt.TorrentFilterOptions{Hashes: hashes})
+	syncManager, err := sm.syncFresh(ctx, instanceID)
 	if err != nil {
 		return fmt.Errorf("failed to read existing tags during fallback: %w", err)
 	}
-
 	existingTagsSet := make(map[string]bool)
-	for _, torrent := range torrents {
+	for _, torrent := range foundTorrents(snapshotIndex(syncManager.SnapshotUnchecked()).Torrents(infohash.ParseAll(hashes))) {
 		if torrent.Tags != "" {
 			torrentTags := strings.SplitSeq(torrent.Tags, ", ")
 			for tag := range torrentTags {
@@ -5493,7 +3875,6 @@ func (sm *SyncManager) setTagsFallback(ctx context.Context, instanceID int, clie
 	return nil
 }
 
-// SetComment sets the comment on the specified torrents (qBittorrent 5.2+, Web API 2.12.1+).
 func (sm *SyncManager) SetComment(ctx context.Context, instanceID int, hashes []string, comment string) error {
 	if err := sm.checkVersion(ctx, instanceID, func(client *Client) error {
 		if !client.Supports(CapSetComment) {
@@ -5504,44 +3885,40 @@ func (sm *SyncManager) SetComment(ctx context.Context, instanceID int, hashes []
 		return err
 	}
 
-	return sm.editTorrents(ctx, instanceID, hashes, "set comment", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "set comment", nil, func(client *Client, hashes []string) error {
 		return client.SetCommentCtx(ctx, hashes, comment)
 	})
 }
 
-// SetCategory sets the category for the specified torrents
 func (sm *SyncManager) SetCategory(ctx context.Context, instanceID int, hashes []string, category string) error {
-	cleanup := &FolderCleanupOp{Kind: FolderCleanupSetCategory, Hashes: hashes, Category: category}
-	return sm.editTorrents(ctx, instanceID, hashes, "set category", cleanup, func(client *Client) error {
+	cleanup := &FolderCleanupOp{Kind: FolderCleanupSetCategory, Category: category}
+	return sm.editTorrents(ctx, instanceID, hashes, "set category", cleanup, func(client *Client, hashes []string) error {
 		return client.SetCategoryCtx(ctx, hashes, category)
 	})
 }
 
-// SetAutoTMM sets the automatic torrent management for torrents
 func (sm *SyncManager) SetAutoTMM(ctx context.Context, instanceID int, hashes []string, enable bool) error {
 	var cleanup *FolderCleanupOp
 	if enable {
-		cleanup = &FolderCleanupOp{Kind: FolderCleanupEnableATM, Hashes: hashes}
+		cleanup = &FolderCleanupOp{Kind: FolderCleanupEnableATM}
 	}
-	return sm.editTorrents(ctx, instanceID, hashes, "set auto TMM", cleanup, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "set auto TMM", cleanup, func(client *Client, hashes []string) error {
 		return client.SetAutoManagementCtx(ctx, hashes, enable)
 	})
 }
 
-// SetForceStart toggles force start state for torrents
 func (sm *SyncManager) SetForceStart(ctx context.Context, instanceID int, hashes []string, enable bool) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "set force start", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "set force start", nil, func(client *Client, hashes []string) error {
 		if err := client.SetForceStartCtx(ctx, hashes, enable); err != nil {
 			return err
 		}
 		if enable {
-			client.applyOptimisticCacheUpdate(hashes, "force_resume", nil)
+			client.applyOptimisticCacheUpdate(infohash.ParseAll(hashes), "force_resume", nil)
 		}
 		return nil
 	})
 }
 
-// CreateTags creates new tags
 func (sm *SyncManager) CreateTags(ctx context.Context, instanceID int, tags []string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5552,13 +3929,11 @@ func (sm *SyncManager) CreateTags(ctx context.Context, instanceID int, tags []st
 		return err
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "create_tags")
 
 	return nil
 }
 
-// DeleteTags deletes tags
 func (sm *SyncManager) DeleteTags(ctx context.Context, instanceID int, tags []string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5569,13 +3944,11 @@ func (sm *SyncManager) DeleteTags(ctx context.Context, instanceID int, tags []st
 		return err
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "delete_tags")
 
 	return nil
 }
 
-// CreateCategory creates a new category
 func (sm *SyncManager) CreateCategory(ctx context.Context, instanceID int, name string, path string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5586,28 +3959,16 @@ func (sm *SyncManager) CreateCategory(ctx context.Context, instanceID int, name 
 		return err
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "create_category")
 
 	return nil
 }
 
-// EditCategory edits an existing category.
-//
-// Before 5.3 qBittorrent builds the category from these params alone, so the
-// edit sends the download path option the category has, read from
-// qBittorrent rather than the cache, because before WebAPI 2.11.10 a partial
-// maindata update never reports a category going back to inherit. A failed
-// read fails the edit. On 5.2 the edit still resets the share limits to the
-// global default (qbittorrent#24787), which the WebAPI of 5.2 cannot set.
-// From 5.3 the edit keeps what it leaves out, so it sends the save path alone.
 func (sm *SyncManager) EditCategory(ctx context.Context, instanceID int, name string, path string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return fmt.Errorf("failed to get client: %w", err)
 	}
-	// A client that keeps syncing skips health checks, so after an in-place
-	// downgrade from 5.3 its cached capabilities would still say partial.
 	if err := client.RefreshCapabilities(ctx); err != nil {
 		return fmt.Errorf("failed to refresh qBittorrent capabilities: %w", err)
 	}
@@ -5627,10 +3988,6 @@ func (sm *SyncManager) EditCategory(ctx context.Context, instanceID int, name st
 
 	folders := sm.PrepareFolderCleanup(ctx, instanceID, FolderCleanupOp{Kind: FolderCleanupEditCategory, EditedCategory: name, Path: path})
 	if err := edit(); err != nil {
-		// With the download path kept, an edit to the same save path changes
-		// nothing. Up to 5.1 qBittorrent answers that with 409, as it does a
-		// missing category, so for one that was just read it means nothing to
-		// do, and nothing moves.
 		if existed && errors.Is(err, qbt.ErrCategoryEditingFailed) {
 			return nil
 		}
@@ -5638,13 +3995,11 @@ func (sm *SyncManager) EditCategory(ctx context.Context, instanceID int, name st
 	}
 	folders.Queue()
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "edit_category")
 
 	return nil
 }
 
-// RemoveCategories removes categories
 func (sm *SyncManager) RemoveCategories(ctx context.Context, instanceID int, categories []string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5655,15 +4010,12 @@ func (sm *SyncManager) RemoveCategories(ctx context.Context, instanceID int, cat
 		return err
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "remove_categories")
 
 	return nil
 }
 
-// GetAppPreferences fetches app preferences for an instance
 func (sm *SyncManager) GetAppPreferences(ctx context.Context, instanceID int) (qbt.AppPreferences, error) {
-	// Get client and fetch preferences
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return qbt.AppPreferences{}, fmt.Errorf("failed to get client: %w", err)
@@ -5677,7 +4029,18 @@ func (sm *SyncManager) GetAppPreferences(ctx context.Context, instanceID int) (q
 	return *prefs, nil
 }
 
-// GetPreferenceView returns the preference catalog view of the instance preferences.
+func (sm *SyncManager) GetLastAppPreferences(ctx context.Context, instanceID int) (qbt.AppPreferences, error) {
+	client, err := sm.clientPool.GetClient(ctx, instanceID)
+	if err != nil {
+		return qbt.AppPreferences{}, fmt.Errorf("failed to get client: %w", err)
+	}
+	prefs, err := client.GetLastAppPreferences(ctx)
+	if err != nil {
+		return qbt.AppPreferences{}, fmt.Errorf("failed to get app preferences: %w", err)
+	}
+	return *prefs, nil
+}
+
 func (sm *SyncManager) GetPreferenceView(ctx context.Context, instanceID int) ([]prefcatalog.Field, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5689,7 +4052,6 @@ func (sm *SyncManager) GetPreferenceView(ctx context.Context, instanceID int) ([
 		return nil, fmt.Errorf("failed to get app preferences: %w", err)
 	}
 
-	// Without build info, the libtorrent and platform gates pass.
 	var libtorrentVersion, platform string
 	if info, err := client.GetAppInfo(ctx); err != nil {
 		log.Debug().Err(err).Int("instanceID", instanceID).Msg("Preference view without qBittorrent build info")
@@ -5701,7 +4063,6 @@ func (sm *SyncManager) GetPreferenceView(ctx context.Context, instanceID int) ([
 	return prefcatalog.View(*prefs, libtorrentVersion, platform)
 }
 
-// SetAppPreferences writes the changed preferences through the preference catalog.
 func (sm *SyncManager) SetAppPreferences(ctx context.Context, instanceID int, prefs map[string]any) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5714,18 +4075,13 @@ func (sm *SyncManager) SetAppPreferences(ctx context.Context, instanceID int, pr
 
 	client.InvalidateAppPreferencesCache()
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "set_app_preferences")
 
 	return nil
 }
 
-// ErrNotATransmissionInstance marks requests against the Transmission-only
-// preferences surface on an instance that is not backed by the bridge.
 var ErrNotATransmissionInstance = errors.New("instance is not a Transmission instance")
 
-// GetTransmissionPreferences returns the daemon session settings the
-// Transmission preferences surface manages.
 func (sm *SyncManager) GetTransmissionPreferences(ctx context.Context, instanceID int) (map[string]any, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5744,7 +4100,6 @@ func (sm *SyncManager) GetTransmissionPreferences(ctx context.Context, instanceI
 	return settings, nil
 }
 
-// SetTransmissionPreferences applies a subset of daemon session settings.
 func (sm *SyncManager) SetTransmissionPreferences(ctx context.Context, instanceID int, settings map[string]any) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5763,8 +4118,6 @@ func (sm *SyncManager) SetTransmissionPreferences(ctx context.Context, instanceI
 	return nil
 }
 
-// UpdateTransmissionBlocklist re-downloads the daemon's blocklist and returns
-// the new rule count.
 func (sm *SyncManager) UpdateTransmissionBlocklist(ctx context.Context, instanceID int) (int64, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5783,7 +4136,6 @@ func (sm *SyncManager) UpdateTransmissionBlocklist(ctx context.Context, instance
 	return size, nil
 }
 
-// GetNetworkBinding returns the network interfaces and addresses that qBittorrent can bind to.
 func (sm *SyncManager) GetNetworkBinding(ctx context.Context, instanceID int) ([]prefcatalog.BindingInterface, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5802,8 +4154,6 @@ func (sm *SyncManager) GetNetworkBinding(ctx context.Context, instanceID int) ([
 	return binding, nil
 }
 
-// SendTestEmail asks qBittorrent to send a test email with its saved email notification settings.
-// A nil error means only that qBittorrent queued the email.
 func (sm *SyncManager) SendTestEmail(ctx context.Context, instanceID int) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5817,7 +4167,6 @@ func (sm *SyncManager) SendTestEmail(ctx context.Context, instanceID int) error 
 	return nil
 }
 
-// GetDirectoryContentCtx lists the entries inside a directory that match mode (for autocomplete).
 func (sm *SyncManager) GetDirectoryContentCtx(ctx context.Context, instanceID int, dirPath string, mode qbt.DirectoryContentMode, withMetadata bool) (any, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5832,9 +4181,8 @@ func (sm *SyncManager) GetDirectoryContentCtx(ctx context.Context, instanceID in
 	return content, nil
 }
 
-// AddPeersToTorrents adds peers to the specified torrents
 func (sm *SyncManager) AddPeersToTorrents(ctx context.Context, instanceID int, hashes []string, peers []string) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "add peers", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "add peers", nil, func(client *Client, hashes []string) error {
 		if err := client.AddPeersForTorrentsCtx(ctx, hashes, peers); err != nil {
 			return fmt.Errorf("failed to add peers: %w", err)
 		}
@@ -5842,25 +4190,21 @@ func (sm *SyncManager) AddPeersToTorrents(ctx context.Context, instanceID int, h
 	})
 }
 
-// BanPeers bans the specified peers permanently
 func (sm *SyncManager) BanPeers(ctx context.Context, instanceID int, peers []string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return fmt.Errorf("failed to get client: %w", err)
 	}
 
-	// Ban peers using the qBittorrent client
 	if err := client.BanPeersCtx(ctx, peers); err != nil {
 		return fmt.Errorf("failed to ban peers: %w", err)
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "ban_peers")
 
 	return nil
 }
 
-// GetAlternativeSpeedLimitsMode gets whether alternative speed limits are currently active
 func (sm *SyncManager) GetAlternativeSpeedLimitsMode(ctx context.Context, instanceID int) (bool, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5875,7 +4219,6 @@ func (sm *SyncManager) GetAlternativeSpeedLimitsMode(ctx context.Context, instan
 	return enabled, nil
 }
 
-// ToggleAlternativeSpeedLimits toggles alternative speed limits on/off
 func (sm *SyncManager) ToggleAlternativeSpeedLimits(ctx context.Context, instanceID int) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -5886,13 +4229,11 @@ func (sm *SyncManager) ToggleAlternativeSpeedLimits(ctx context.Context, instanc
 		return fmt.Errorf("failed to toggle alternative speed limits: %w", err)
 	}
 
-	// Sync after modification
 	sm.syncAfterModification(instanceID, client, "toggle_alternative_speed_limits")
 
 	return nil
 }
 
-// GetActiveTrackers returns all active tracker domains with their URLs and counts
 func (sm *SyncManager) GetActiveTrackers(ctx context.Context, instanceID int) (map[string]string, error) {
 	_, syncManager, err := sm.getClientAndSyncManager(ctx, instanceID)
 	if err != nil {
@@ -5904,7 +4245,6 @@ func (sm *SyncManager) GetActiveTrackers(ctx context.Context, instanceID int) (m
 		return make(map[string]string), nil
 	}
 
-	// Map of domain -> example tracker URL
 	trackerMap := make(map[string]string)
 
 	for trackerURL, hashes := range trackers {
@@ -5917,8 +4257,6 @@ func (sm *SyncManager) GetActiveTrackers(ctx context.Context, instanceID int) (m
 			continue
 		}
 
-		// Store the first tracker URL we find for this domain.
-		// Keep selector options complete, even when some hashes are excluded elsewhere.
 		if _, exists := trackerMap[domain]; !exists {
 			trackerMap[domain] = trackerURL
 		}
@@ -5927,12 +4265,8 @@ func (sm *SyncManager) GetActiveTrackers(ctx context.Context, instanceID int) (m
 	return trackerMap, nil
 }
 
-// SetTorrentShareLimit sets share limits (ratio, seeding time, action, mode) for torrents.
-// shareLimitAction is sent when SupportsShareLimitsAction (Web API >= 2.15.1).
-// shareLimitsMode (MatchAny / MatchAll) is sent only when SupportsShareLimitsMode (Web API >= 2.16.0).
-// Action and mode must be qBittorrent/Qt meta enum names (Default, Stop, Remove, …).
 func (sm *SyncManager) SetTorrentShareLimit(ctx context.Context, instanceID int, hashes []string, ratioLimit float64, seedingTimeLimit, inactiveSeedingTimeLimit int64, shareLimitAction, shareLimitsMode string) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "set share limits", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "set share limits", nil, func(client *Client, hashes []string) error {
 		if err := client.EnsureCapabilities(ctx); err != nil {
 			return fmt.Errorf("read the qBittorrent version: %w", err)
 		}
@@ -5960,10 +4294,8 @@ func (sm *SyncManager) SetTorrentShareLimit(ctx context.Context, instanceID int,
 	})
 }
 
-// SetTorrentUploadLimit sets upload speed limit for torrents
 func (sm *SyncManager) SetTorrentUploadLimit(ctx context.Context, instanceID int, hashes []string, limitKBs int64) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "set upload limit", nil, func(client *Client) error {
-		// Convert KB/s to bytes/s (qBittorrent API expects bytes/s)
+	return sm.editTorrents(ctx, instanceID, hashes, "set upload limit", nil, func(client *Client, hashes []string) error {
 		if err := client.SetTorrentUploadLimitCtx(ctx, hashes, limitKBs*1024); err != nil {
 			return fmt.Errorf("failed to set torrent upload limit: %w", err)
 		}
@@ -5971,10 +4303,8 @@ func (sm *SyncManager) SetTorrentUploadLimit(ctx context.Context, instanceID int
 	})
 }
 
-// SetTorrentDownloadLimit sets download speed limit for torrents
 func (sm *SyncManager) SetTorrentDownloadLimit(ctx context.Context, instanceID int, hashes []string, limitKBs int64) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "set download limit", nil, func(client *Client) error {
-		// Convert KB/s to bytes/s (qBittorrent API expects bytes/s)
+	return sm.editTorrents(ctx, instanceID, hashes, "set download limit", nil, func(client *Client, hashes []string) error {
 		if err := client.SetTorrentDownloadLimitCtx(ctx, hashes, limitKBs*1024); err != nil {
 			return fmt.Errorf("failed to set torrent download limit: %w", err)
 		}
@@ -5982,34 +4312,31 @@ func (sm *SyncManager) SetTorrentDownloadLimit(ctx context.Context, instanceID i
 	})
 }
 
-// SetLocation sets the save location for torrents
 func (sm *SyncManager) SetLocation(ctx context.Context, instanceID int, hashes []string, location string) error {
-	// Before the edit path, so that an empty location prepares no folder cleanup.
 	if strings.TrimSpace(location) == "" {
 		return errors.New("location cannot be empty")
 	}
 
-	cleanup := &FolderCleanupOp{Kind: FolderCleanupSetLocation, Hashes: hashes, Path: location}
-	return sm.editTorrents(ctx, instanceID, hashes, "set location", cleanup, func(client *Client) error {
-		// Set the location - this will disable Auto TMM and move the torrents
+	cleanup := &FolderCleanupOp{Kind: FolderCleanupSetLocation, Path: location}
+	return sm.editTorrents(ctx, instanceID, hashes, "set location", cleanup, func(client *Client, hashes []string) error {
+		sm.beforeTorrentChange(ctx, instanceID, hashes, TorrentChangeMove)
 		if err := client.SetLocationCtx(ctx, hashes, location); err != nil {
 			return fmt.Errorf("failed to set torrent location: %w", err)
 		}
 
-		// Invalidate file cache for all affected torrents since paths may change
-		if fm := sm.getFilesManager(); fm != nil {
-			for _, hash := range hashes {
-				if err := fm.InvalidateCache(ctx, instanceID, hash); err != nil {
-					log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash).
-						Msg("Failed to invalidate file cache after location change")
-				}
+		for _, hash := range infohash.ParseAll(hashes) {
+			if hash.IsZero() {
+				continue
+			}
+			if err := sm.dropCachedFiles(ctx, instanceID, hash); err != nil {
+				log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash.String()).
+					Msg("Failed to invalidate file cache after location change")
 			}
 		}
 		return nil
 	})
 }
 
-// SetTorrentFilePriority updates the download priority for one or more files within a torrent.
 func (sm *SyncManager) SetTorrentFilePriority(ctx context.Context, instanceID int, hash string, indices []int, priority int) error {
 	if err := sm.checkVersion(ctx, instanceID, func(client *Client) error {
 		if !client.Supports(CapFilePriority) {
@@ -6020,7 +4347,8 @@ func (sm *SyncManager) SetTorrentFilePriority(ctx context.Context, instanceID in
 		return err
 	}
 
-	return sm.editTorrents(ctx, instanceID, []string{hash}, "set file priorities", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, []string{hash}, "set file priorities", nil, func(client *Client, forwarded []string) error {
+		hash := forwarded[0]
 		if len(indices) == 0 {
 			return errors.New("at least one file index is required")
 		}
@@ -6050,18 +4378,15 @@ func (sm *SyncManager) SetTorrentFilePriority(ctx context.Context, instanceID in
 			}
 		}
 
-		// Invalidate file cache since priorities changed
-		if fm := sm.getFilesManager(); fm != nil {
-			if err := fm.InvalidateCache(ctx, instanceID, hash); err != nil {
-				log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash).
-					Msg("Failed to invalidate file cache after priority change")
-			}
+		id, _ := infohash.Parse(hash)
+		if err := sm.dropCachedFiles(ctx, instanceID, id); err != nil {
+			log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash).
+				Msg("Failed to invalidate file cache after priority change")
 		}
 		return nil
 	})
 }
 
-// RenameTorrent renames a torrent by hash
 func (sm *SyncManager) RenameTorrent(ctx context.Context, instanceID int, hash, name string) error {
 	if err := sm.checkVersion(ctx, instanceID, func(client *Client) error {
 		if !client.Supports(CapRenameTorrent) {
@@ -6072,7 +4397,8 @@ func (sm *SyncManager) RenameTorrent(ctx context.Context, instanceID int, hash, 
 		return err
 	}
 
-	return sm.editTorrents(ctx, instanceID, []string{hash}, "rename torrent", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, []string{hash}, "rename torrent", nil, func(client *Client, forwarded []string) error {
+		hash := forwarded[0]
 		trimmed := strings.TrimSpace(name)
 		if trimmed == "" {
 			return errors.New("torrent name cannot be empty")
@@ -6085,7 +4411,6 @@ func (sm *SyncManager) RenameTorrent(ctx context.Context, instanceID int, hash, 
 	})
 }
 
-// RenameTorrentFile renames a file inside a torrent
 func (sm *SyncManager) RenameTorrentFile(ctx context.Context, instanceID int, hash, oldPath, newPath string) error {
 	if err := sm.checkVersion(ctx, instanceID, func(client *Client) error {
 		if !client.Supports(CapRenameFile) {
@@ -6096,7 +4421,8 @@ func (sm *SyncManager) RenameTorrentFile(ctx context.Context, instanceID int, ha
 		return err
 	}
 
-	return sm.editTorrents(ctx, instanceID, []string{hash}, "rename file", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, []string{hash}, "rename file", nil, func(client *Client, forwarded []string) error {
+		hash := forwarded[0]
 		if strings.TrimSpace(oldPath) == "" {
 			return errors.New("original file path cannot be empty")
 		}
@@ -6105,24 +4431,22 @@ func (sm *SyncManager) RenameTorrentFile(ctx context.Context, instanceID int, ha
 			return errors.New("new file path cannot be empty")
 		}
 
+		sm.beforeTorrentChange(ctx, instanceID, []string{hash}, TorrentChangeRename)
 		if err := client.RenameFileCtx(ctx, hash, oldPath, newPath); err != nil {
 			return fmt.Errorf("failed to rename file: %w", err)
 		}
 
-		// Invalidate file cache since file paths changed
-		if fm := sm.getFilesManager(); fm != nil {
-			if err := fm.InvalidateCache(ctx, instanceID, hash); err != nil {
-				log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash).
-					Msg("Failed to invalidate file cache after file rename")
-			}
+		id, _ := infohash.Parse(hash)
+		if err := sm.dropCachedFiles(ctx, instanceID, id); err != nil {
+			log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash).
+				Msg("Failed to invalidate file cache after file rename")
 		}
 
-		sm.notifyFilesChanged(instanceID, hash)
+		sm.notifyFilesChanged(instanceID, id)
 		return nil
 	})
 }
 
-// RenameTorrentFolder renames a folder inside a torrent
 func (sm *SyncManager) RenameTorrentFolder(ctx context.Context, instanceID int, hash, oldPath, newPath string) error {
 	if err := sm.checkVersion(ctx, instanceID, func(client *Client) error {
 		if !client.Supports(CapRenameFolder) {
@@ -6133,7 +4457,8 @@ func (sm *SyncManager) RenameTorrentFolder(ctx context.Context, instanceID int, 
 		return err
 	}
 
-	return sm.editTorrents(ctx, instanceID, []string{hash}, "rename folder", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, []string{hash}, "rename folder", nil, func(client *Client, forwarded []string) error {
+		hash := forwarded[0]
 		if strings.TrimSpace(oldPath) == "" {
 			return errors.New("original folder path cannot be empty")
 		}
@@ -6142,26 +4467,25 @@ func (sm *SyncManager) RenameTorrentFolder(ctx context.Context, instanceID int, 
 			return errors.New("new folder path cannot be empty")
 		}
 
+		sm.beforeTorrentChange(ctx, instanceID, []string{hash}, TorrentChangeRename)
 		if err := client.RenameFolderCtx(ctx, hash, oldPath, newPath); err != nil {
 			return fmt.Errorf("failed to rename folder: %w", err)
 		}
 
-		// Invalidate file cache since folder paths changed
-		if fm := sm.getFilesManager(); fm != nil {
-			if err := fm.InvalidateCache(ctx, instanceID, hash); err != nil {
-				log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash).
-					Msg("Failed to invalidate file cache after folder rename")
-			}
+		id, _ := infohash.Parse(hash)
+		if err := sm.dropCachedFiles(ctx, instanceID, id); err != nil {
+			log.Warn().Err(err).Int("instanceID", instanceID).Str("hash", hash).
+				Msg("Failed to invalidate file cache after folder rename")
 		}
 
-		sm.notifyFilesChanged(instanceID, hash)
+		sm.notifyFilesChanged(instanceID, id)
 		return nil
 	})
 }
 
-// EditTorrentTracker edits a tracker URL for a specific torrent
 func (sm *SyncManager) EditTorrentTracker(ctx context.Context, instanceID int, hash, oldURL, newURL string) error {
-	return sm.editTorrents(ctx, instanceID, []string{hash}, "edit tracker", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, []string{hash}, "edit tracker", nil, func(client *Client, forwarded []string) error {
+		hash := forwarded[0]
 		if err := client.EditTrackerCtx(ctx, hash, oldURL, newURL); err != nil {
 			return fmt.Errorf("failed to edit tracker: %w", err)
 		}
@@ -6170,36 +4494,30 @@ func (sm *SyncManager) EditTorrentTracker(ctx context.Context, instanceID int, h
 
 		sm.recordTrackerTransition(client, oldURL, newURL, []string{hash})
 
-		// Queue icon fetch for the new tracker
 		if newDomain := sm.ExtractDomainFromURL(newURL); newDomain != "" && newDomain != "Unknown" {
 			trackericons.QueueFetch(newDomain, newURL)
 		}
 
-		// Update validated tracker mapping immediately for instant UI feedback
 		oldDomain := sm.ExtractDomainFromURL(oldURL)
 		newDomain := sm.ExtractDomainFromURL(newURL)
 		if oldDomain != newDomain {
 			sm.updateTrackerMappingForEdit(instanceID, hash, oldDomain, newDomain)
 		}
 
-		// Optimistically remove from tracker health cache - if the edit fixed the issue,
-		// the torrent should no longer be counted as unregistered/tracker_down.
-		// If the new tracker is also broken, the background refresh will re-add it.
 		sm.clearTrackerHealthAndRefetch(instanceID, []string{hash})
 		return nil
 	})
 }
 
-// AddTorrentTrackers adds trackers to a specific torrent
 func (sm *SyncManager) AddTorrentTrackers(ctx context.Context, instanceID int, hash, urls string) error {
-	return sm.editTorrents(ctx, instanceID, []string{hash}, "add trackers", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, []string{hash}, "add trackers", nil, func(client *Client, forwarded []string) error {
+		hash := forwarded[0]
 		if err := client.AddTrackersCtx(ctx, hash, urls); err != nil {
 			return fmt.Errorf("failed to add trackers: %w", err)
 		}
 
 		client.invalidateTrackerCache(hash)
 
-		// Queue icon fetches for newly added trackers and update validated tracker mapping
 		for trackerURL := range strings.SplitSeq(urls, "\n") {
 			trackerURL = strings.TrimSpace(trackerURL)
 			if trackerURL == "" {
@@ -6207,27 +4525,24 @@ func (sm *SyncManager) AddTorrentTrackers(ctx context.Context, instanceID int, h
 			}
 			if domain := sm.ExtractDomainFromURL(trackerURL); domain != "" && domain != "Unknown" {
 				trackericons.QueueFetch(domain, trackerURL)
-				// Update validated tracker mapping immediately for instant UI feedback
 				sm.addHashToTrackerMapping(instanceID, hash, domain)
 			}
 		}
 
-		// Optimistically remove from tracker health cache - adding trackers might fix issues
 		sm.clearTrackerHealthAndRefetch(instanceID, []string{hash})
 		return nil
 	})
 }
 
-// RemoveTorrentTrackers removes trackers from a specific torrent
 func (sm *SyncManager) RemoveTorrentTrackers(ctx context.Context, instanceID int, hash, urls string) error {
-	return sm.editTorrents(ctx, instanceID, []string{hash}, "remove trackers", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, []string{hash}, "remove trackers", nil, func(client *Client, forwarded []string) error {
+		hash := forwarded[0]
 		if err := client.RemoveTrackersCtx(ctx, hash, urls); err != nil {
 			return fmt.Errorf("failed to remove trackers: %w", err)
 		}
 
 		client.invalidateTrackerCache(hash)
 
-		// Update validated tracker mapping immediately for instant UI feedback
 		for trackerURL := range strings.SplitSeq(urls, "\n") {
 			trackerURL = strings.TrimSpace(trackerURL)
 			if trackerURL == "" {
@@ -6238,13 +4553,11 @@ func (sm *SyncManager) RemoveTorrentTrackers(ctx context.Context, instanceID int
 			}
 		}
 
-		// Optimistically remove from tracker health cache - removing broken trackers might fix issues
 		sm.clearTrackerHealthAndRefetch(instanceID, []string{hash})
 		return nil
 	})
 }
 
-// BulkEditTrackers edits tracker URLs for multiple torrents
 func (sm *SyncManager) BulkEditTrackers(ctx context.Context, instanceID int, hashes []string, oldURL, newURL string) error {
 	if err := sm.checkVersion(ctx, instanceID, func(client *Client) error {
 		if !client.Supports(CapTrackerEditing) {
@@ -6255,12 +4568,11 @@ func (sm *SyncManager) BulkEditTrackers(ctx context.Context, instanceID int, has
 		return err
 	}
 
-	return sm.editTorrents(ctx, instanceID, hashes, "bulk edit trackers", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "bulk edit trackers", nil, func(client *Client, hashes []string) error {
 		updatedHashes := make([]string, 0, len(hashes))
 
 		var lastErr error
 
-		// Edit trackers for each torrent
 		for _, hash := range hashes {
 			if err := client.EditTrackerCtx(ctx, hash, oldURL, newURL); err != nil {
 				log.Debug().Err(err).Str("hash", hash).Msg("Failed to edit tracker for torrent")
@@ -6285,7 +4597,6 @@ func (sm *SyncManager) BulkEditTrackers(ctx context.Context, instanceID int, has
 
 		sm.recordTrackerTransition(client, oldURL, newURL, updatedHashes)
 
-		// Update validated tracker mapping immediately for instant UI feedback
 		oldDomain := sm.ExtractDomainFromURL(oldURL)
 		newDomain := sm.ExtractDomainFromURL(newURL)
 		if oldDomain != newDomain {
@@ -6294,19 +4605,16 @@ func (sm *SyncManager) BulkEditTrackers(ctx context.Context, instanceID int, has
 			}
 		}
 
-		// Optimistically remove from tracker health cache for updated hashes
 		sm.clearTrackerHealthAndRefetch(instanceID, updatedHashes)
 		return nil
 	})
 }
 
-// BulkAddTrackers adds trackers to multiple torrents
 func (sm *SyncManager) BulkAddTrackers(ctx context.Context, instanceID int, hashes []string, urls string) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "bulk add trackers", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "bulk add trackers", nil, func(client *Client, hashes []string) error {
 		successfulHashes := make([]string, 0, len(hashes))
 		var lastErr error
 
-		// Add trackers to each torrent
 		for _, hash := range hashes {
 			if err := client.AddTrackersCtx(ctx, hash, urls); err != nil {
 				log.Debug().Err(err).Str("hash", hash).Msg("Failed to add trackers to torrent")
@@ -6329,7 +4637,6 @@ func (sm *SyncManager) BulkAddTrackers(ctx context.Context, instanceID int, hash
 
 		client.invalidateTrackerCache(successfulHashes...)
 
-		// Update validated tracker mapping immediately for successful hashes only
 		for trackerURL := range strings.SplitSeq(urls, "\n") {
 			if domain := sm.ExtractDomainFromURL(strings.TrimSpace(trackerURL)); domain != "" && domain != "Unknown" {
 				for _, hash := range successfulHashes {
@@ -6338,19 +4645,16 @@ func (sm *SyncManager) BulkAddTrackers(ctx context.Context, instanceID int, hash
 			}
 		}
 
-		// Optimistically remove from tracker health cache - the new trackers may be working
 		sm.clearTrackerHealthAndRefetch(instanceID, successfulHashes)
 		return nil
 	})
 }
 
-// BulkRemoveTrackers removes trackers from multiple torrents
 func (sm *SyncManager) BulkRemoveTrackers(ctx context.Context, instanceID int, hashes []string, urls string) error {
-	return sm.editTorrents(ctx, instanceID, hashes, "bulk remove trackers", nil, func(client *Client) error {
+	return sm.editTorrents(ctx, instanceID, hashes, "bulk remove trackers", nil, func(client *Client, hashes []string) error {
 		successfulHashes := make([]string, 0, len(hashes))
 		var lastErr error
 
-		// Remove trackers from each torrent
 		for _, hash := range hashes {
 			if err := client.RemoveTrackersCtx(ctx, hash, urls); err != nil {
 				log.Debug().Err(err).Str("hash", hash).Msg("Failed to remove trackers from torrent")
@@ -6373,7 +4677,6 @@ func (sm *SyncManager) BulkRemoveTrackers(ctx context.Context, instanceID int, h
 
 		client.invalidateTrackerCache(successfulHashes...)
 
-		// Update validated tracker mapping immediately for successful hashes only
 		for trackerURL := range strings.SplitSeq(urls, "\n") {
 			if domain := sm.ExtractDomainFromURL(strings.TrimSpace(trackerURL)); domain != "" && domain != "Unknown" {
 				for _, hash := range successfulHashes {
@@ -6382,13 +4685,11 @@ func (sm *SyncManager) BulkRemoveTrackers(ctx context.Context, instanceID int, h
 			}
 		}
 
-		// Optimistically remove from tracker health cache - status may change after removal
 		sm.clearTrackerHealthAndRefetch(instanceID, successfulHashes)
 		return nil
 	})
 }
 
-// CreateTorrent creates a new torrent creation task
 func (sm *SyncManager) CreateTorrent(ctx context.Context, instanceID int, params qbt.TorrentCreationParams) (*qbt.TorrentCreationTaskResponse, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6398,8 +4699,6 @@ func (sm *SyncManager) CreateTorrent(ctx context.Context, instanceID int, params
 	return client.CreateTorrentCtx(ctx, params)
 }
 
-// GetTorrentCreationStatus retrieves the status of torrent creation tasks
-// If taskID is empty, returns all tasks
 func (sm *SyncManager) GetTorrentCreationStatus(ctx context.Context, instanceID int, taskID string) ([]qbt.TorrentCreationTask, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6409,20 +4708,14 @@ func (sm *SyncManager) GetTorrentCreationStatus(ctx context.Context, instanceID 
 	return client.GetTorrentCreationStatusCtx(ctx, taskID)
 }
 
-// GetActiveTaskCount returns the number of active (Running or Queued) torrent creation tasks
-// This is optimized for frequent polling by only counting active tasks
 func (sm *SyncManager) GetActiveTaskCount(ctx context.Context, instanceID int) int {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return 0
 	}
-	// Client.GetActiveTaskCount is cached + single-flighted so the per-tick SSE
-	// fan-out (one call per stream group) collapses to at most one HTTP request
-	// per instance per activeTaskCountTTL.
 	return client.GetActiveTaskCount(ctx)
 }
 
-// GetTorrentCreationFile downloads the torrent file for a completed torrent creation task
 func (sm *SyncManager) GetTorrentCreationFile(ctx context.Context, instanceID int, taskID string) ([]byte, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6432,7 +4725,6 @@ func (sm *SyncManager) GetTorrentCreationFile(ctx context.Context, instanceID in
 	return client.GetTorrentFileCtx(ctx, taskID)
 }
 
-// DeleteTorrentCreationTask deletes a torrent creation task
 func (sm *SyncManager) DeleteTorrentCreationTask(ctx context.Context, instanceID int, taskID string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6442,7 +4734,6 @@ func (sm *SyncManager) DeleteTorrentCreationTask(ctx context.Context, instanceID
 	return client.DeleteTorrentCreationTaskCtx(ctx, taskID)
 }
 
-// GetFreeSpace returns the free space on the instance's filesystem.
 func (sm *SyncManager) GetFreeSpace(ctx context.Context, instanceID int) (int64, error) {
 	_, syncManager, mainData, err := sm.readMainData(ctx, instanceID, mainDataRead)
 	if err != nil {
@@ -6460,9 +4751,29 @@ func (sm *SyncManager) GetFreeSpace(ctx context.Context, instanceID int) (int64,
 	return state.FreeSpaceOnDisk, nil
 }
 
-// RSS Methods - thin proxies to qBittorrent RSS API
+var ErrFreeSpaceAtPathUnsupported = errors.New("qBittorrent instance does not support free space at a path")
 
-// GetRSSItems retrieves all RSS feeds and folders for an instance
+func (sm *SyncManager) GetFreeSpaceAtPath(ctx context.Context, instanceID int, path string) (int64, error) {
+	client, err := sm.clientPool.GetClient(ctx, instanceID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get client: %w", err)
+	}
+
+	if !client.Supports(CapFreeSpaceAtPath) {
+		return 0, ErrFreeSpaceAtPathUnsupported
+	}
+
+	freeSpace, err := client.GetFreeSpaceAtPathCtx(ctx, path)
+	if err != nil {
+		return 0, err
+	}
+	if freeSpace < 0 {
+		return 0, fmt.Errorf("qBittorrent reports free space at %s as unavailable", path)
+	}
+
+	return freeSpace, nil
+}
+
 func (sm *SyncManager) GetRSSItems(ctx context.Context, instanceID int, withData bool) (qbt.RSSItems, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6472,7 +4783,6 @@ func (sm *SyncManager) GetRSSItems(ctx context.Context, instanceID int, withData
 	return client.GetRSSItemsCtx(ctx, withData)
 }
 
-// AddRSSFolder creates a new RSS folder
 func (sm *SyncManager) AddRSSFolder(ctx context.Context, instanceID int, path string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6482,7 +4792,6 @@ func (sm *SyncManager) AddRSSFolder(ctx context.Context, instanceID int, path st
 	return client.AddRSSFolderCtx(ctx, path)
 }
 
-// AddRSSFeed adds a new RSS feed
 func (sm *SyncManager) AddRSSFeed(ctx context.Context, instanceID int, url, path string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6492,7 +4801,6 @@ func (sm *SyncManager) AddRSSFeed(ctx context.Context, instanceID int, url, path
 	return client.AddRSSFeedCtx(ctx, url, path)
 }
 
-// SetRSSFeedURL changes the URL of an existing feed
 func (sm *SyncManager) SetRSSFeedURL(ctx context.Context, instanceID int, path, url string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6502,7 +4810,6 @@ func (sm *SyncManager) SetRSSFeedURL(ctx context.Context, instanceID int, path, 
 	return client.SetRSSFeedURLCtx(ctx, path, url)
 }
 
-// RemoveRSSItem removes a feed or folder
 func (sm *SyncManager) RemoveRSSItem(ctx context.Context, instanceID int, path string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6512,7 +4819,6 @@ func (sm *SyncManager) RemoveRSSItem(ctx context.Context, instanceID int, path s
 	return client.RemoveRSSItemCtx(ctx, path)
 }
 
-// MoveRSSItem moves a feed or folder to a new location
 func (sm *SyncManager) MoveRSSItem(ctx context.Context, instanceID int, itemPath, destPath string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6522,7 +4828,6 @@ func (sm *SyncManager) MoveRSSItem(ctx context.Context, instanceID int, itemPath
 	return client.MoveRSSItemCtx(ctx, itemPath, destPath)
 }
 
-// RefreshRSSItem triggers a manual refresh of a feed or folder
 func (sm *SyncManager) RefreshRSSItem(ctx context.Context, instanceID int, itemPath string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6532,7 +4837,6 @@ func (sm *SyncManager) RefreshRSSItem(ctx context.Context, instanceID int, itemP
 	return client.RefreshRSSItemCtx(ctx, itemPath)
 }
 
-// MarkRSSItemAsRead marks articles as read
 func (sm *SyncManager) MarkRSSItemAsRead(ctx context.Context, instanceID int, itemPath, articleID string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6542,7 +4846,6 @@ func (sm *SyncManager) MarkRSSItemAsRead(ctx context.Context, instanceID int, it
 	return client.MarkRSSItemAsReadCtx(ctx, itemPath, articleID)
 }
 
-// GetRSSRules retrieves all RSS auto-download rules
 func (sm *SyncManager) GetRSSRules(ctx context.Context, instanceID int) (qbt.RSSRules, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6552,35 +4855,22 @@ func (sm *SyncManager) GetRSSRules(ctx context.Context, instanceID int) (qbt.RSS
 	return client.GetRSSRulesCtx(ctx)
 }
 
-// SetRSSRule creates or updates an auto-download rule
 func (sm *SyncManager) SetRSSRule(ctx context.Context, instanceID int, ruleName string, rule qbt.RSSAutoDownloadRule) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return fmt.Errorf("failed to get client: %w", err)
 	}
 
-	// qBittorrent < 5.0 silently ignores torrentParams and only reads the legacy flat
-	// fields. Mirror any torrentParams values to their flat equivalents so rules behave
-	// correctly on older instances.
 	if rule.TorrentParams != nil {
-		if rule.TorrentParams.Category != "" && rule.AssignedCategory == "" {
-			rule.AssignedCategory = rule.TorrentParams.Category
-		}
-		if rule.TorrentParams.SavePath != "" && rule.SavePath == "" {
-			rule.SavePath = rule.TorrentParams.SavePath
-		}
-		if rule.TorrentParams.Stopped != nil && rule.AddPaused == nil {
-			rule.AddPaused = rule.TorrentParams.Stopped
-		}
-		if rule.TorrentParams.ContentLayout != "" && rule.TorrentContentLayout == "" {
-			rule.TorrentContentLayout = rule.TorrentParams.ContentLayout
-		}
+		rule.AssignedCategory = rule.TorrentParams.Category //nolint:forbidigo // an RSS rule field, not a torrent list filter
+		rule.SavePath = rule.TorrentParams.SavePath
+		rule.AddPaused = rule.TorrentParams.Stopped
+		rule.TorrentContentLayout = rule.TorrentParams.ContentLayout
 	}
 
 	return client.SetRSSRuleCtx(ctx, ruleName, rule)
 }
 
-// RenameRSSRule renames an existing rule
 func (sm *SyncManager) RenameRSSRule(ctx context.Context, instanceID int, ruleName, newRuleName string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6590,7 +4880,6 @@ func (sm *SyncManager) RenameRSSRule(ctx context.Context, instanceID int, ruleNa
 	return client.RenameRSSRuleCtx(ctx, ruleName, newRuleName)
 }
 
-// RemoveRSSRule deletes an auto-download rule
 func (sm *SyncManager) RemoveRSSRule(ctx context.Context, instanceID int, ruleName string) error {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6600,7 +4889,6 @@ func (sm *SyncManager) RemoveRSSRule(ctx context.Context, instanceID int, ruleNa
 	return client.RemoveRSSRuleCtx(ctx, ruleName)
 }
 
-// GetRSSMatchingArticles gets articles matching a rule for preview
 func (sm *SyncManager) GetRSSMatchingArticles(ctx context.Context, instanceID int, ruleName string) (qbt.RSSMatchingArticles, error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
@@ -6610,16 +4898,12 @@ func (sm *SyncManager) GetRSSMatchingArticles(ctx context.Context, instanceID in
 	return client.GetRSSMatchingArticlesCtx(ctx, ruleName)
 }
 
-// ReprocessRSSRules triggers qBittorrent to reprocess all unread articles against rules.
-// It does this by toggling auto-downloading off then on, which calls startProcessing().
-// The original auto-downloading state is preserved after reprocessing.
 func (sm *SyncManager) ReprocessRSSRules(ctx context.Context, instanceID int) (retErr error) {
 	client, err := sm.clientPool.GetClient(ctx, instanceID)
 	if err != nil {
 		return fmt.Errorf("failed to get client: %w", err)
 	}
 
-	// Get current preference to restore later
 	prefs, err := client.GetAppPreferencesCtx(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to get app preferences: %w", err)
@@ -6639,17 +4923,14 @@ func (sm *SyncManager) ReprocessRSSRules(ctx context.Context, instanceID int) (r
 		}
 	}()
 
-	// Ensure it's disabled first (may already be disabled)
 	if err := setAutoDownloading(false); err != nil {
 		return fmt.Errorf("failed to disable RSS auto-downloading: %w", err)
 	}
 
-	// Enable to trigger startProcessing() which processes all unread articles
 	if err := setAutoDownloading(true); err != nil {
 		return fmt.Errorf("failed to enable RSS auto-downloading: %w", err)
 	}
 
-	// Restore original state if it was disabled
 	if !originalEnabled {
 		if err := setAutoDownloading(false); err != nil {
 			return fmt.Errorf("failed to restore RSS auto-downloading state: %w", err)

@@ -126,7 +126,6 @@ func TestService_CreateScheduledRun_SkipsDirectoryThatPauseMadeNotDue(t *testing
 	svc, store, dir := newDirScanTestService(t)
 	require.True(t, svc.isDueForScan(dir), "the scheduler listed the directory as due")
 
-	// Pause runs after the scheduler listed the directory.
 	require.NoError(t, store.UpdateDirectoryLastScan(ctx, dir.ID))
 
 	runID, err := svc.createScheduledRun(ctx, dir.ID)
@@ -203,7 +202,7 @@ func TestService_Start_PrunesLegacyRunHistory(t *testing.T) {
 		require.NoError(t, execErr)
 	}
 
-	svc := NewService(DefaultConfig(), store, nil, instanceStore, nil, nil, nil, nil, nil, nil, nil)
+	svc := NewService(DefaultConfig(), store, nil, nil, nil, nil, nil, nil, nil, nil)
 	require.NoError(t, svc.Start(ctx))
 	svc.Stop()
 

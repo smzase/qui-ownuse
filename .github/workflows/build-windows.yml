@@ -9,7 +9,7 @@ on:
         default: 'dev'
 
 env:
-  NODE_VERSION: "22.18.0"
+  NODE_VERSION: "24.15.0"
 
 jobs:
   web:
@@ -27,9 +27,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
 
       - name: Set up pnpm
-        uses: pnpm/action-setup@v5
+        uses: pnpm/action-setup@v6.1.1
         with:
-          version: latest
+          package_json_file: web/package.json
 
       - name: Get pnpm store directory
         shell: bash
@@ -71,9 +71,7 @@ jobs:
           cache: true
 
       - name: Write the notices file
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/autobrr/qui-community-themes/main/LICENSE -o internal/themes/assets/premium/LICENSE
-          go run ./scripts/notices
+        run: go run ./scripts/notices
 
       - name: Upload the notices file
         uses: actions/upload-artifact@v7
@@ -111,7 +109,6 @@ jobs:
           GOARCH: amd64
           VERSION: ${{ github.event.inputs.version || 'dev' }}
         run: |
-          make themes-fetch
           go build -trimpath \
             -ldflags "-s -w -X github.com/autobrr/qui/internal/buildinfo.Version=$VERSION -X github.com/autobrr/qui/internal/buildinfo.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ) -X github.com/autobrr/qui/internal/buildinfo.Commit=$(git rev-parse HEAD)" \
             -o qui_windows_amd64.exe \
@@ -163,7 +160,6 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           VERSION: ${{ github.event.inputs.version || 'dev' }}
         run: |
-          make themes-fetch
           go build -trimpath \
             -ldflags "-s -w -X github.com/autobrr/qui/internal/buildinfo.Version=$VERSION -X github.com/autobrr/qui/internal/buildinfo.Date=$(date -u +%Y-%m-%dT%H:%M:%SZ) -X github.com/autobrr/qui/internal/buildinfo.Commit=$(git rev-parse HEAD)" \
             -o qui \

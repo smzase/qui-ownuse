@@ -15,7 +15,9 @@ import {
 } from "@/components/ui/alert-dialog"
 import { getRuleSkipReason } from "@/components/query-builder/constants"
 import { Button } from "@/components/ui/button"
+import { Label } from "@/components/ui/label"
 import { PathCell } from "@/components/ui/path-cell"
+import { Switch } from "@/components/ui/switch"
 import { TrackerIconImage } from "@/components/ui/tracker-icon"
 import { TruncatedText } from "@/components/ui/truncated-text"
 import { useTrackerCustomizations } from "@/hooks/useTrackerCustomizations"
@@ -24,11 +26,10 @@ import { getStateLabel } from "@/lib/torrent-state-utils"
 import { formatBytes, formatDurationCompact, getRatioColor } from "@/lib/utils"
 import type { AutomationPreviewResult, AutomationPreviewTorrent, PreviewView, RuleCondition } from "@/types"
 import { Download, Loader2 } from "lucide-react"
-import { useMemo } from "react"
+import { useId, useMemo } from "react"
 import { useTranslation } from "react-i18next"
 import { AnimatedLogo } from "@/components/ui/AnimatedLogo"
 
-// Tabs component for needed/eligible toggle
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 
 interface WorkflowPreviewDialogProps {
@@ -37,38 +38,38 @@ interface WorkflowPreviewDialogProps {
   title: string
   description: React.ReactNode
   preview: AutomationPreviewResult | null
-  /** Condition used to filter - used to show relevant columns */
   condition?: RuleCondition | null
   onConfirm: () => void
   confirmLabel: string
   isConfirming: boolean
   onLoadMore?: () => void
   isLoadingMore?: boolean
-  /** Use destructive styling (red button) */
   destructive?: boolean
-  /** Use warning styling (amber button) for category changes */
   warning?: boolean
-  /** Current preview view mode (only shown for delete rules with FREE_SPACE) */
   previewView?: PreviewView
-  /** Callback when user switches preview view */
   onPreviewViewChange?: (view: PreviewView) => void
-  /** Whether to show the preview view toggle (only for FREE_SPACE delete rules) */
   showPreviewViewToggle?: boolean
-  /** Whether the preview is currently loading (e.g., when switching views) */
   isLoadingPreview?: boolean
-  /** Callback to export all preview data to CSV */
   onExport?: () => void
-  /** Whether export is in progress */
   isExporting?: boolean
-  /** Whether the initial preview is loading (dialog just opened, waiting for first results) */
   isInitialLoading?: boolean
-  /** Show score column for score-based sorting previews */
   showScore?: boolean
-  /** Error message when the preview request failed; the dialog still allows saving */
   previewError?: string | null
+  dryRun?: boolean
+  onDryRunChange?: (dryRun: boolean) => void
 }
 
-// Extract all field names from a condition tree
+export function DryRunToggle({ checked, onCheckedChange }: { checked: boolean; onCheckedChange: (checked: boolean) => void }) {
+  const { t } = useTranslation("instances")
+  const id = useId()
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <Label htmlFor={id} className="text-sm font-normal cursor-pointer">{t("preferences.workflowDialog.footer.dryRun")}</Label>
+      <Switch id={id} checked={checked} onCheckedChange={onCheckedChange} />
+    </div>
+  )
+}
+
 function extractConditionFields(cond: RuleCondition | null | undefined): Set<string> {
   const fields = new Set<string>()
   if (!cond) return fields
@@ -88,12 +89,10 @@ function extractConditionFields(cond: RuleCondition | null | undefined): Set<str
   return fields
 }
 
-// Column definitions for dynamic columns
 type ColumnDef = {
   key: string
   header: string
   align: "left" | "right" | "center"
-  // Fields that trigger this column to appear
   triggerFields: string[]
   render: (t: AutomationPreviewTorrent) => React.ReactNode
 }
@@ -270,6 +269,8 @@ export function WorkflowPreviewDialog({
   isInitialLoading = false,
   showScore = false,
   previewError = null,
+  dryRun = false,
+  onDryRunChange,
 }: WorkflowPreviewDialogProps) {
   const { t, i18n } = useTranslation(["instances", "automations"])
   const { t: tTorrents } = useTranslation("torrents")
@@ -286,7 +287,6 @@ export function WorkflowPreviewDialog({
     [i18n, t, tTorrents]
   )
 
-  // Determine which dynamic columns to show based on condition fields
   const visibleDynamicColumns = useMemo(() => {
     const fields = extractConditionFields(condition)
     return dynamicColumns.filter(col =>
@@ -294,10 +294,11 @@ export function WorkflowPreviewDialog({
     )
   }, [condition, dynamicColumns])
 
-  const confirmClassName = destructive? "bg-destructive text-destructive-foreground hover:bg-destructive/90": warning? "bg-amber-600 text-white hover:bg-amber-700": ""
+  const confirmVariant = destructive ? "destructive" : "default"
+  const confirmClassName = !destructive && warning ? "bg-warning text-background hover:bg-warning/90" : undefined
 
-  // Show loading state when initial preview is being fetched.
-  // Save stays reachable so a slow preview never blocks enabling the rule.
+  const dryRunToggle = onDryRunChange && <DryRunToggle checked={dryRun} onCheckedChange={onDryRunChange} />
+
   if (isInitialLoading) {
     return (
       <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -307,9 +308,10 @@ export function WorkflowPreviewDialog({
             <p className="text-sm text-muted-foreground">{t("preferences.workflowPreview.loadingPreview")}</p>
             <p className="text-xs text-muted-foreground text-center">{t("preferences.workflowPreview.skipPreviewHint")}</p>
           </div>
+          {dryRunToggle}
           <AlertDialogFooter>
             <AlertDialogCancel>{t("preferences.workflowPreview.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={onConfirm} disabled={isConfirming} className={confirmClassName}>
+            <AlertDialogAction onClick={onConfirm} disabled={isConfirming} variant={confirmVariant} className={confirmClassName}>
               {isConfirming && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
               {t("preferences.workflowPreview.saveWithoutPreview")}
             </AlertDialogAction>
@@ -358,7 +360,7 @@ export function WorkflowPreviewDialog({
         </AlertDialogHeader>
 
         {preview?.skipped && (
-          <p className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-500">
+          <p className="rounded-md border border-warning/40 bg-warning/10 p-3 text-sm text-warning">
             {getRuleSkipReason(preview.skipped, t)}
           </p>
         )}
@@ -405,9 +407,9 @@ export function WorkflowPreviewDialog({
                               tracker={torrent.tracker}
                               trackerIcons={trackerIcons}
                             />
-                            <span className="truncate max-w-[100px]" title={torrent.tracker}>
+                            <TruncatedText className="max-w-[100px]" tooltipContent={trackerCustom?.displayName ? torrent.tracker : undefined}>
                               {trackerCustom?.displayName ?? torrent.tracker}
-                            </span>
+                            </TruncatedText>
                           </div>
                         </td>
                         <td className="p-2 max-w-[280px]">
@@ -415,10 +417,9 @@ export function WorkflowPreviewDialog({
                             <TruncatedText className="block flex-1 min-w-0">
                               {torrent.name}
                             </TruncatedText>
-                            {/* Single cross-seed badge with appropriate variant based on expansion type */}
                             {(torrent.isCrossSeed || torrent.isHardlinkCopy) && (
-                              <span className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded ${
-                                torrent.isHardlinkCopy? "bg-violet-500/10 text-violet-600": "bg-blue-500/10 text-blue-600"
+                              <span className={`shrink-0 text-10 px-1.5 py-0.5 rounded ${
+                                torrent.isHardlinkCopy? "bg-chart-2/10": "bg-chart-4/10"
                               }`}>
                                 {torrent.isHardlinkCopy ? t("preferences.workflowPreview.crossSeedHardlinked") : t("preferences.workflowPreview.crossSeedSameFiles")}
                               </span>
@@ -480,6 +481,8 @@ export function WorkflowPreviewDialog({
           </div>
         )}
 
+        {dryRunToggle}
+
         <AlertDialogFooter className="mt-4 sm:justify-between">
           <div>
             {onExport && preview && preview.totalMatches > 0 && (
@@ -501,7 +504,7 @@ export function WorkflowPreviewDialog({
           </div>
           <div className="flex gap-2">
             <AlertDialogCancel>{t("preferences.workflowPreview.cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={onConfirm} disabled={isConfirming} className={confirmClassName}>
+            <AlertDialogAction onClick={onConfirm} disabled={isConfirming} variant={confirmVariant} className={confirmClassName}>
               {isConfirming && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
               {confirmLabel}
             </AlertDialogAction>

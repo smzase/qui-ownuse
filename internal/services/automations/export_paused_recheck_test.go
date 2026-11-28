@@ -4,9 +4,11 @@
 package automations
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,18 +18,15 @@ import (
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/stretchr/testify/require"
 
+	"github.com/autobrr/qui/internal/dbinterface"
 	"github.com/autobrr/qui/internal/fsops"
 	localbackend "github.com/autobrr/qui/internal/fsops/local"
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/services/transfer"
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
-// A torrent added paused, with skip checking off, stays at progress 0 until the
-// target is asked to recheck. Without that recheck, verification times out.
-// After the recheck the target first reports the stale stopped state, then
-// checks, then reports the torrent complete; nothing starts or resumes it.
-// regression: #3015
 func TestExecuteExportToInstance_PausedRecheck(t *testing.T) {
 	result := runExport(t, exportCase{paused: true, recheckStatus: http.StatusOK, afterRecheck: recheckFindsPayload})
 
@@ -41,9 +40,6 @@ func TestExecuteExportToInstance_PausedRecheck(t *testing.T) {
 	require.Equal(t, []string{"stoppedDL", "checkingDL", "stoppedUP"}, result.statesAfterRecheck[:3])
 }
 
-// A failed recheck request fails the export and removes the torrent from the
-// target, keeping its files, so it does not block the next export.
-// regression: #3015
 func TestExecuteExportToInstance_PausedRecheckFailure(t *testing.T) {
 	result := runExport(t, exportCase{paused: true, recheckStatus: http.StatusInternalServerError, afterRecheck: recheckFindsPayload})
 
@@ -51,13 +47,13 @@ func TestExecuteExportToInstance_PausedRecheckFailure(t *testing.T) {
 	require.Equal(t, models.ActivityOutcomeFailed, result.activities[0].Outcome)
 	require.True(t, strings.HasPrefix(result.activities[0].Reason, "Recheck on target failed:"), result.activities[0].Reason)
 	require.Equal(t, []string{"false"}, result.deleteFiles)
+	require.Equal(t, []recordedDelete{{
+		hashes: []string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		actor:  qbittorrent.DeleteActor{Kind: qbittorrent.DeleteActorAutomation, RuleName: "export paused recheck"},
+	}}, result.deletes)
 	require.Zero(t, result.starts.Load())
 }
 
-// When the target has no data for the torrent, the recheck leaves it stopped at
-// progress 0. The recheck alone is not a success: the export fails and the
-// torrent is removed from the target with its files kept.
-// regression: #3015
 func TestExecuteExportToInstance_PausedRecheckPayloadMissing(t *testing.T) {
 	result := runExport(t, exportCase{paused: true, recheckStatus: http.StatusOK, afterRecheck: recheckFindsNoPayload})
 
@@ -69,9 +65,6 @@ func TestExecuteExportToInstance_PausedRecheckPayloadMissing(t *testing.T) {
 	require.Equal(t, []string{"false"}, result.deleteFiles)
 }
 
-// A large torrent can still be checking when verification ends. That counts as
-// success: the torrent stays on the target and nothing deletes it.
-// regression: #3015
 func TestExecuteExportToInstance_PausedRecheckStillChecking(t *testing.T) {
 	result := runExport(t, exportCase{paused: true, recheckStatus: http.StatusOK, afterRecheck: recheckKeepsChecking})
 
@@ -83,8 +76,6 @@ func TestExecuteExportToInstance_PausedRecheckStillChecking(t *testing.T) {
 	require.Empty(t, result.deleteFiles)
 }
 
-// Only a paused add with skip checking off needs the recheck; every other
-// combination exports without asking the target to recheck.
 func TestExecuteExportToInstance_RecheckOnlyWhenPausedAndChecking(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -98,7 +89,8 @@ func TestExecuteExportToInstance_RecheckOnlyWhenPausedAndChecking(t *testing.T) 
 		{"started, checking", false, false, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runExport(t, exportCase{paused: tc.paused, skipChecking: tc.skipChecking, recheckStatus: http.StatusOK, afterRecheck: recheckFindsPayload})
+			result := runExport(t, exportCase{paused: tc.paused, skipChecking: tc.skipChecking, recheckStatus: http.StatusOK,
+				afterRecheck: recheckFindsPayload})
 
 			require.Len(t, result.activities, 1)
 			require.Equal(t, models.ActivityOutcomeSuccess, result.activities[0].Outcome, result.activities[0].Reason)
@@ -108,16 +100,38 @@ func TestExecuteExportToInstance_RecheckOnlyWhenPausedAndChecking(t *testing.T) 
 	}
 }
 
-// recheckOutcome is what the stub target reports once it accepts a recheck.
+func exportOnTransfers(t *testing.T, svc *Service, db dbinterface.Querier) {
+	t.Helper()
+	store, err := transfer.NewStore(t.Context(), db)
+	require.NoError(t, err)
+	transfers := transfer.NewService(t.Context(), transfer.Deps{Store: store, Instances: svc.instanceStore, Sync: svc.syncManager,
+		Config: transfer.Config{ExportPolls: 6, ExportPollInterval: 30 * time.Millisecond}})
+	t.Cleanup(func() { require.NoError(t, transfers.Close(context.Background())) })
+	svc.SetExportRunner(transfers)
+}
+
+type deleteNotes struct {
+	mu      sync.Mutex
+	deletes []recordedDelete
+}
+
+func (n *deleteNotes) NoteDelete(_ int, hashes []string, actor qbittorrent.DeleteActor) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.deletes = append(n.deletes, recordedDelete{hashes: slices.Clone(hashes), actor: actor})
+}
+
+func (n *deleteNotes) recorded() []recordedDelete {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Clone(n.deletes)
+}
+
 type recheckOutcome int
 
 const (
-	// recheckFindsPayload: one stale stoppedDL poll at progress 0, one
-	// checkingDL poll, then stoppedUP at progress 1.
 	recheckFindsPayload recheckOutcome = iota
-	// recheckFindsNoPayload: stoppedDL at progress 0 on every poll.
 	recheckFindsNoPayload
-	// recheckKeepsChecking: checkingDL on every poll.
 	recheckKeepsChecking
 )
 
@@ -134,27 +148,12 @@ type exportResult struct {
 	ignoredRechecks    atomic.Int32
 	starts             atomic.Int32
 	deleteFiles        []string
+	deletes            []recordedDelete
 	statesAfterRecheck []string
 }
 
-// runExport exports one torrent with the given settings to a stub target.
-// The target lists the torrent only from the second poll after the add, and it
-// ignores a recheck for any other hash or one it does not list yet, as qBittorrent does. It
-// reports the torrent complete once listed, except for a paused add with skip
-// checking off, which stays stopped at progress 0 until a recheck is accepted
-// and then follows tc.afterRecheck. Start, resume and force start requests are
-// counted.
 func runExport(t *testing.T, tc exportCase) *exportResult {
 	t.Helper()
-	prevAttempts := exportVerifyMaxAttempts
-	prevInterval := exportVerifyPollInterval
-	exportVerifyMaxAttempts = 6
-	exportVerifyPollInterval = 30 * time.Millisecond
-	t.Cleanup(func() {
-		exportVerifyMaxAttempts = prevAttempts
-		exportVerifyPollInterval = prevInterval
-	})
-
 	const hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	var mu sync.Mutex
 	var added, listed, rechecked bool
@@ -179,8 +178,6 @@ func runExport(t *testing.T, tc exportCase) *exportResult {
 	}))
 	t.Cleanup(source.Close)
 
-	// targetState returns the state and progress the target lists the torrent
-	// with on this poll. The caller holds mu.
 	targetState := func() (string, string) {
 		if !tc.paused || tc.skipChecking {
 			return "stoppedUP", "1"
@@ -188,8 +185,6 @@ func runExport(t *testing.T, tc exportCase) *exportResult {
 		if !rechecked {
 			return "stoppedDL", "0"
 		}
-		// Verification polls right after the recheck and every 30ms; SyncManager's own
-		// post-action sync waits 200ms. So verification is the one that sees the stale poll.
 		poll := postRecheckPolls
 		postRecheckPolls++
 		state, progress := "stoppedDL", "0"
@@ -270,7 +265,11 @@ func runExport(t *testing.T, tc exportCase) *exportResult {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = clientPool.Close() })
 
-	svc := NewService(Config{}, instanceStore, nil, models.NewAutomationActivityStore(db), nil, qbittorrent.NewSyncManager(clientPool, nil), nil, nil, nil, fsops.NewPool(instanceStore, localbackend.NewBackend()))
+	syncManager := qbittorrent.NewSyncManager(clientPool, nil)
+	deletes := &deleteNotes{}
+	syncManager.SetDeleteNoter(deletes)
+	svc := NewService(Config{}, instanceStore, nil, models.NewAutomationActivityStore(db), nil, syncManager, nil, nil, nil, fsops.NewPool(instanceStore, localbackend.NewBackend()))
+	exportOnTransfers(t, svc, db)
 	ch := svc.executeExportToInstance(t.Context(), sourceInstance.ID, []pendingExportToInstance{{
 		hash: hash,
 		torrent: qbt.Torrent{
@@ -290,6 +289,7 @@ func runExport(t *testing.T, tc exportCase) *exportResult {
 	for activity := range ch {
 		result.activities = append(result.activities, activity)
 	}
-	target.Close() // waits for in-flight handlers, so the counters are final
+	target.Close()
+	result.deletes = deletes.recorded()
 	return result
 }

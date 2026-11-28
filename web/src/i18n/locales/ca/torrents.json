@@ -67,6 +67,8 @@
     "externalPrograms": "Programes externs",
     "exportTorrent": "Exporta el torrent",
     "exportTorrents": "Exporta els torrents ({{count}})",
+    "transferToInstance": "Transfereix a una instància…",
+    "shareWithSomeone": "Comparteix amb algú…",
     "copy": "Copia...",
     "copyName": "Copia el nom",
     "copyHash": "Copia el hash",
@@ -265,15 +267,13 @@
     "bottomPriorityBatch": "Prioritat mínima ({{count}})"
   },
   "renameSubmenu": {
-    "rename": "Reanomena",
-    "renameTorrent": "Reanomena el torrent",
-    "renameFile": "Reanomena el fitxer",
-    "renameFolder": "Reanomena la carpeta"
+    "renameTorrent": "Reanomena el torrent"
   },
   "trackersTable": {
     "status": "Estat",
     "tracker": "Tracker",
     "seeds": "Llav.",
+    "peers": "Parells",
     "leeches": "Sang.",
     "downloaded": "Baix.",
     "message": "Missatge",
@@ -376,10 +376,7 @@
     "reorderColumn": "Arrossega per reordenar {{column}}",
     "scrollMode": "Defineix tu mateix l'amplada de la columna Nom i desplaça't lateralment",
     "stretchMode": "Estira la columna Nom fins a omplir la taula",
-    "stretchInactive": "En pausa perquè les columnes visibles ja omplen la taula",
-    "layoutSyncDisabled": "La sincronització de disposició està desactivada. Fes clic per compartir la disposició de columnes d’aquesta instància amb les altres.",
-    "layoutSyncEnabled": "La sincronització de disposició està activada. Les amplades, la visibilitat i l’ordre de les columnes i l’ordenació es comparteixen entre les instàncies.",
-    "syncLayout": "Sincronitza la disposició"
+    "stretchInactive": "En pausa perquè les columnes visibles ja omplen la taula"
   },
   "sort": {
     "label": "Ordena",
@@ -434,14 +431,6 @@
     "renameTorrentSuccess": "S'ha reanomenat el torrent a \"{{name}}\"",
     "renameTorrentFailed": "No s'ha pogut reanomenar el torrent: {{error}}",
     "renameTorrentEmpty": "El nom del torrent no pot ser buit",
-    "renameFileSuccess": "S'ha reanomenat el fitxer a \"{{name}}\"",
-    "renameFileFailed": "No s'ha pogut reanomenar el fitxer: {{error}}",
-    "renameFilePathsRequired": "Calen tant el camí original com el nou del fitxer",
-    "renameFileUnchanged": "El nom del fitxer no ha canviat",
-    "renameFolderSuccess": "S'ha reanomenat la carpeta a \"{{name}}\"",
-    "renameFolderFailed": "No s'ha pogut reanomenar la carpeta: {{error}}",
-    "renameFolderPathsRequired": "Calen tant el camí original com el nou de la carpeta",
-    "renameFolderUnchanged": "El nom de la carpeta no ha canviat",
     "partialTags": {
       "title_one": "S'han actualitzat parcialment les etiquetes d'{{count}} torrent",
       "title_other": "S'han actualitzat parcialment les etiquetes de {{count}} torrents",
@@ -561,7 +550,7 @@
     "torrentCount_other": "{{count}} torrents",
     "torrentsLoaded": "{{loaded}} de {{total}} torrents carregats",
     "scrollForMore": "(desplaça't per veure'n més)",
-    "freeSpace": "Espai lliure",
+    "freeSpace": "Espai lliure (camí predeterminat)",
     "switchToBits": "Canvia a bits per segon (bps)",
     "switchToBytes": "Canvia a bytes per segon (B/s)",
     "altSpeedOn": "Límits de velocitat alternatius: activats",
@@ -667,6 +656,9 @@
     "trackerDown": "Tracker caigut",
     "unregistered": "No registrat",
     "trackerError": "Error del tracker",
+    "helperTransfer": "Ajudant de transferència",
+    "helperShare": "Ajudant de compartició",
+    "helperHint": "qui ha afegit aquest torrent per a una transferència o una compartició. Els seus fitxers pertanyen a un altre torrent.",
     "now": "ara",
     "yes": "Sí",
     "no": "No"
@@ -684,21 +676,14 @@
     "incognito": "Incògnit",
     "add": "Afegeix",
     "tasks": "Tasques",
-    "done": "Fet",
     "actionsForCount": "Accions per a {{count}} torrent(s)",
     "actionsForAll": "Accions per als {{count}} torrent(s)",
     "selection": {
       "selectedCount": "{{count}} seleccionats",
       "allSelectedCount": "Tots {{count}} seleccionats"
     },
-    "searchModal": {
-      "title": "Cerca torrents",
-      "description": "Cerca per nom, categoria o etiquetes. Admet patrons glob com ara *.mkv o *1080p*.",
-      "placeholder": "Cerca torrents...",
-      "globExamples": "*.mkv, *1080p*, *S[0-9][0-9]E[0-9][0-9]*",
-      "autoSearches": "Cerca automàticament mentre escrius"
-    },
-    "ratio": "Ràtio:"
+    "ratio": "Ràtio:",
+    "added": "Afegit {{time}}"
   },
   "crossSeedTable": {
     "name": "Nom",
@@ -1412,38 +1397,18 @@
   "crossSeedDialog": {
     "title": "Cerca cross-seed",
     "torrentLabel": "Torrent",
-    "category": "Categoria: {{category}}",
-    "size": "Mida: {{size}}",
-    "servedFromCache": "Servit des de la memòria cau",
-    "freshSearch": "Cerca nova",
-    "cached": "A la memòria cau {{time}}",
-    "expires": "Caduca {{time}}",
-    "refreshFromIndexers": "Actualitza des dels indexadors",
     "partialResults": "Resultats parcials: hi ha indexadors que no han respost",
     "arrLookupFailed": "Ha fallat la cerca d'ID de metadades: s'ha cercat només pel títol i els resultats poden ser incomplets",
     "arrNoIds": "No s'ha trobat cap ID de metadades d'aquesta release: s'ha cercat només pel títol",
-    "gazelleTimedOut": "RED/OPS no ha respost a temps",
     "torznabFailed": "La cerca de Torznab ha fallat: només es mostren resultats de RED/OPS",
-    "searchScope": "Abast de la cerca",
     "noIndexers": "No hi ha cap indexador de Torznab disponible",
     "noIndexersHelp": "Afegeix o activa indexadors de Torznab a Configuració per cercar cross-seed.",
-    "gazelleOnlySearch": "La cerca consulta només els llocs RED/OPS que tenen una clau d'API.",
-    "capabilityNote": "Nota sobre les capacitats",
-    "capabilityDescription": "Aquests indexadors no tenen les capacitats o categories necessàries per a aquest torrent i el servidor els ometrà:",
-    "smartFilteringActive": "Filtratge intel·ligent actiu",
-    "indexersFiltered_one": "{{count}} indexador filtrat",
-    "indexersFiltered_other": "{{count}} indexadors filtrats",
-    "excludedDescription": "Ja sembres aquesta release des d'aquests trackers, així que queden exclosos de la cerca.",
     "searchingIndexers": "S'està cercant als indexadors…",
     "noMatchesFound": "No s'ha trobat cap coincidència a la teva cerca.",
-    "selectReleasesToAdd": "Selecciona les releases que vols afegir",
     "selectAll": "Selecciona-ho tot",
-    "clear": "Neteja",
     "tagAddedTorrents": "Etiqueta els torrents afegits",
     "startPaused": "Inicia'ls aturats",
-    "latestAddAttempt": "Últim intent d'addició",
     "close": "Tanca",
-    "addSelected": "Afegeix els seleccionats",
     "adding": "S'estan afegint…",
     "retry": "Torna-ho a provar",
     "seeders": "{{count}} llavors",
@@ -1455,38 +1420,47 @@
     "addedToBlocklist": "S'ha afegit a la llista de bloqueig",
     "missingInstance": "Falta la instància per a la llista de bloqueig",
     "trace": {
-      "title": "Desglossament de la cerca",
-      "summaryBadge": "{{total}} candidats, {{matches}} coincidències",
-      "summary": "S'han retornat {{total}} candidats. Rebutjats: {{release}} per release no coincident, {{size}} per mida no coincident, {{late}} pel filtre de contingut, {{duplicates}} duplicats. En queden {{matches}} de coincidents.",
-      "indexersHeading": "Indexadors",
+      "title": "Detalls de la cerca",
       "status": {
-        "searched": "cercat",
         "notCovered": "incomplet",
-        "error": "error",
-        "excluded": "exclòs"
+        "error": "error"
       },
-      "candidateCount": "{{count}} candidats",
       "rejectionsHeading": "Candidats rebutjats",
       "reasonCount": "{{reason}} · {{count}}",
       "moreCandidates": "+{{count}} més amb aquest motiu",
       "copyReport": "Copia l'informe",
       "copied": "S'ha copiat l'informe al porta-retalls",
-      "copyFailed": "No s'ha pogut copiar l'informe"
+      "copyFailed": "No s'ha pogut copiar l'informe",
+      "rejectedCount_one": "{{count}} candidat rebutjat",
+      "rejectedCount_other": "{{count}} candidats rebutjats",
+      "stats": {
+        "returned": "Candidats de Torznab",
+        "release": "Llançament diferent",
+        "size": "Mida diferent",
+        "late": "Filtre de contingut",
+        "duplicates": "Duplicats",
+        "matches": "Coincidències de Torznab"
+      }
     },
     "scope": {
-      "allIndexers": "Tots els indexadors",
-      "selectCustom": "Selecció personalitzada",
-      "selectedCount": "{{count}} seleccionats",
-      "selectIndexers": "Selecciona els indexadors",
-      "availableIndexers": "Indexadors disponibles",
-      "selectAllIndexers": "Selecciona'ls tots",
-      "clearSelection": "Neteja la selecció",
       "search": "Cerca",
       "searching": "S'està cercant",
-      "noneSelected": "Cap de seleccionat",
-      "enabledIndexers": "{{count}} {{suffix}} activats",
-      "selectedOfTotal": "{{selected}} de {{total}} seleccionats",
-      "indexersForSearch": "{{count}} {{suffix}} per a la cerca"
+      "alreadySeeded": "no consultat: ja el comparteixes allà",
+      "heading": "Indexadors",
+      "searchCount_one": "Cerca a {{count}} indexador",
+      "searchCount_other": "Cerca a {{count}} indexadors",
+      "unsupported_one": "{{count}} indexador més no admet aquest tipus de contingut",
+      "unsupported_other": "{{count}} indexadors més no admeten aquest tipus de contingut",
+      "matchCount_one": "{{count}} coincidència",
+      "matchCount_other": "{{count}} coincidències",
+      "selectNone": "No en seleccionis cap",
+      "checking": "S'està comprovant quins indexadors s'ajusten a aquest torrent…",
+      "nothingLeft": "No queda cap indexador on cercar aquest torrent.",
+      "selectAll": "Selecciona-ho tot",
+      "change": "Canvia",
+      "searchAgain": "Torna a cercar",
+      "done": "Fet",
+      "nonePicked": "Cap indexador seleccionat"
     },
     "status": {
       "added": "Afegit",
@@ -1507,15 +1481,41 @@
       "belowThreshold": "Omès: per sota del llindar"
     },
     "rateLimitHelp": {
-      "why": "Per què passa això:",
-      "whyDescription": "Els trackers limiten la freqüència de peticions per evitar abusos i expulsions.",
-      "whatYouCanDo": "Què pots fer:",
-      "wait": "Espera 30-60 minuts abans de tornar-ho a provar",
-      "fewerIndexers": "Prova de cercar amb menys indexadors seleccionats",
-      "useRss": "Fes servir l'automatització d'RSS per al cross-seeding continu",
-      "checkIndexers": "Mira la pàgina d'indexadors per veure quins tenen límit de freqüència"
+      "wait": "Espera 30-60 minuts abans de tornar-ho a provar"
     },
-    "routedTo": "Els cross-seed van a la instància de cross-seed {{instance}}."
+    "routedTo": "Els cross-seed van a la instància de cross-seed {{instance}}.",
+    "gazelle": {
+      "willAsk": "es consultarà",
+      "willAskRejected": "es consultarà: l'última vegada el lloc va rebutjar la clau API",
+      "match": "coincidència",
+      "noMatch": "cap coincidència",
+      "openSettings": "Obre la configuració",
+      "noApiKeys": "RED/OPS està activat, però no hi ha cap clau API configurada",
+      "notAsked": {
+        "cooldown": "no consultat: cercat fa poc",
+        "notSelected": "no consultat: no seleccionat",
+        "sourceSite": "no consultat: el torrent ve de {{site}}",
+        "alreadySeeded": "no consultat: ja el comparteixes allà",
+        "notMusic": "no consultat: no és música",
+        "other": "no consultat"
+      },
+      "failed": {
+        "keyRejected": "error: el lloc ha rebutjat la clau API",
+        "timedOut": "error: temps esgotat",
+        "other": "error: {{detail}}"
+      }
+    },
+    "cachedAgo": "Resultats en memòria cau · {{time}}",
+    "refresh": "Actualitza",
+    "tag": "Etiqueta",
+    "selectedOfTotal": "{{selected}} de {{total}} seleccionats",
+    "resultsSelectedOfTotal": "{{selected}} de {{total}} coincidències seleccionades",
+    "addCount_one": "Afegeix {{count}} torrent",
+    "addCount_other": "Afegeix {{count}} torrents",
+    "openOnIndexer": "Obre a {{indexer}}",
+    "problem": "{{name}}: {{status}}",
+    "problemDetail": "{{name}}: {{status}} ({{detail}})",
+    "add": "Afegeix"
   },
   "manualCrossSeed": {
     "title": "Coincidència manual de cross-seed",
@@ -1560,7 +1560,7 @@
       "dropped": "S'ha afegit el pack. Destinacions descartades: {{names}}",
       "rejected": "{{name}}: {{reason}}",
       "reasons": {
-        "no_filesystem_access": "Aquesta instància necessita accés al sistema de fitxers local per muntar un pack.",
+        "no_filesystem_access": "Aquesta instància necessita accés d'escriptura al sistema de fitxers per muntar un pack. Activa «Accés al sistema de fitxers local» o configura l'accés SSH a la configuració de la instància.",
         "no_link_mode": "Activa el mode hardlink o reflink en aquesta instància per seleccionar diverses destinacions.",
         "no_base_directory": "Configura un directori base d'enllaços en aquesta instància.",
         "no_episode_files": "No s'ha trobat cap fitxer d'episodi reproduïble en aquest pack.",
@@ -1589,10 +1589,6 @@
     "description": "Afegeix un fitxer torrent o un enllaç magnet per començar a baixar",
     "file": "Fitxer",
     "url": "URL",
-    "tabs": {
-      "basic": "Bàsic",
-      "advanced": "Avançat"
-    },
     "validation": {
       "selectTorrentFile": "Selecciona com a mínim un fitxer torrent",
       "enterUrl": "Introdueix com a mínim un URL o enllaç magnet"
@@ -1604,7 +1600,10 @@
       "existingTorrents": "Torrents existents: {{names}}",
       "highlightedBelow": "Les seleccions duplicades estan destacades a sota.",
       "remove": "Suprimeix els duplicats",
-      "matchesExisting": "Coincideix amb els existents: {{names}}"
+      "matchesExisting": "Coincideix amb els existents: {{names}}",
+      "existingTorrent": "Torrent existent",
+      "more_one": "(+{{count}} més)",
+      "more_other": "(+{{count}} més)"
     },
     "fileInput": {
       "label": "Fitxers torrent",
@@ -1615,10 +1614,9 @@
       "selectedFiles_other": "{{count}} fitxers seleccionats",
       "duplicateFiles_one": "{{count}} fitxer duplicat",
       "duplicateFiles_other": "{{count}} fitxers duplicats",
-      "showFiles": "Mostra els fitxers",
-      "hideFiles": "Amaga els fitxers",
-      "moreFiles": "... i {{count}} més",
-      "removeFile": "Suprimeix el fitxer"
+      "removeFile": "Suprimeix el fitxer",
+      "addMore": "Afegeix més fitxers",
+      "choose": "Tria fitxers torrent"
     },
     "urlInput": {
       "label": "URL / enllaços magnet",
@@ -1629,31 +1627,22 @@
       "skipHashCheck": "Omet la comprovació del hash",
       "category": "Categoria",
       "searchCategories": "Cerca categories...",
-      "availableCategories": "Categories disponibles (fes clic per seleccionar-ne una)",
-      "availableCategoriesFiltered": "Categories disponibles (fes clic per seleccionar-ne una) - filtre: \"{{query}}\"",
       "noCategoriesMatch": "Cap categoria coincideix amb \"{{query}}\"",
       "tags": "Etiquetes",
       "tagsPlaceholder": "Crea una etiqueta nova o cerca entre les disponibles...",
-      "clearAll": "Neteja-ho tot",
-      "availableTags": "Etiquetes disponibles (fes clic per seleccionar-les o desseleccionar-les)",
-      "availableTagsFiltered": "Etiquetes disponibles (fes clic per seleccionar-les o desseleccionar-les) - filtre: \"{{query}}\"",
       "newTag": "(nova)",
-      "noTagsMatch": "Cap etiqueta coincideix amb \"{{query}}\"",
       "autoTmm": "Gestió automàtica dels torrents",
       "savePath": "Camí de desada",
+      "freeSpaceAtDestination": "Espai lliure a la destinació: {{value}}",
       "savePathPlaceholder": "Deixa-ho buit per al predeterminat",
-      "manualSavePath": "Camí de desada manual (TMM desactivat)",
       "useTemporaryPath": "Fes servir un camí temporal",
       "useTemporaryPathDescription": "Baixa a un camí temporal abans de moure el contingut al camí de desada",
       "tempPath": "Camí de baixada temporal",
       "tempPathPlaceholder": "Deixa-ho buit per al predeterminat",
-      "tempPathDescription": "Els torrents es baixaran aquí abans de moure'ls al camí de desada",
-      "autoTmmSavePathDescription": "La gestió automàtica dels torrents està activada. El camí de desada es determinarà segons la configuració de la categoria.",
-      "advancedOptions": "Opcions avançades",
       "sequentialDownload": "Baixada seqüencial",
-      "sequentialDownloadDescription": "(va bé per als fitxers multimèdia)",
+      "sequentialDownloadDescription": "Va bé per als fitxers multimèdia",
       "firstLastPiecePriority": "Prioritat de la primera i l'última peça",
-      "firstLastPiecePriorityDescription": "(comença la reproducció abans)",
+      "firstLastPiecePriorityDescription": "Comença la reproducció abans",
       "downloadLimit": "Límit de baixada (KB/s)",
       "uploadLimit": "Límit de pujada (KB/s)",
       "unlimitedPlaceholder": "0 = il·limitat",
@@ -1669,12 +1658,36 @@
       "renamePlaceholder": "Deixa-ho buit per fer servir el nom original",
       "autoAppliedTitle": "Aplicat automàticament:",
       "autoAddTrackers": "• Addició automàtica de trackers",
-      "fileExclusions": "• Exclusions de fitxers: {{value}}"
+      "fileExclusions": "• Exclusions de fitxers: {{value}}",
+      "noCategory": "Sense categoria",
+      "removeTag": "Elimina l’etiqueta {{tag}}",
+      "addTags": "Afegeix etiquetes",
+      "createTag": "Crea l’etiqueta \"{{tag}}\"",
+      "noTagsYet": "Encara no hi ha etiquetes. Escriu un nom per crear-ne una.",
+      "done": "Fet",
+      "moreOptions": "Més opcions",
+      "moreOptionsHint": "Camí, disposició, ordre de baixada, límits",
+      "saveLocation": "Ubicació",
+      "downloadBehavior": "Ordre de baixada",
+      "limits": "Límits",
+      "changedCount_one": "{{count}} canviada",
+      "changedCount_other": "{{count}} canviades",
+      "clearAll": "Neteja-ho tot",
+      "tagsWithCount": "Etiquetes ({{n}})",
+      "categorySavePath": "Es desa a {{path}}",
+      "autoTmmStatus": "El camí ve de la categoria",
+      "addTypedTags": "Afegeix etiquetes: {{tags}}",
+      "selectedState": "Seleccionat",
+      "moreTags_one": "+{{count}} més",
+      "moreTags_other": "+{{count}} més"
     },
     "footer": {
       "adding": "S'està afegint...",
+      "addingBatch": "S'està afegint el lot {{current}} de {{total}}...",
       "add": "Afegeix el torrent",
-      "cancel": "Cancel·la"
+      "cancel": "Cancel·la",
+      "addCount_one": "Afegeix {{count}} torrent",
+      "addCount_other": "Afegeix {{count}} torrents"
     },
     "toast": {
       "verifyInput": "Comprova el fitxer torrent o l'URL i torna-ho a provar.",
@@ -1683,8 +1696,169 @@
       "addedMany": "S'han afegit {{count}} torrents correctament",
       "failedMany": "No s'han pogut afegir {{count}} torrent(s)",
       "partialSuccess": "Se n'han afegit {{added}} i {{failed}} han fallat",
+      "batchFailed": "S'han afegit {{added}} de {{total}} torrents",
+      "batchFailedDescription": "El lot {{batch}} de {{batches}} ha fallat: {{error}}. La resta queden a la llista per tornar-los a afegir.",
       "rejectedOne": "S'ha rebutjat 1 fitxer (no és un fitxer .torrent)",
       "rejectedMany": "S'han rebutjat {{count}} fitxers (no són fitxers .torrent)"
+    }
+  },
+  "copyGroups": {
+    "copies_one": "{{count}} còpia més de {{name}}",
+    "copies_other": "{{count}} còpies més de {{name}}",
+    "labelWithProblem": "{{label}}. {{problem}}",
+    "hiddenProblem": {
+      "missingFiles": "A una còpia amagada li falten fitxers",
+      "error": "Una còpia amagada té un error",
+      "unregistered": "Una còpia amagada no està registrada",
+      "trackerError": "Una còpia amagada té un error del tracker",
+      "trackerDown": "El tracker d'una còpia amagada ha caigut"
+    },
+    "badge": "+{{hidden}}",
+    "badgeTicked_one": "+{{hidden}} · {{count}} seleccionada",
+    "badgeTicked_other": "+{{hidden}} · {{count}} seleccionades",
+    "hiddenTicked_one": "{{count}} còpia amagada està seleccionada",
+    "hiddenTicked_other": "{{count}} còpies amagades estan seleccionades",
+    "labelWithTicks": "{{label}}. {{ticks}}",
+    "groupCopies": "Agrupa les còpies",
+    "ungroupCopies": "Desagrupa les còpies",
+    "grouping": "S'està agrupant…"
+  },
+  "featureNotice": {
+    "groupCopies": {
+      "title": "Agrupa els teus cross-seeds",
+      "description": "Mostra les còpies d'un torrent en una sola fila.",
+      "action": "Prova-ho"
+    },
+    "displayProfiles": {
+      "title": "Perfils de visualització",
+      "description": "Dona a cada pantalla les seves pròpies columnes, densitat de files i barres laterals. Tria aquí el perfil d’aquest navegador.",
+      "action": "Crea un perfil"
+    }
+  },
+  "displayProfiles": {
+    "chipAriaLabel": "Perfil de visualització: {{name}}",
+    "menuLabel": "Perfil de visualització",
+    "defaultName": "Predeterminat",
+    "manage": "Gestiona els perfils…",
+    "sheetDescription": "Cada navegador tria el seu propi perfil.",
+    "settings": {
+      "title": "Perfils de visualització",
+      "holds": "Conté: columnes · densitat de files · barres laterals · seccions de filtres · arbres de categories · filtres buits",
+      "holdsHelp": "Un perfil conté l’aspecte de la llista de torrents: quines columnes es mostren, el seu ordre i amplada, l’estirament de la columna Nom, la densitat de files, les barres laterals i les seccions de filtres obertes, els arbres de categories plegats i si es mostren els filtres buits. També conté quines files d’instàncies del Tauler estan obertes. Cada navegador fa servir un perfil, i només aquest navegador recorda l’elecció. Un navegador que no n’ha triat mai cap, i una finestra privada, fan servir Default. Tots els perfils comparteixen la resta de la configuració.",
+      "thisBrowser": "Aquest navegador",
+      "use": "Fes-lo servir en aquest navegador",
+      "makeProfile": "Crea un perfil per a un portàtil o un telèfon",
+      "themesSync": "Els temes se sincronitzen pel seu compte: <sync>Sincronització del tema</sync>",
+      "renameAriaLabel": "Canvia el nom de {{name}}",
+      "saveName": "Desa el nom",
+      "cancelRename": "Cancel·la el canvi de nom",
+      "editAriaLabel": "Edita {{name}}",
+      "editTitle": "Edita el perfil",
+      "delete": "Suprimeix…",
+      "deleteTitle": "Vols suprimir {{name}}?",
+      "deleteDescription": "Els altres navegadors que el fan servir passen a {{defaultName}}.",
+      "deleteConfirm": "Suprimeix",
+      "look": "{{density}} · {{filterSidebar}}",
+      "densities": {
+        "table": "Files de taula",
+        "dense": "Files denses",
+        "stacked": "Targetes apilades"
+      },
+      "filterSidebarOpen": "barra de filtres oberta",
+      "filterSidebarClosed": "barra de filtres tancada"
+    },
+    "nameErrors": {
+      "empty": "Introdueix un nom.",
+      "tooLong": "Fes servir {{max}} caràcters o menys.",
+      "duplicate": "Un altre perfil ja té aquest nom."
+    },
+    "ownSortAndFilters": {
+      "label": "Ordre i filtres propis",
+      "help": "<lead>Quan això està activat, aquest perfil té els seus propis:</lead><list><item>ordre de la llista de torrents</item><item>filtres de columna i filtres de la barra lateral</item><item>instàncies que mostra la vista Unificada</item><item>Agrupa les còpies, activat o desactivat</item><item>última pestanya oberta del panell de detalls</item><item>instància que mostren les pàgines de còpies de seguretat i RSS</item></list><note>Un canvi en aquests valors en aquest perfil no arriba a altres perfils. Quan això està desactivat, aquest perfil els comparteix amb tots els altres perfils que no tenen els seus propis. Desactivar-ho elimina els valors propis d'aquest perfil.</note>",
+      "offWarning": "Desactivar això elimina l'ordre i els filtres propis de {{name}}.",
+      "defaultShares": "Sempre comparteix l'ordre i els filtres",
+      "defaultSharesHelp": "Default sempre comparteix l'ordre, els filtres i les altres opcions de vista amb tots els perfils que no tenen els seus propis. Per tenir els teus propis, crea un altre perfil i activa Ordre i filtres propis."
+    },
+    "deletedToast": "S'ha suprimit el perfil {{name}}. Aquest navegador ara fa servir {{defaultName}}.",
+    "newProfile": "Perfil nou a partir d’aquesta configuració…",
+    "newDialog": {
+      "title": "Perfil nou",
+      "copies": "Copia <profile>{{name}}</profile>: columnes, densitat, barres laterals i filtres. Després aquest navegador l’utilitza.",
+      "name": "Nom",
+      "namePlaceholder": "Per exemple, Portàtil",
+      "nameCount": "{{length}}/{{max}}",
+      "cancel": "Cancel·la",
+      "create": "Crea"
+    },
+    "iconPicker": {
+      "trigger": "Icona: {{icon}}. Canvia la icona i el color",
+      "letter": "Primera lletra del nom",
+      "color": "Color"
+    },
+    "iconGroups": {
+      "devices": "Dispositius",
+      "places": "Llocs",
+      "use": "Ús",
+      "mood": "Estat d’ànim"
+    },
+    "icons": {
+      "appWindow": "Finestra d’aplicació",
+      "monitor": "Monitor",
+      "laptop": "Portàtil",
+      "tablet": "Tauleta",
+      "smartphone": "Telèfon intel·ligent",
+      "tv": "TV",
+      "server": "Servidor",
+      "gamepad": "Comandament",
+      "house": "Casa",
+      "briefcase": "Maletí",
+      "building": "Edifici",
+      "sofa": "Sofà",
+      "bed": "Llit",
+      "coffee": "Cafè",
+      "plane": "Avió",
+      "train": "Tren",
+      "rows": "Files",
+      "table": "Taula",
+      "list": "Llista",
+      "eye": "Ull",
+      "gauge": "Indicador",
+      "zap": "Llamp",
+      "download": "Baixada",
+      "upload": "Pujada",
+      "sprout": "Brot",
+      "bookmark": "Marcador",
+      "moon": "Lluna",
+      "sun": "Sol",
+      "star": "Estrella",
+      "heart": "Cor",
+      "flame": "Flama",
+      "rocket": "Coet"
+    },
+    "colors": {
+      "none": "Cap (color del text)",
+      "sky": "Cel",
+      "emerald": "Maragda",
+      "amber": "Ambre",
+      "rose": "Rosa",
+      "violet": "Violeta",
+      "orange": "Taronja",
+      "teal": "Verd blavós",
+      "pink": "Rosa intens"
+    },
+    "columns": {
+      "headingEveryInstance": "Columnes de {{profile}} · cada instància",
+      "headingOneInstance": "Columnes de {{profile}} · només {{instance}}",
+      "unifiedView": "Vista unificada",
+      "thisInstance": "aquesta instància"
+    },
+    "sameColumns": {
+      "label": "Les mateixes columnes a cada instància",
+      "menuHelp": "L’ordenació i els filtres de columna es mantenen per instància.",
+      "helpOn": "Una sola configuració de columnes per a {{instances}}.",
+      "helpOff": "Cada instància manté la seva. Si ho actives, cada instància rep les columnes de {{instance}}.",
+      "helpOffNoInstance": "Cada instància manté la seva.",
+      "unifiedViewInList": "la vista unificada"
     }
   },
   "bulkAddTorrent": "Afegeix torrents en bloc",

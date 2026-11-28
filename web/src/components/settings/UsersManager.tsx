@@ -4,26 +4,10 @@
  */
 
 import { ShareInstancesDialog } from "@/components/instances/ShareInstancesDialog"
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle
-} from "@/components/ui/alert-dialog"
+import { ConfirmDialog } from "@/components/kit/ConfirmDialog"
+import { Editor } from "@/components/kit/Editor"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
@@ -35,6 +19,8 @@ import { ShieldCheck, Share2, Trash2, UserPlus } from "lucide-react"
 import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
+
+const parseUserRole = (value: string): ManagedUser["role"] => value === "admin" ? "admin" : "user"
 
 const permissionKeys: { value: UserPermission; label: string }[] = [
   { value: "manage_global_settings", label: "users.permissions.manageGlobalSettings" },
@@ -74,15 +60,17 @@ function PermissionChecklist({
       {permissionKeys.map((permission) => {
         const id = `permission-${permission.value}`
         return (
-          <Label key={permission.value} htmlFor={id} className="flex items-center gap-2 text-sm font-normal">
+          <div key={permission.value} className="flex items-center gap-2">
             <Checkbox
               id={id}
               checked={selectedPermissions.has(permission.value)}
               disabled={disabled}
               onCheckedChange={(checked) => toggle(permission.value, checked === true)}
             />
-            {t(permission.label)}
-          </Label>
+            <Label htmlFor={id} className="cursor-pointer">
+              {t(permission.label)}
+            </Label>
+          </div>
         )
       })}
     </div>
@@ -182,7 +170,7 @@ export function UsersManager() {
             <div className="flex items-center gap-2">
               <Select
                 value={account.role}
-                onValueChange={(value) => role.mutate({ id: account.id, value: value as ManagedUser["role"] })}
+                onValueChange={(value) => role.mutate({ id: account.id, value: parseUserRole(value) })}
               >
                 <SelectTrigger className="w-32">
                   <SelectValue />
@@ -217,102 +205,73 @@ export function UsersManager() {
         ))}
       </div>
 
-      <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
-        <DialogContent className="sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>{t("users.createTitle")}</DialogTitle>
-            <DialogDescription>{t("users.createDescription")}</DialogDescription>
-          </DialogHeader>
-          <form
-            className="space-y-4"
-            onSubmit={(event) => {
-              event.preventDefault()
-              create.mutate()
-            }}
-          >
-            <div className="space-y-2">
-              <Label htmlFor="new-user-name">{t("users.username")}</Label>
-              <Input id="new-user-name" value={username} onChange={(event) => setUsername(event.target.value)} required />
-            </div>
-            <div className="space-y-2">
-              <Label htmlFor="new-user-password">{t("users.password")}</Label>
-              <Input id="new-user-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} required />
-            </div>
-            <div className="space-y-2">
-              <Label>{t("users.role")}</Label>
-              <Select value={newRole} onValueChange={(value) => setNewRole(value as ManagedUser["role"])}>
-                <SelectTrigger><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="admin">{t("users.admin")}</SelectItem>
-                  <SelectItem value="user">{t("users.user")}</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="space-y-2">
-              <Label>{t("users.permissions.button")}</Label>
-              <PermissionChecklist selected={newPermissions} onChange={setNewPermissions} disabled={newRole === "admin"} />
-            </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setCreateDialogOpen(false)}>
-                {t("users.deleteCancel")}
-              </Button>
-              <Button type="submit" disabled={create.isPending || !username || !password}>
-                {t("users.create")}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
+      <Editor
+        open={createDialogOpen}
+        onOpenChange={setCreateDialogOpen}
+        title={t("users.createTitle")}
+        description={t("users.createDescription")}
+        submitLabel={t("users.create")}
+        onSubmit={() => create.mutate()}
+        pending={create.isPending}
+        submitDisabled={!username || !password}
+      >
+        <div className="space-y-4">
+          <div className="space-y-2">
+            <Label htmlFor="new-user-name">{t("users.username")}</Label>
+            <Input id="new-user-name" value={username} onChange={(event) => setUsername(event.target.value)} required />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="new-user-password">{t("users.password")}</Label>
+            <Input id="new-user-password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} required />
+          </div>
+          <div className="space-y-2">
+            <Label>{t("users.role")}</Label>
+            <Select value={newRole} onValueChange={(value) => setNewRole(parseUserRole(value))}>
+              <SelectTrigger><SelectValue /></SelectTrigger>
+              <SelectContent>
+                <SelectItem value="admin">{t("users.admin")}</SelectItem>
+                <SelectItem value="user">{t("users.user")}</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="space-y-2">
+            <Label>{t("users.permissions.button")}</Label>
+            <PermissionChecklist selected={newPermissions} onChange={setNewPermissions} disabled={newRole === "admin"} />
+          </div>
+        </div>
+      </Editor>
 
-      <Dialog open={permissionsUser !== null} onOpenChange={(open) => !open && setPermissionsUser(null)}>
-        <DialogContent className="sm:max-w-xl">
-          <DialogHeader>
-            <DialogTitle>{t("users.permissions.title")}</DialogTitle>
-            <DialogDescription>{t("users.permissions.description", { username: permissionsUser?.username ?? "" })}</DialogDescription>
-          </DialogHeader>
-          <PermissionChecklist selected={editedPermissions} onChange={setEditedPermissions} disabled={permissions.isPending} />
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setPermissionsUser(null)}>
-              {t("users.deleteCancel")}
-            </Button>
-            <Button
-              type="button"
-              disabled={permissions.isPending || !permissionsUser}
-              onClick={() => permissionsUser && permissions.mutate({ id: permissionsUser.id, values: editedPermissions })}
-            >
-              {t("users.permissions.save")}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <Editor
+        open={permissionsUser !== null}
+        onOpenChange={(open) => !open && setPermissionsUser(null)}
+        title={t("users.permissions.title")}
+        description={t("users.permissions.description", { username: permissionsUser?.username ?? "" })}
+        submitLabel={t("users.permissions.save")}
+        onSubmit={() => {
+          if (permissionsUser) {
+            permissions.mutate({ id: permissionsUser.id, values: editedPermissions })
+          }
+        }}
+        pending={permissions.isPending}
+        submitDisabled={!permissionsUser}
+      >
+        <PermissionChecklist selected={editedPermissions} onChange={setEditedPermissions} disabled={permissions.isPending} />
+      </Editor>
 
       <ShareInstancesDialog open={sharingDialogOpen} onOpenChange={setSharingDialogOpen} />
 
-      <AlertDialog open={userToDelete !== null} onOpenChange={(open) => !open && setUserToDelete(null)}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>{t("users.deleteTitle")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("users.deleteDescription", { username: userToDelete?.username ?? "" })}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel disabled={remove.isPending}>{t("users.deleteCancel")}</AlertDialogCancel>
-            <AlertDialogAction
-              onClick={(event) => {
-                event.preventDefault()
-                if (userToDelete) {
-                  remove.mutate(userToDelete.id)
-                }
-              }}
-              disabled={remove.isPending}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
-            >
-              {t("users.delete")}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <ConfirmDialog
+        open={userToDelete !== null}
+        onOpenChange={(open) => !open && setUserToDelete(null)}
+        title={t("users.deleteTitle")}
+        description={t("users.deleteDescription", { username: userToDelete?.username ?? "" })}
+        confirmLabel={t("users.delete")}
+        onConfirm={async () => {
+          if (userToDelete) {
+            await remove.mutateAsync(userToDelete.id)
+          }
+        }}
+      />
     </div>
   )
 }

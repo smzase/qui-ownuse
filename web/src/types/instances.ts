@@ -3,8 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import type { SitePick } from "./crossseed"
+
 export type InstanceClientType = "qbittorrent" | "transmission"
-// How qui reaches an instance's torrent data. Remote is SSH with a confirmed host key.
 export type FilesystemMode = "none" | "local" | "remote"
 
 export interface Instance {
@@ -19,20 +20,55 @@ export interface Instance {
   hasLocalFilesystemAccess: boolean
   capabilities: FilesystemCapabilities
   filesystemMode: FilesystemMode
-  // Hardlink mode settings (per-instance)
+  sshHost?: string
+  sshPort?: number
+  sshUsername?: string
+  sshHostKeyPinned?: boolean
+  sshTier?: SSHTier
+  sshHardlink?: boolean
   useHardlinks: boolean
   hardlinkBaseDir: string
   hardlinkDirPreset: "flat" | "by-tracker" | "by-instance"
-  // Reflink mode (copy-on-write) - mutually exclusive with hardlink mode
   useReflinks: boolean
-  // Fallback to regular mode when reflink/hardlink fails
   fallbackToRegularMode: boolean
   sortOrder: number
   isActive: boolean
   reannounceSettings: InstanceReannounceSettings
+  publicPeerAddress?: string
+  resolvedPublicPeerAddress?: string
 }
 
-// What qui can do with an instance's files, from models.FilesystemCapabilitiesOf.
+export type SSHTier = "sftp" | "exec"
+
+export interface SSHCredentials {
+  host: string
+  port: number
+  username: string
+  privateKey: string
+}
+
+export type SSHTestStatus = "unpinned" | "pinned" | "mismatch" | "pin_unreadable" | "error"
+
+export interface SSHTestResponse {
+  status: SSHTestStatus
+  hostKey?: string
+  fingerprint?: string
+  keyType?: string
+  pinnedFingerprint?: string
+  pinnedKeyType?: string
+  capabilities?: SSHProbe
+  error?: string
+}
+
+export interface SSHProbe {
+  sftp: boolean
+  statvfs: boolean
+  hardlink: boolean
+  limits: boolean
+  exec: boolean
+  gnuUserland: boolean
+}
+
 export interface FilesystemCapabilities {
   read: boolean
   identity: boolean
@@ -52,15 +88,13 @@ export interface InstanceFormData {
   basicPassword?: string
   tlsSkipVerify: boolean
   hasLocalFilesystemAccess: boolean
-  // Hardlink mode settings (per-instance)
   useHardlinks?: boolean
   hardlinkBaseDir?: string
   hardlinkDirPreset?: "flat" | "by-tracker" | "by-instance"
-  // Reflink mode (copy-on-write) - mutually exclusive with hardlink mode
   useReflinks?: boolean
-  // Fallback to regular mode when reflink/hardlink fails
   fallbackToRegularMode?: boolean
   reannounceSettings: InstanceReannounceSettings
+  publicPeerAddress?: string
 }
 
 export interface InstanceReannounceSettings {
@@ -79,7 +113,6 @@ export interface InstanceReannounceSettings {
   trackers: string[]
 }
 
-// Reannounce settings constraints - shared across components
 export const REANNOUNCE_CONSTRAINTS = {
   MIN_INITIAL_WAIT: 5,
   MIN_INTERVAL: 5,
@@ -89,21 +122,17 @@ export const REANNOUNCE_CONSTRAINTS = {
   DEFAULT_MAX_RETRIES: 50,
 } as const
 
-export interface InstanceCrossSeedCompletionSettings {
+export interface InstanceCrossSeedCompletionSettings extends SitePick {
   instanceId: number
   enabled: boolean
   categories: string[]
   tags: string[]
   excludeCategories: string[]
   excludeTags: string[]
-  indexerIds: number[]
   bypassTorznabCache: boolean
   delaySeconds: number
 }
 
-/**
- * A torrent match found by the backend using proper release metadata parsing (rls library).
- */
 export interface LocalCrossSeedMatch {
   instanceId: number
   instanceName: string
@@ -121,11 +150,9 @@ export interface LocalCrossSeedMatch {
   matchType: "content_path" | "hardlink" | "reflink" | "name" | "release"
 }
 
-/** An instance with local filesystem access that the delete check did not read. */
 export interface UncheckedInstance {
   instanceId: number
   instanceName: string
-  /** offline: qui cannot read its torrents. disabled: it is turned off in qui. */
   reason: "offline" | "disabled"
 }
 
@@ -189,20 +216,14 @@ export interface InstanceCapabilities {
   supportsSetRSSFeedURL: boolean
   supportsShareLimitsAction: boolean
   supportsShareLimitsMode?: boolean
+  supportsFreeSpaceAtPath?: boolean
   supportsLiveReannounce: boolean
   supportsListFieldsV5: boolean
   supportsListCreatedBy: boolean
   webAPIVersion?: string
 }
 
-/**
- * Transmission daemon session settings exposed through qui's
- * Transmission-only preferences surface. Keys use the daemon's own
- * spelling so values pass through unmodified. Fields the daemon does
- * not report (version-specific options) are absent.
- */
 export interface TransmissionPreferences {
-  // Torrents
   "download-dir"?: string
   "incomplete-dir"?: string
   "incomplete-dir-enabled"?: boolean
@@ -216,7 +237,6 @@ export interface TransmissionPreferences {
   "seedRatioLimited"?: boolean
   "idle-seeding-limit"?: number
   "idle-seeding-limit-enabled"?: boolean
-  // Speed
   "speed-limit-up"?: number
   "speed-limit-up-enabled"?: boolean
   "speed-limit-down"?: number
@@ -228,7 +248,6 @@ export interface TransmissionPreferences {
   "alt-speed-time-begin"?: number
   "alt-speed-time-end"?: number
   "alt-speed-time-day"?: number
-  // Peers
   "peer-limit-per-torrent"?: number
   "peer-limit-global"?: number
   encryption?: "required" | "preferred" | "tolerated"
@@ -238,7 +257,6 @@ export interface TransmissionPreferences {
   "blocklist-enabled"?: boolean
   "blocklist-url"?: string
   "blocklist-size"?: number
-  // Network
   "peer-port"?: number
   "peer-port-random-on-start"?: boolean
   "port-forwarding-enabled"?: boolean

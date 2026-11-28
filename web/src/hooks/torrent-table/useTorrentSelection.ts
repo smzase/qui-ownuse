@@ -12,26 +12,22 @@ import {
   selectAllCheckboxFlags,
   type TorrentSelectionEvent
 } from "@/lib/torrent-selection"
+import type { CopyGroupExpansion } from "@/lib/copy-groups"
 import type { Torrent } from "@/types"
 import { type RefObject, useCallback, useEffect, useMemo, useRef } from "react"
 
-// Minimal structural shape of a TanStack row that the selection logic reads.
 export interface SelectionRow {
   id: string
   original: Torrent
 }
 
 export interface UseTorrentSelectionParams {
-  sortedTorrents: Torrent[]
+  visibleTorrents: Torrent[]
+  groupExpansion: CopyGroupExpansion
+  groupedRows: boolean
   isReadOnly: boolean
   isCrossInstanceEndpoint?: boolean
   instanceId: number
-  /**
-   * Lazily returns the currently visible table rows. Passed as a callback
-   * because the table is created *after* this hook (it consumes the hook's
-   * handlers via createColumns), so the latest reference is read inside
-   * handlers rather than captured at call time.
-   */
   getVisibleRows: () => SelectionRow[]
 }
 
@@ -54,13 +50,10 @@ export interface TorrentSelection {
   handleCheckboxChange: (torrent: Torrent, rowId: string, checked: boolean) => void
 }
 
-/**
- * The desktop table's view of the shared selection: it sends the table's
- * events to the selection provider, ignores them in read-only mode, and keeps
- * the shift-click anchor, which depends on row order.
- */
 export function useTorrentSelection({
-  sortedTorrents,
+  visibleTorrents,
+  groupExpansion,
+  groupedRows,
   isReadOnly,
   isCrossInstanceEndpoint,
   instanceId,
@@ -69,20 +62,21 @@ export function useTorrentSelection({
   const { selection, dispatch } = useTorrentSelectionContext()
   const hasSelection = selectionIsActive(selection)
 
-  // State for range select capabilities for checkboxes
   const shiftPressedRef = useRef<boolean>(false)
   const lastSelectedIndexRef = useRef<number | null>(null)
 
-  // Always read the latest row accessor (the table is created after this hook).
   const getVisibleRowsRef = useRef(getVisibleRows)
   getVisibleRowsRef.current = getVisibleRows
 
-  // Escape and finished deletes clear the selection from outside the table.
   useEffect(() => {
     if (!hasSelection) {
       lastSelectedIndexRef.current = null
     }
   }, [hasSelection])
+
+  useEffect(() => {
+    lastSelectedIndexRef.current = null
+  }, [groupExpansion, groupedRows])
 
   const send = useCallback((event: TorrentSelectionEvent) => {
     if (!isReadOnly) {
@@ -119,7 +113,7 @@ export function useTorrentSelection({
     send({ type: "tick", keys: rows.map(row => getSelectionIdentity(row.original)), checked })
   }, [send, getSelectionIdentity])
 
-  const rowKeys = useMemo(() => sortedTorrents.map(getSelectionIdentity), [sortedTorrents, getSelectionIdentity])
+  const rowKeys = useMemo(() => visibleTorrents.map(getSelectionIdentity), [visibleTorrents, getSelectionIdentity])
   const { checked: isSelectAllChecked, indeterminate: isSelectAllIndeterminate } = selectAllCheckboxFlags(selection, rowKeys)
 
   const handleCheckboxPointerDown = useCallback((event: React.PointerEvent<HTMLElement>) => {

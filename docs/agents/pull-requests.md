@@ -2,8 +2,8 @@
 
 ## Before each commit
 
-- Review the diff for over-engineering. If the ponytail plugin (<https://github.com/DietrichGebert/ponytail>) is installed, use its `ponytail:ponytail-review` skill. If it is not, do a trim pass: remove speculative config, unused states, single-caller layers, and duplicate helpers.
-  - When a published spec or format defines the logic, keep the well-proven library. It outranks the no-new-dependency rule of ponytail. See `docs/standards/simplicity.md`.
+- Review the diff for over-engineering: remove speculative config, unused states, single-caller layers, and duplicate helpers.
+  - When a published spec or format defines the logic, keep the well-proven library. See `docs/standards/simplicity.md`.
 - Conventional commits: `feat(scope):`, `fix(scope):`, etc.
 
 ## Review feedback
@@ -13,7 +13,6 @@ Before you post or apply a review suggestion that changes or removes a code bran
 ## Documentation
 
 - Before you open a PR or add commits to one, review the complete PR diff for documentation needs. If the diff needs Docusaurus documentation, update `documentation/docs/` in the same PR. State in the final report whether you updated the documentation or why no update was needed.
-  - Until the SSH setup screen (#2917) ships, a documentation change that describes only remote instances goes in #3330, not in the PR. Add it there as an item with the PR number.
 - When available, use the `simple-english`, `unslop`, and `stop-slop` skills for documentation prose.
 - Keep `README.md` concise; put feature deep-dives in `documentation/docs/`.
 - Netlify builds getqui.com from `main`, so a docs change merged to `develop` goes live with the next release, or earlier through a PR to `main` that cherry-picks the squashed commit (`main` is protected). After that PR merges, a maintainer merges `main` into `develop`.
@@ -26,7 +25,9 @@ Before you post or apply a review suggestion that changes or removes a code bran
 
 ## What CI runs
 
-CI runs `go test ./...` in `release.yml` on pull requests, and with `-race` on pushes to `main`, `develop`, and tags. A change that touches only paths in the `paths-ignore` list of `release.yml` skips it. `lint.yml` runs `go vet ./...` on Windows for every PR. It also runs the native Windows `go test -count=1 ./...` when the PR changes `cmd/`, `internal/`, `pkg/`, `go.mod`, `go.sum`, `.gitattributes`, or `.github/workflows/lint.yml`. `test.yml` runs the Postgres tests, the migration parity check, the automations docs JSON examples test, and the generated JSON reference test, also on a PR that changes only `documentation/`.
+CI runs `go test -race -timeout 20m` in `release.yml` on pull requests, on pushes to `main` and `develop`, and on tags. Three `Go tests` jobs split the packages between them, and the `Run tests` job fails when one of them fails and merges their coverage profiles. A change that touches only paths in the `paths-ignore` list of `release.yml` skips it. `lint.yml` runs `go vet ./...` on Windows for every PR, which compiles each package and its tests. No PR runs the tests on Windows: `windows-tests.yml` runs the native Windows `go test -count=1 ./...` once a night on `develop` (ADR 0088). For a PR that changes Windows-only code, a maintainer can run it on the branch with `gh workflow run windows-tests.yml --ref <branch>`. `test.yml` runs the Postgres tests, the migration parity check, the automations docs JSON examples test, and the generated JSON reference test, also on a PR that changes only `documentation/`.
+
+When fixing a Windows CI failure, rerun the affected test on native Windows. When a change affects Windows runtime behavior, run a focused native check before merge. This includes shared code whose behavior depends on Windows paths, file locking, cleanup, or subprocess startup. Record the tested revision, Windows environment, command, and result, or link the native run.
 
 ## Screenshots
 

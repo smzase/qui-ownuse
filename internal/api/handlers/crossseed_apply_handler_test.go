@@ -14,11 +14,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
-	"unsafe"
 
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/autobrr/go-torrent/bencode"
@@ -29,20 +27,12 @@ import (
 	"github.com/autobrr/qui/internal/fsops/local"
 	"github.com/autobrr/qui/internal/models"
 	internalqb "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
 	"github.com/autobrr/qui/internal/services/crossseed"
+	"github.com/autobrr/qui/internal/testutil"
 	"github.com/autobrr/qui/pkg/hardlinktree"
+	"github.com/autobrr/qui/pkg/infohash"
 )
-
-// setServiceField injects unexported crossseed.Service test hooks that cannot be
-// provided through crossseed.NewService's concrete production dependencies.
-func setServiceField[T any](t *testing.T, svc *crossseed.Service, name string, value T) {
-	t.Helper()
-
-	field := reflect.ValueOf(svc).Elem().FieldByName(name)
-	require.True(t, field.IsValid(), "missing field %q", name)
-
-	reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem().Set(reflect.ValueOf(value))
-}
 
 type seasonPackHandlerInstanceStore struct {
 	instances map[int]*models.Instance
@@ -71,8 +61,13 @@ type seasonPackHandlerSyncManager struct {
 	addCalls int
 }
 
-func (s *seasonPackHandlerSyncManager) GetTorrents(_ context.Context, instanceID int, _ qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
-	return s.torrents[instanceID], nil
+func (s *seasonPackHandlerSyncManager) GetTorrentRefs(_ context.Context, instanceID int, _ internalqb.TorrentRefFilter) ([]*qbt.Torrent, error) {
+	torrents := s.torrents[instanceID]
+	refs := make([]*qbt.Torrent, len(torrents))
+	for i := range torrents {
+		refs[i] = new(torrents[i])
+	}
+	return refs, nil
 }
 
 func (s *seasonPackHandlerSyncManager) GetTorrentFilesBatch(_ context.Context, _ int, hashes []string) (map[string]qbt.TorrentFiles, error) {
@@ -91,7 +86,7 @@ func (*seasonPackHandlerSyncManager) ExportTorrent(context.Context, int, string)
 	return nil, "", "", errors.New("not implemented")
 }
 
-func (*seasonPackHandlerSyncManager) HasTorrentByAnyHash(context.Context, int, []string) (*qbt.Torrent, bool, error) {
+func (*seasonPackHandlerSyncManager) HasTorrentByAnyHash(context.Context, int, []infohash.Hash) (*qbt.Torrent, bool, error) {
 	return nil, false, nil
 }
 
@@ -129,7 +124,7 @@ func (*seasonPackHandlerSyncManager) ExtractDomainFromURL(string) string {
 	return ""
 }
 
-func (*seasonPackHandlerSyncManager) GetQBittorrentSyncManager(context.Context, int) (*qbt.SyncManager, error) {
+func (*seasonPackHandlerSyncManager) GetSyncOwner(context.Context, int) (*syncowner.Owner, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -171,8 +166,6 @@ func createSeasonPackHandlerTorrent(t *testing.T, rootName string, files []strin
 			Length: int64(len(content)),
 		})
 	}
-	// Order files by full path, the shape every real torrent-creation tool
-	// produces.
 	slices.SortFunc(info.Files, func(a, b metainfo.FileInfo) int {
 		return strings.Compare(strings.Join(a.Path, "/"), strings.Join(b.Path, "/"))
 	})
@@ -193,9 +186,6 @@ func createSeasonPackHandlerTorrent(t *testing.T, rootName string, files []strin
 func TestSeasonPackApply_Returns500ForFailedApplyResponse(t *testing.T) {
 	packName := "Cool.Show.S01.1080p.WEB.x264-GRP"
 	packFile := "Cool.Show.S01E01.1080p.WEB.x264-GRP.mkv"
-	// Single-file pack: an unmatched extra like notes.txt would be a pending
-	// file sharing a piece with the episode, and the piece-boundary safety
-	// check would fail assembly before the AddTorrent call under test.
 	torrentData := createSeasonPackHandlerTorrent(t, packName, []string{packFile})
 
 	metaBytes, err := base64.StdEncoding.DecodeString(torrentData)
@@ -212,9 +202,6 @@ func TestSeasonPackApply_Returns500ForFailedApplyResponse(t *testing.T) {
 		HardlinkBaseDir:          t.TempDir(),
 	}
 
-	// The episode must exist on disk with the pack file's exact size, on the
-	// same filesystem as the hardlink base dir, so assembly succeeds and the
-	// apply reaches AddTorrent.
 	episodePath := filepath.Join(t.TempDir(), "Cool.Show.S01E01.1080p.WEB.x264-GRP.mkv")
 	require.NoError(t, os.WriteFile(episodePath, make([]byte, meta.Files[0].Size), 0o600))
 
@@ -239,17 +226,17 @@ func TestSeasonPackApply_Returns500ForFailedApplyResponse(t *testing.T) {
 	instanceStore := &seasonPackHandlerInstanceStore{instances: map[int]*models.Instance{inst.ID: inst}}
 	svc := &crossseed.Service{}
 	svc.SetBackendPool(fsops.NewPool(instanceStore, local.NewBackend()))
-	setServiceField(t, svc, "instanceStore", instanceStore)
-	setServiceField(t, svc, "syncManager", syncManager)
-	setServiceField(t, svc, "adder", crossseed.NewAdder(syncManager, nil, nil, nil, nil))
-	setServiceField(t, svc, "releaseCache", crossseed.NewReleaseCache())
-	setServiceField(t, svc, "automationSettingsLoader", func(context.Context) (*models.CrossSeedAutomationSettings, error) {
+	testutil.SetUnexportedField(t, svc, "instanceStore", instanceStore)
+	testutil.SetUnexportedField(t, svc, "syncManager", syncManager)
+	testutil.SetUnexportedField(t, svc, "adder", crossseed.NewAdder(syncManager, nil, nil, nil, nil))
+	testutil.SetUnexportedField(t, svc, "releaseCache", crossseed.NewReleaseCache())
+	testutil.SetUnexportedField(t, svc, "automationSettingsLoader", func(context.Context) (*models.CrossSeedAutomationSettings, error) {
 		return &models.CrossSeedAutomationSettings{
 			SeasonPackEnabled:           true,
 			SeasonPackCoverageThreshold: 1,
 		}, nil
 	})
-	setServiceField(t, svc, "seasonPackLinkCreator", func(context.Context, *hardlinktree.TreePlan) (*fsops.TreeCreateResult, error) {
+	testutil.SetUnexportedField(t, svc, "seasonPackLinkCreator", func(context.Context, *hardlinktree.TreePlan) (*fsops.TreeCreateResult, error) {
 		return &fsops.TreeCreateResult{}, nil
 	})
 
@@ -276,10 +263,11 @@ func TestSeasonPackApply_Returns500ForFailedApplyResponse(t *testing.T) {
 func TestAutobrrApplyAcceptsOptionalAnnouncementName(t *testing.T) {
 	instance := &models.Instance{ID: 8, Name: "primary", IsActive: true}
 	svc := &crossseed.Service{}
-	setServiceField(t, svc, "instanceStore", &seasonPackHandlerInstanceStore{instances: map[int]*models.Instance{instance.ID: instance}})
-	setServiceField(t, svc, "syncManager", &seasonPackHandlerSyncManager{torrents: map[int][]qbt.Torrent{instance.ID: {}}})
-	setServiceField(t, svc, "releaseCache", crossseed.NewReleaseCache())
-	setServiceField(t, svc, "automationSettingsLoader", func(context.Context) (*models.CrossSeedAutomationSettings, error) {
+	testutil.SetUnexportedField(t, svc, "injection", svc)
+	testutil.SetUnexportedField(t, svc, "instanceStore", &seasonPackHandlerInstanceStore{instances: map[int]*models.Instance{instance.ID: instance}})
+	testutil.SetUnexportedField(t, svc, "syncManager", &seasonPackHandlerSyncManager{torrents: map[int][]qbt.Torrent{instance.ID: {}}})
+	testutil.SetUnexportedField(t, svc, "releaseCache", crossseed.NewReleaseCache())
+	testutil.SetUnexportedField(t, svc, "automationSettingsLoader", func(context.Context) (*models.CrossSeedAutomationSettings, error) {
 		return &models.CrossSeedAutomationSettings{}, nil
 	})
 
@@ -302,10 +290,10 @@ func TestManualMatchApplyFailsWhenSettingsReadFails(t *testing.T) {
 	instance := &models.Instance{ID: 8, Name: "primary", IsActive: true}
 	syncManager := &seasonPackHandlerSyncManager{torrents: map[int][]qbt.Torrent{instance.ID: {}}}
 	svc := &crossseed.Service{}
-	setServiceField(t, svc, "instanceStore", &seasonPackHandlerInstanceStore{instances: map[int]*models.Instance{instance.ID: instance}})
-	setServiceField(t, svc, "syncManager", syncManager)
-	setServiceField(t, svc, "releaseCache", crossseed.NewReleaseCache())
-	setServiceField(t, svc, "automationSettingsLoader", func(context.Context) (*models.CrossSeedAutomationSettings, error) {
+	testutil.SetUnexportedField(t, svc, "instanceStore", &seasonPackHandlerInstanceStore{instances: map[int]*models.Instance{instance.ID: instance}})
+	testutil.SetUnexportedField(t, svc, "syncManager", syncManager)
+	testutil.SetUnexportedField(t, svc, "releaseCache", crossseed.NewReleaseCache())
+	testutil.SetUnexportedField(t, svc, "automationSettingsLoader", func(context.Context) (*models.CrossSeedAutomationSettings, error) {
 		return nil, errors.New("settings unavailable")
 	})
 

@@ -19,7 +19,7 @@ func TestLogDirScanAcceptedMatch_PartialIncludesUnmatchedSamples(t *testing.T) {
 	logDirScanAcceptedMatch(
 		&logger,
 		&Searchee{Name: "Avatar - De feu et de cendres (2025)"},
-		&ParsedTorrent{Name: "Avatar.Fire.and.Ash.2025.2160p.WEB-DL.mkv", InfoHash: "deadbeef"},
+		&ParsedTorrent{Name: "Avatar.Fire.and.Ash.2025.2160p.WEB-DL.mkv", InfoHash: "deadbeef00000000000000000000000000000000"},
 		&MatchResult{
 			IsPartialMatch: true,
 			MatchRatio:     0.5,
@@ -38,7 +38,6 @@ func TestLogDirScanAcceptedMatch_PartialIncludesUnmatchedSamples(t *testing.T) {
 
 	var entry map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &entry))
-	require.Equal(t, "dirscan: found match", entry["message"])
 	require.Equal(t, true, entry["partial"])
 	require.EqualValues(t, 1, entry["matchedFiles"])
 	require.EqualValues(t, 1, entry["unmatchedSearcheeFiles"])

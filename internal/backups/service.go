@@ -37,15 +37,13 @@ import (
 )
 
 var (
-	// ErrInstanceBusy is returned when a backup is already running for the instance.
 	ErrInstanceBusy = errors.New("backup already running for this instance")
 	removeFile      = os.Remove
 )
 
-// Config controls background backup scheduling.
 type Config struct {
 	DataDir         string
-	BackupDir       string // backup root; empty means <DataDir>/backups
+	BackupDir       string
 	PollInterval    time.Duration
 	WorkerCount     int
 	FailureCooldown time.Duration
@@ -73,7 +71,7 @@ type Service struct {
 	torrentWriter  backupTorrentMutator
 	notifier       notifications.Notifier
 	cfg            Config
-	root           string // backup root directory; stored paths resolve against it
+	root           string
 	cacheDir       string
 
 	jobs   chan job
@@ -94,7 +92,7 @@ type Service struct {
 }
 
 type backupReader interface {
-	GetAllTorrents(ctx context.Context, instanceID int) ([]qbt.Torrent, error)
+	GetAllTorrentRefs(ctx context.Context, instanceID int) ([]*qbt.Torrent, error)
 	GetCategories(ctx context.Context, instanceID int) (map[string]qbt.Category, error)
 	GetTags(ctx context.Context, instanceID int) ([]string, error)
 	OmitsTrackersOnExport(ctx context.Context, instanceID int) (bool, error)
@@ -117,7 +115,7 @@ type backupTorrentMutator interface {
 	SetCategory(ctx context.Context, instanceID int, hashes []string, category string) error
 	SetTags(ctx context.Context, instanceID int, hashes []string, tags string) error
 	ResumeWhenComplete(instanceID int, hashes []string, opts qbittorrent.ResumeWhenCompleteOptions)
-	BulkAction(ctx context.Context, instanceID int, hashes []string, action string) error
+	DeleteTorrents(ctx context.Context, instanceID int, hashes []string, deleteFiles bool, actor qbittorrent.DeleteActor) error
 }
 
 type job struct {
@@ -126,7 +124,6 @@ type job struct {
 	kind       models.BackupRunKind
 }
 
-// Manifest captures details about a backup run and its contents for API responses and archived metadata.
 type Manifest struct {
 	InstanceID   int                                `json:"instanceId"`
 	Kind         string                             `json:"kind"`
@@ -137,7 +134,6 @@ type Manifest struct {
 	Items        []ManifestItem                     `json:"items"`
 }
 
-// ManifestItem describes a single torrent contained in a backup archive.
 type ManifestItem struct {
 	Hash        string   `json:"hash"`
 	Name        string   `json:"name"`
@@ -210,9 +206,6 @@ func NewService(store *models.BackupStore, reader backupReader, cfg Config, noti
 	return svc
 }
 
-// SetActivityPublisher wires the qui server-event hub so backup run status
-// changes are pushed to connected clients instead of polled. Safe to call once
-// at startup.
 func (s *Service) SetActivityPublisher(publisher activity.Publisher) {
 	if s == nil || publisher == nil {
 		return
@@ -220,9 +213,6 @@ func (s *Service) SetActivityPublisher(publisher activity.Publisher) {
 	s.activityPublisher = publisher
 }
 
-// emitRunActivity signals connected clients that a backup run's status changed
-// so they refetch instead of polling. Must be called after the state transition
-// is persisted and any held lock released.
 func (s *Service) emitRunActivity(instanceID int, runID int64) {
 	if s == nil || s.activityPublisher == nil {
 		return
@@ -304,16 +294,10 @@ func (s *Service) Start(ctx context.Context) {
 	s.ctx = ctx
 	s.cancel = cancel
 
-	// Recover any incomplete backup runs from previous session
 	if err := s.recoverIncompleteRuns(ctx); err != nil {
 		log.Warn().Err(err).Msg("Failed to recover incomplete backup runs")
 	}
 
-	// Reclaim cache blobs stranded by failed runs before workers start
-	// writing, but off the startup path so a large cache cannot hold up the
-	// HTTP listener. Workers only spawn once the sweep finishes; a canceled
-	// ctx stops the sweep mid-walk, and the pre-registered wg count plus the
-	// tracked sweep goroutine keep Stop waiting for both.
 	s.wg.Add(s.cfg.WorkerCount)
 	s.wg.Go(func() {
 		s.cleanupOrphanedBlobs(ctx)
@@ -322,7 +306,6 @@ func (s *Service) Start(ctx context.Context) {
 		}
 	})
 
-	// Check for missed backups and queue exactly one if applicable
 	s.wg.Go(func() {
 		if err := s.checkMissedBackups(ctx); err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
@@ -337,8 +320,6 @@ func (s *Service) Start(ctx context.Context) {
 	go s.scheduler(ctx)
 }
 
-// recoverIncompleteRuns marks any pending or running backup runs as failed.
-// This handles the case where qui was restarted while backups were in progress.
 func (s *Service) recoverIncompleteRuns(ctx context.Context) error {
 	incompleteRuns, err := s.store.FindIncompleteRuns(ctx)
 	if err != nil {
@@ -354,13 +335,11 @@ func (s *Service) recoverIncompleteRuns(ctx context.Context) error {
 	now := s.now()
 	errorMsg := "Backup interrupted by application restart"
 
-	// Collect all run IDs to update
 	runIDs := make([]int64, len(incompleteRuns))
 	for i, run := range incompleteRuns {
 		runIDs[i] = run.ID
 	}
 
-	// Process runIDs in chunks to avoid SQLite bind parameter limits
 	const chunkSize = 1000
 	totalChunks := (len(runIDs) + chunkSize - 1) / chunkSize
 
@@ -383,7 +362,6 @@ func (s *Service) recoverIncompleteRuns(ctx context.Context) error {
 
 	log.Info().Int("count", len(incompleteRuns)).Msg("Successfully recovered incomplete backup runs")
 
-	// Notify connected clients that these runs transitioned to failed.
 	for _, run := range incompleteRuns {
 		s.emitRunActivity(run.InstanceID, run.ID)
 	}
@@ -395,18 +373,14 @@ func (s *Service) isBackupMissed(ctx context.Context, instanceID int, kind model
 		return false
 	}
 
-	// We only consider the most recent successful run as the reference point. Failed/running/pending
-	// runs do not count toward the schedule — i.e. a failed run doesn't reset the schedule.
 	runs, err := s.store.ListRunsByKind(ctx, instanceID, kind, 10)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
 			log.Warn().Err(err).Int("instanceID", instanceID).Msg("Failed to list runs for missed backup check")
 		}
-		// On DB error treat as not missed to avoid accidental scheduling
 		return false
 	}
 
-	// Short-circuit if the latest run is still in flight or within failure cooldown.
 	for _, r := range runs {
 		if r == nil {
 			continue
@@ -425,12 +399,10 @@ func (s *Service) isBackupMissed(ctx context.Context, instanceID int, kind model
 				}
 			}
 		case models.BackupRunStatusSuccess:
-			// Success is handled below when selecting schedule reference.
 		}
 		break
 	}
 
-	// Find the most recent successful run
 	var refTime *time.Time
 	var foundSuccess bool
 	for _, r := range runs {
@@ -448,7 +420,6 @@ func (s *Service) isBackupMissed(ctx context.Context, instanceID int, kind model
 		}
 	}
 
-	// If we found no successful run, consider it missed (first-run semantics)
 	if !foundSuccess || refTime == nil {
 		return true
 	}
@@ -467,7 +438,6 @@ func (s *Service) isBackupMissed(ctx context.Context, instanceID int, kind model
 		next := ref.AddDate(0, 1, 0)
 		return !now.Before(next)
 	default:
-		// Unknown kind — don't consider it missed
 		return false
 	}
 
@@ -504,7 +474,6 @@ func (s *Service) checkMissedBackups(ctx context.Context) error {
 			missedKinds = append(missedKinds, models.BackupRunKindMonthly)
 		}
 
-		// Queue the first missed backup if any are missed
 		if len(missedKinds) > 0 {
 			kind := missedKinds[0]
 			if _, err := s.QueueRun(ctx, cfg.InstanceID, kind, "startup-recovery"); err != nil {
@@ -677,7 +646,7 @@ func (s *Service) executeBackup(ctx context.Context, j job) (*backupResult, erro
 	}
 	s.normalizeAndPersistSettings(ctx, settings)
 
-	torrents, err := s.reader.GetAllTorrents(ctx, j.instanceID)
+	torrents, err := s.reader.GetAllTorrentRefs(ctx, j.instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load torrents: %w", err)
 	}
@@ -723,7 +692,6 @@ func (s *Service) executeBackup(ctx context.Context, j job) (*backupResult, erro
 		sort.Strings(snapshotTags)
 	}
 
-	// A 4.6 export without its trackers must not pass as a good backup.
 	patchTrackers, err := s.reader.OmitsTrackersOnExport(ctx, j.instanceID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decide on tracker patching: %w", err)
@@ -751,7 +719,6 @@ func (s *Service) executeBackup(ctx context.Context, j job) (*backupResult, erro
 	categoryCounts := make(map[string]int)
 	var totalBytes int64
 
-	// Initialize progress tracking
 	s.progressMu.Lock()
 	s.progress[j.runID] = &BackupProgress{
 		Total:      len(torrents),
@@ -760,12 +727,6 @@ func (s *Service) executeBackup(ctx context.Context, j job) (*backupResult, erro
 	}
 	s.progressMu.Unlock()
 
-	// Exports run concurrently: qBittorrent serves its WebAPI from a single
-	// thread, so a handful of workers lets fast exports drain while one waits
-	// out a stall behind another client's large response. Results land in a
-	// slice indexed by input position; all order-dependent bookkeeping
-	// (usedPaths, categoryCounts, items) happens afterwards in input order so
-	// the output is identical to a serial run.
 	results := make([]exportedTorrent, len(torrents))
 	var exportedCount atomic.Int64
 
@@ -784,11 +745,9 @@ func (s *Service) executeBackup(ctx context.Context, j job) (*backupResult, erro
 	})
 	for range exportWorkers {
 		g.Go(func() error {
-			// Per-worker adaptive delay keeps the aggregate request rate
-			// bounded by exportWorkers regardless of how the pool schedules.
 			var lastExportElapsed time.Duration
 			for idx := range indexes {
-				res, err := s.exportBackupTorrent(gctx, j, torrents[idx], patchTrackers, &lastExportElapsed)
+				res, err := s.exportBackupTorrent(gctx, j, *torrents[idx], patchTrackers, &lastExportElapsed)
 				if err != nil {
 					return err
 				}
@@ -835,10 +794,6 @@ func (s *Service) executeBackup(ctx context.Context, j job) (*backupResult, erro
 		infohashV1 := strings.TrimSpace(torrent.InfohashV1)
 		infohashV2 := strings.TrimSpace(torrent.InfohashV2)
 
-		// Capture the per-torrent save path only when it diverges from the
-		// category (cross-seed hardlinks, manual relocations, Auto TMM off).
-		// Category-managed torrents store nothing here and are placed by their
-		// recreated category on restore.
 		storeSavePath := ""
 		if settings.IncludeSavePaths {
 			storeSavePath = resolveBackupSavePath(torrent.SavePath, category, snapshotCategories)
@@ -935,18 +890,10 @@ func (s *Service) executeBackup(ctx context.Context, j job) (*backupResult, erro
 	}, nil
 }
 
-// exportWorkers bounds concurrent torrents/export calls during a backup run.
-// Kept small on purpose: enough to overlap stalls on qBittorrent's
-// single-threaded WebAPI without flooding a struggling instance (#1101).
 const exportWorkers = 4
 
-// maxAdaptiveExportDelay caps the adaptive back-pressure delay. A slow export
-// usually means the request queued behind another client's large response, not
-// that qBittorrent is melting down; sleeping the full stall duration again
-// would just double the cost of every stall.
 const maxAdaptiveExportDelay = 500 * time.Millisecond
 
-// exportedTorrent is the order-independent result of exporting one torrent.
 type exportedTorrent struct {
 	skipped     bool
 	dataLen     int
@@ -954,11 +901,6 @@ type exportedTorrent struct {
 	blobRelPath *string
 }
 
-// exportBackupTorrent produces the .torrent payload for one torrent (cached
-// blob or live export), patches trackers if needed, and persists the blob to
-// the cache. It touches no order-dependent backup state, so callers may run it
-// concurrently for distinct torrents. lastExportElapsed carries the adaptive
-// delay state between consecutive calls on the same worker.
 func (s *Service) exportBackupTorrent(ctx context.Context, j job, torrent qbt.Torrent, patchTrackers bool, lastExportElapsed *time.Duration) (exportedTorrent, error) {
 	select {
 	case <-ctx.Done():
@@ -1023,14 +965,11 @@ func (s *Service) exportBackupTorrent(ctx context.Context, j job, torrent qbt.To
 			log.Warn().Err(err).Str("hash", torrent.Hash).Int("instanceID", j.instanceID).Msg("Failed to patch exported torrent trackers")
 		} else if changed {
 			data = patched
-			// ensure cached entry is rebuilt with the corrected payload
 			blobRelPath = nil
 			log.Debug().Str("hash", torrent.Hash).Int("instanceID", j.instanceID).Msg("Injected tracker metadata into exported torrent")
 		}
 	}
 
-	// The fallbacks above follow qBittorrent's currently working tracker,
-	// which flips between runs for torrents with several announce hosts.
 	if domain := announceDomain(data); domain != "" {
 		trackerDomain = domain
 	}
@@ -1057,19 +996,10 @@ func (s *Service) exportBackupTorrent(ctx context.Context, j job, torrent qbt.To
 	}, nil
 }
 
-// blobTmpSeq distinguishes temp file names when several writers cache the
-// same payload at once.
 var blobTmpSeq atomic.Int64
 
-// blobTmpMinAge shields temp files a live writer is about to rename into
-// place from the sweep; anything older is crash litter.
 const blobTmpMinAge = time.Hour
 
-// sweepStaleBlobTemps removes *.tmp-* files a crashed run may have left in
-// the blob cache. They are never trusted or served; this is litter
-// collection, so every failure is best-effort. Runs in the background so a
-// large cache does not stall startup; the age guard keeps it clear of temp
-// files concurrent writers are about to rename into place.
 func sweepStaleBlobTemps(cacheDir string) {
 	root, err := os.OpenRoot(cacheDir)
 	if err != nil {
@@ -1097,13 +1027,6 @@ func sweepStaleBlobTemps(cacheDir string) {
 	}
 }
 
-// cacheTorrentBlob persists data at the content-addressed path relBlob inside
-// rootDir via a temp file plus rename, so a crash mid-write can never leave a
-// truncated file at a path later runs would trust (#2187). An existing
-// destination is kept as-is: same address means same content. All access goes
-// through os.Root, which guarantees the path cannot escape rootDir. Every
-// writer of the blob cache (live export, temp-dir import, background import
-// download) must go through this helper.
 func cacheTorrentBlob(rootDir, relBlob string, data []byte) error {
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
@@ -1122,14 +1045,11 @@ func cacheTorrentBlob(rootDir, relBlob string, data []byte) error {
 		}
 	}
 
-	// 0o644 matches the manifest and archive writes in this file.
 	tmpName := fmt.Sprintf("%s.tmp-%d-%d", relBlob, os.Getpid(), blobTmpSeq.Add(1))
 	tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return fmt.Errorf("cache torrent blob: %w", err)
 	}
-	// Best-effort cleanup: after a successful rename the temp name is gone
-	// and this remove is a no-op.
 	defer func() { _ = root.Remove(tmpName) }()
 
 	_, err = tmp.Write(data)
@@ -1143,11 +1063,6 @@ func cacheTorrentBlob(rootDir, relBlob string, data []byte) error {
 	}
 
 	if err := root.Rename(tmpName, relBlob); err != nil {
-		// The destination can only exist here if a concurrent worker
-		// published the identical payload after the existence check above,
-		// so losing the rename race is success. Rename atomically replaces
-		// existing files on POSIX and Windows alike; the stat covers any
-		// filesystem that refuses the replace regardless.
 		if _, statErr := root.Stat(relBlob); statErr == nil {
 			return nil
 		}
@@ -1156,16 +1071,8 @@ func cacheTorrentBlob(rootDir, relBlob string, data []byte) error {
 	return nil
 }
 
-// orphanBlobMinAge shields just-written blobs from the startup orphan sweep.
 const orphanBlobMinAge = 24 * time.Hour
 
-// cleanupOrphanedBlobs removes cache files no backup item references. Blobs
-// are written to the cache during export but only referenced in the database
-// once the whole run succeeds, so every failed run strands its already-written
-// blobs and nothing else ever deletes them. Runs in the background at startup,
-// before any backup workers spawn; the age guard keeps it clear of files
-// written around the sweep. All access goes through os.Root so paths cannot
-// escape the cache.
 func (s *Service) cleanupOrphanedBlobs(ctx context.Context) {
 	if s.cacheDir == "" {
 		return
@@ -1176,8 +1083,6 @@ func (s *Service) cleanupOrphanedBlobs(ctx context.Context) {
 		log.Warn().Err(err).Msg("Failed to list referenced torrent blobs; skipping cache cleanup")
 		return
 	}
-	// Stored paths carry the legacy "backups/" prefix or not; ResolveBackupPath
-	// maps both forms to the same absolute path under the backup root.
 	referenced := make(map[string]struct{}, len(refs))
 	for _, rel := range refs {
 		if abs := s.ResolveBackupPath(rel); abs != "" {
@@ -1223,10 +1128,6 @@ func (s *Service) cleanupOrphanedBlobs(ctx context.Context) {
 	}
 }
 
-// adaptiveExportDelay waits between export API calls with back-pressure.
-// The delay is at least minDelay and extends to match the previous export's
-// response time when qBittorrent is under load, capped at
-// maxAdaptiveExportDelay so a stalled request is not double-charged.
 func adaptiveExportDelay(ctx context.Context, minDelay, lastExportDuration time.Duration) error {
 	if minDelay <= 0 {
 		return nil
@@ -1346,8 +1247,6 @@ func (s *Service) clearInstance(instanceID int, runID int64) {
 	s.progressMu.Unlock()
 }
 
-// updateProgress updates the progress for a run. Progress only moves forward:
-// concurrent export workers may report completion counts out of order.
 func (s *Service) updateProgress(runID int64, current int) {
 	s.progressMu.Lock()
 	defer s.progressMu.Unlock()
@@ -1417,8 +1316,6 @@ func (s *Service) QueueRun(ctx context.Context, instanceID int, kind models.Back
 		s.clearInstance(instanceID, run.ID)
 
 		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
-		// CleanupRun, not a bare run delete: an item row covers a range of runs,
-		// so only this path drops rows a deleted run leaves uncovered.
 		if err := s.store.CleanupRun(cleanupCtx, run.ID); err != nil {
 			log.Warn().Err(err).Int("instanceID", instanceID).Int64("runID", run.ID).Msg("Failed to remove canceled backup run")
 		}
@@ -1512,13 +1409,11 @@ func (s *Service) cleanupRunFiles(ctx context.Context, runIDs []int64) error {
 		return nil
 	}
 
-	// Get all runs in one query
 	runs, err := s.store.GetRuns(ctx, runIDs)
 	if err != nil {
 		return err
 	}
 
-	// Create a map for quick lookup
 	runMap := make(map[int64]*models.BackupRun)
 	for _, run := range runs {
 		if run != nil {
@@ -1526,31 +1421,19 @@ func (s *Service) cleanupRunFiles(ctx context.Context, runIDs []int64) error {
 		}
 	}
 
-	// Items of the deleted runs, as blob cleanup candidates.
-	items, err := s.store.ListItemsForRuns(ctx, runIDs)
+	blobPaths, err := s.store.ListTorrentBlobPathsForRuns(ctx, runIDs)
 	if err != nil {
-		log.Warn().Err(err).Msg("Failed to list backup items for cleanup")
-		items = nil
+		log.Warn().Err(err).Msg("Failed to list torrent blobs for cleanup")
+		blobPaths = nil
 	}
 
 	var filesToDelete []string
-	var itemsToCleanup []*models.BackupItem
 
 	for _, runID := range runIDs {
 		run, exists := runMap[runID]
 		if !exists {
-			// Run was already deleted or not found
 			continue
 		}
-
-		// Collect items for this run
-		var runItems []*models.BackupItem
-		for _, item := range items {
-			if item.RunID == runID {
-				runItems = append(runItems, item)
-			}
-		}
-		itemsToCleanup = append(itemsToCleanup, runItems...)
 
 		if run.ManifestPath != nil {
 			if abs := s.ResolveBackupPath(*run.ManifestPath); abs != "" {
@@ -1568,15 +1451,13 @@ func (s *Service) cleanupRunFiles(ctx context.Context, runIDs []int64) error {
 		}
 	}
 
-	// Delete files in parallel
 	s.deleteFilesParallel(ctx, filesToDelete)
 
-	// Batch cleanup all runs in database
 	if err := s.store.CleanupRuns(ctx, runIDs); err != nil {
 		log.Warn().Err(err).Msg("Failed to cleanup runs from database")
 	}
 
-	s.cleanupTorrentBlobs(ctx, itemsToCleanup)
+	s.cleanupTorrentBlobs(ctx, blobPaths)
 
 	return nil
 }
@@ -1617,10 +1498,10 @@ func (s *Service) DeleteRun(ctx context.Context, runID int64) error {
 		return err
 	}
 
-	items, err := s.store.ListItems(ctx, runID)
+	blobPaths, err := s.store.ListTorrentBlobPathsForRuns(ctx, []int64{runID})
 	if err != nil {
-		log.Warn().Err(err).Int64("runID", runID).Msg("Failed to list backup items before delete")
-		items = nil
+		log.Warn().Err(err).Int64("runID", runID).Msg("Failed to list torrent blobs before delete")
+		blobPaths = nil
 	}
 
 	var filesToDelete []string
@@ -1645,7 +1526,7 @@ func (s *Service) DeleteRun(ctx context.Context, runID int64) error {
 		return err
 	}
 
-	s.cleanupTorrentBlobs(ctx, items)
+	s.cleanupTorrentBlobs(ctx, blobPaths)
 
 	return nil
 }
@@ -1724,14 +1605,9 @@ func (s *Service) LoadManifest(ctx context.Context, runID int64) (*Manifest, err
 	return manifest, nil
 }
 
-// ImportManifestFromDir imports a backup manifest with torrent files from temp paths.
-// torrentPaths is a map of archivePath -> absolute temp file path on disk.
-// The caller is responsible for cleaning up the temp files after this returns.
 func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, manifestData []byte, requestedBy string, torrentPaths map[string]string) (*models.BackupRun, error) {
-	// Use local variable to avoid mutating shared config (thread-safety)
 	rootDir := s.root
 
-	// Normalize the backup root for Windows Git Bash paths
 	if runtime.GOOS == "windows" && strings.HasPrefix(rootDir, "/c/") {
 		rootDir = "C:" + strings.ReplaceAll(strings.TrimPrefix(rootDir, "/c"), "/", "\\")
 		log.Info().Str("normalizedBackupDir", rootDir).Msg("Normalized backup directory for Windows")
@@ -1747,7 +1623,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 
 	log.Info().Int("manifestItemCount", len(manifest.Items)).Int("manifestTorrentCount", manifest.TorrentCount).Msg("Manifest parsed successfully")
 
-	// Create a backup run record for the import
 	run := &models.BackupRun{
 		InstanceID:   instanceID,
 		Kind:         models.BackupRunKind(manifest.Kind),
@@ -1771,7 +1646,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 	log.Info().Int64("runID", run.ID).Msg("Backup run created successfully")
 	s.emitRunActivity(instanceID, run.ID)
 
-	// Convert manifest items to backup items
 	items := make([]models.BackupItem, 0, len(manifest.Items))
 	var totalBytes int64
 	var totalTorrentFileBytes int64
@@ -1781,12 +1655,10 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 	log.Info().Int("totalItems", len(manifest.Items)).Msg("Starting to process manifest items")
 
 	for i, item := range manifest.Items {
-		// Skip items with invalid required fields
 		if strings.TrimSpace(item.Hash) == "" || strings.TrimSpace(item.Name) == "" {
 			continue
 		}
 
-		// Log progress every 100 items
 		if i > 0 && i%100 == 0 {
 			log.Info().Int("processed", i).Int("total", len(manifest.Items)).Int("validSoFar", len(items)).Msg("Processing manifest items progress")
 		}
@@ -1824,7 +1696,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 		}
 
 		if item.TorrentBlob != "" {
-			// Validate blob path to prevent directory traversal
 			slashRel := backupRelPath(item.TorrentBlob)
 			if slashRel == "" {
 				log.Warn().Str("hash", item.Hash).Str("blob", item.TorrentBlob).Msg("Ignoring unsafe TorrentBlob path from manifest")
@@ -1838,7 +1709,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 			rel := filepath.FromSlash(slashRel)
 			absPath := filepath.Join(rootDir, rel)
 
-			// Check if torrent file path was provided from temp directory
 			if torrentPaths != nil && item.ArchivePath != "" {
 				if tempPath, ok := torrentPaths[item.ArchivePath]; ok {
 					err := s.copyTorrentFromTemp(tempPath, rootDir, rel)
@@ -1855,7 +1725,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 				}
 			}
 
-			// Mark for background download from qBittorrent
 			missing = append(missing, missingTorrent{hash: item.Hash, relPath: rel, absPath: absPath})
 		}
 
@@ -1865,13 +1734,11 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 
 	log.Info().Int("validItems", len(items)).Int64("totalBytes", totalBytes).Msg("Finished processing manifest items")
 
-	// Validate that we have valid items if the manifest claimed to have any
 	if len(items) == 0 && len(manifest.Items) > 0 {
 		log.Error().Int("manifestItems", len(manifest.Items)).Msg("Manifest contains items but none are valid")
 		return nil, fmt.Errorf("manifest contains %d items but none are valid (missing required hash or name)", len(manifest.Items))
 	}
 
-	// Insert the items
 	if len(items) > 0 {
 		log.Info().Int("itemCount", len(items)).Int64("runID", run.ID).Msg("Inserting backup items into database")
 		if err := s.store.InsertItems(ctx, run.ID, items); err != nil {
@@ -1881,7 +1748,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 		log.Info().Int("insertedItems", len(items)).Int64("runID", run.ID).Msg("Successfully inserted backup items")
 	}
 
-	// Start background download of missing torrents
 	if len(missing) > 0 {
 		log.Info().Int("missingCount", len(missing)).Msg("Starting background download of missing torrent blobs")
 		s.progressMu.Lock()
@@ -1895,7 +1761,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 			s.downloadMissingTorrents(run.ID, instanceID, rootDir, missing)
 		})
 	} else {
-		// No missing torrents, mark as completed immediately
 		now := s.now()
 		run.Status = models.BackupRunStatusSuccess
 		run.CompletedAt = &now
@@ -1909,7 +1774,6 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 		s.emitRunActivity(instanceID, run.ID)
 	}
 
-	// Update the run with total bytes and torrent count
 	run.TotalBytes = totalTorrentFileBytes
 	run.TorrentCount = len(items)
 	log.Info().Int64("runID", run.ID).Int("torrentCount", len(items)).Int64("totalTorrentFileBytes", totalTorrentFileBytes).Msg("Updating backup run metadata")
@@ -1927,14 +1791,11 @@ func (s *Service) ImportManifestFromDir(ctx context.Context, instanceID int, man
 	return run, nil
 }
 
-// copyTorrentFromTemp validates a torrent from the import temp dir and caches
-// it at the final blob location through the same atomic write as live exports.
 func (s *Service) copyTorrentFromTemp(srcPath, rootDir, relPath string) error {
 	data, err := os.ReadFile(srcPath)
 	if err != nil {
 		return fmt.Errorf("read temp file: %w", err)
 	}
-	// Valid torrents are at least ~50 bytes and start with 'd' (bencoded dict).
 	if len(data) < 50 {
 		return fmt.Errorf("invalid torrent data: too small (%d bytes)", len(data))
 	}
@@ -1945,9 +1806,6 @@ func (s *Service) copyTorrentFromTemp(srcPath, rootDir, relPath string) error {
 	return cacheTorrentBlob(rootDir, relPath, data)
 }
 
-// downloadMissingTorrents downloads torrent blobs in the background for
-// imported manifests. rootDir is the import's normalized backup root, the
-// same root missingTorrent.absPath was built from.
 func (s *Service) downloadMissingTorrents(runID int64, instanceID int, rootDir string, missing []missingTorrent) {
 	if s.reader == nil {
 		log.Warn().Int64("runID", runID).Msg("No sync manager available for background torrent downloads")
@@ -1961,7 +1819,6 @@ func (s *Service) downloadMissingTorrents(runID int64, instanceID int, rootDir s
 	successCount := 0
 	var totalTorrentBytes int64
 	for i, mt := range missing {
-		// Check for shutdown
 		if s.ctx != nil {
 			select {
 			case <-s.ctx.Done():
@@ -1972,7 +1829,6 @@ func (s *Service) downloadMissingTorrents(runID int64, instanceID int, rootDir s
 			}
 		}
 
-		// Check if file already exists
 		if info, err := os.Stat(mt.absPath); err == nil {
 			sz := info.Size()
 			log.Trace().Int("current", i+1).Int("total", total).Int64("runID", runID).Str("hash", mt.hash).Str("path", mt.absPath).Int64("size", sz).Msg("Torrent blob already exists, skipping download")
@@ -2007,7 +1863,6 @@ func (s *Service) downloadMissingTorrents(runID int64, instanceID int, rootDir s
 
 	log.Info().Int64("totalTorrentBytes", totalTorrentBytes).Int64("runID", runID).Msg("Calculated total torrent file bytes")
 
-	// Update run metadata with actual torrent file sizes
 	ctx := context.Background()
 	if err := s.store.UpdateRunMetadata(ctx, runID, func(r *models.BackupRun) error {
 		r.TotalBytes = totalTorrentBytes
@@ -2021,12 +1876,10 @@ func (s *Service) downloadMissingTorrents(runID int64, instanceID int, rootDir s
 	s.markImportComplete(instanceID, runID)
 }
 
-// markImportComplete marks an import run as completed and cleans up progress
 func (s *Service) markImportComplete(instanceID int, runID int64) {
 	ctx := context.Background()
 	now := time.Now().UTC()
 
-	// Update run status in database
 	if err := s.store.UpdateRunMetadata(ctx, runID, func(r *models.BackupRun) error {
 		r.Status = models.BackupRunStatusSuccess
 		r.CompletedAt = &now
@@ -2037,19 +1890,13 @@ func (s *Service) markImportComplete(instanceID int, runID int64) {
 		log.Info().Int64("runID", runID).Msg("Marked import run as completed")
 	}
 
-	// Clean up progress
 	s.progressMu.Lock()
 	delete(s.progress, runID)
 	s.progressMu.Unlock()
 
-	// Notify connected clients after the progress lock is released.
 	s.emitRunActivity(instanceID, runID)
 }
 
-// backupRelPath normalizes a stored backup-relative path to a slash form
-// without the legacy "backups/" prefix. Returns "" for unsafe paths:
-// absolute (POSIX or Windows), drive-prefixed, UNC, or containing a ".."
-// path segment.
 func backupRelPath(rel string) string {
 	raw := strings.ReplaceAll(strings.TrimSpace(rel), `\`, "/")
 	if slices.Contains(strings.Split(raw, "/"), "..") {
@@ -2062,9 +1909,6 @@ func backupRelPath(rel string) string {
 	return strings.TrimPrefix(slash, "backups/")
 }
 
-// ResolveBackupPath maps a stored backup-relative path (with or without the
-// legacy "backups/" prefix) to an absolute path under the backup root.
-// Returns "" when no root is configured or the path is unsafe.
 func (s *Service) ResolveBackupPath(rel string) string {
 	slash := backupRelPath(rel)
 	if slash == "" || s.root == "" {
@@ -2103,28 +1947,19 @@ func (s *Service) loadCachedTorrent(ctx context.Context, instanceID int, hash st
 		return nil, err
 	}
 
-	// Keep the stored spelling so rows that share a blob agree on the rel
-	// path; blob refcounts compare these strings.
 	return &cachedTorrent{data: data, relPath: *rel}, nil
 }
 
-func (s *Service) cleanupTorrentBlobs(ctx context.Context, items []*models.BackupItem) {
-	if len(items) == 0 {
+func (s *Service) cleanupTorrentBlobs(ctx context.Context, blobPaths []string) {
+	if len(blobPaths) == 0 {
 		return
 	}
 
-	// Rows can reference the same blob under the canonical "backups/"-prefixed
-	// spelling or the legacy unprefixed one; both resolve to the same file, so
-	// count remaining references across both spellings before deleting.
 	seen := make(map[string]struct{})
 	var uniqueBlobs, lookup []string
 
-	for _, item := range items {
-		if item == nil || item.TorrentBlobPath == nil {
-			continue
-		}
-
-		canon := backupRelPath(*item.TorrentBlobPath)
+	for _, blobPath := range blobPaths {
+		canon := backupRelPath(blobPath)
 		if canon == "" {
 			continue
 		}
@@ -2141,9 +1976,6 @@ func (s *Service) cleanupTorrentBlobs(ctx context.Context, items []*models.Backu
 		return
 	}
 
-	// Item rows are committed only at run end, so a live run's blob reuse is
-	// invisible to the refcount, and blobs are content-addressed and shared
-	// across instances. Defer to the startup sweep while any run is active.
 	if active, err := s.store.FindIncompleteRuns(ctx); err != nil {
 		log.Warn().Err(err).Msg("Failed to check for active backup runs; skipping blob cleanup")
 		return
@@ -2154,9 +1986,6 @@ func (s *Service) cleanupTorrentBlobs(ctx context.Context, items []*models.Backu
 
 	refCounts, err := s.store.CountBlobReferencesBatch(ctx, lookup)
 	if err != nil {
-		// Unknown counts must keep the blob: deleting on error can lose a file
-		// another run still references. Startup's cleanupOrphanedBlobs sweeps
-		// anything truly unreferenced later.
 		log.Warn().Err(err).Msg("Failed to count torrent blob references; skipping blob cleanup")
 		return
 	}

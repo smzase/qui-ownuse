@@ -30,7 +30,6 @@ func NewLicenseChecker(service ValidationChecker) *Checker {
 }
 
 func (lc *Checker) StartPeriodicChecks(ctx context.Context) {
-	// Initial check
 	lc.validateLicense(ctx)
 
 	ticker := time.NewTicker(lc.checkInterval)
@@ -52,7 +51,6 @@ func (lc *Checker) validateLicense(ctx context.Context) {
 
 	isValid, err := lc.service.ValidateLicenses(ctx)
 	if err != nil {
-		// Don't change validity on network errors
 		return
 	}
 

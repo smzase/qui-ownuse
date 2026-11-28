@@ -7,9 +7,10 @@ import { isClientConnectionErrorCode } from "@/lib/sync-stream-state"
 import { useColumnDnd } from "@/hooks/torrent-table/useColumnDnd"
 import { useCompactViewSort } from "@/hooks/torrent-table/useCompactViewSort"
 import { useEffectiveServerState } from "@/hooks/torrent-table/useEffectiveServerState"
-import { useTorrentSelectionContext } from "@/contexts/TorrentSelectionContext"
+import { useTorrentSelectionContext, type ListFacts } from "@/contexts/TorrentSelectionContext"
 import { useTorrentSelection } from "@/hooks/torrent-table/useTorrentSelection"
 import { useTorrentSelectionDerivations } from "@/hooks/torrent-table/useTorrentSelectionDerivations"
+import { useRevealRow } from "@/hooks/torrent-table/useRevealRow"
 import { useTorrentTableArrowNavigation } from "@/hooks/torrent-table/useTorrentTableArrowNavigation"
 import { useTorrentTableColumns } from "@/hooks/torrent-table/useTorrentTableColumns"
 import { useTorrentTableFilterExpr } from "@/hooks/torrent-table/useTorrentTableFilterExpr"
@@ -24,38 +25,29 @@ import { usePersistedColumnSizing } from "@/hooks/usePersistedColumnSizing"
 import { usePersistedColumnSorting } from "@/hooks/usePersistedColumnSorting"
 import { usePersistedColumnVisibility } from "@/hooks/usePersistedColumnVisibility"
 import { usePersistedCompactViewState } from "@/hooks/usePersistedCompactViewState"
-import {
-  SYNCED_TORRENT_LAYOUT_KEY,
-  SYNCED_TRANSMISSION_TORRENT_LAYOUT_KEY,
-  SYNCED_UNIFIED_TORRENT_LAYOUT_KEY,
-  usePersistedTorrentLayoutSync
-} from "@/hooks/usePersistedTorrentLayoutSync"
 import { usePersistedZoomLevel } from "@/hooks/usePersistedZoomLevel"
-import { TORRENT_ACTIONS, useTorrentActions } from "@/hooks/useTorrentActions"
-import { useTorrentExporter } from "@/hooks/useTorrentExporter"
 import { useTorrentListEmptyMessage } from "@/hooks/useTorrentListEmptyMessage"
-import { TORRENT_STREAM_POLL_INTERVAL_SECONDS, useTorrentListActions, useTorrentListController } from "@/hooks/useTorrentListController"
+import { TORRENT_STREAM_POLL_INTERVAL_SECONDS, useTorrentListController } from "@/hooks/useTorrentListController"
 import { EMPTY_SIDEBAR_FILTERS, hasSidebarFilters } from "@/lib/filter-views"
-import { resolveTorrentTargetCapabilities } from "@/lib/instance-capabilities"
 import { getBackendSortField } from "@/lib/torrent-table/backend-sort-field"
+import { GROUPED_SELECT_COLUMN_WIDTH } from "@/lib/torrent-table/row-display"
 import { resolveTrackerHealthSupport } from "@/lib/tracker-health-support"
 import { formatBytes, formatBytesOrFallback } from "@/lib/utils"
 import {
-  type ColumnOrderState,
-  type ColumnSizingState,
-  type SortingState,
-  type ColumnVisibilityState,
   useTable
 } from "@tanstack/react-table"
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { useTranslation } from "react-i18next"
+import { toast } from "sonner"
 import { InstancePreferencesDialog } from "../instances/preferences/InstancePreferencesDialog"
 import { torrentTableFeatures, type TorrentRow, type TorrentTableColumnDef } from "./tanstackTableFeatures"
 import { type TableViewMode } from "./TorrentTableColumns"
 import { TorrentListEmptyState } from "./TorrentListEmptyState"
 import { type TorrentSortOptionValue } from "./torrentSortOptions"
 
+import { ColumnsMenuHeader } from "@/components/display-profiles/ColumnsMenuHeader"
+import { DisplayProfileChip } from "@/components/display-profiles/DisplayProfileChip"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {
@@ -74,10 +66,11 @@ import {
   TooltipContent,
   TooltipTrigger
 } from "@/components/ui/tooltip"
-import { useInstanceMetadata } from "@/hooks/useInstanceMetadata"
 import { useGlobalMaxRatio, useListenPort, useSubcategoriesEnabled } from "@/hooks/usePreferenceValues"
 import { useInstances } from "@/hooks/useInstances"
 import { api } from "@/lib/api"
+import { recordColumnSetupInstance } from "@/lib/client-settings"
+import { formatErrorMessage } from "@/lib/format-error-message"
 import { formatRelativeTime } from "@/lib/dateTimeUtils"
 import { useIncognitoMode } from "@/lib/incognito"
 import { isAllInstancesScope } from "@/lib/instances"
@@ -112,7 +105,6 @@ import {
   Globe,
   HardDrive,
   LayoutGrid,
-  Link2,
   Loader2,
   Rabbit,
   RefreshCcw,
@@ -129,19 +121,18 @@ import { TorrentDropZone } from "./TorrentDropZone"
 import { TableColumnHeader } from "./table/TableColumnHeader"
 import { ColumnOrderMenu } from "./ColumnOrderMenu"
 import { usePersistedStretchMode } from "@/hooks/usePersistedStretchMode"
+import { usePersistedGroupCopies } from "@/hooks/usePersistedGroupCopies"
+import { useCopyGroupRows } from "@/hooks/useCopyGroupRows"
+import { GroupCopiesToolbar } from "./table/GroupCopiesToolbar"
 import { TorrentTableRow, type CompactRowSharedProps, type TorrentRowMenuProps } from "./table/TorrentTableRow"
-import { TorrentTableDialogs } from "./table/TorrentTableDialogs"
+import { useBulkActions } from "./bulk-actions/bulk-actions-context"
 import { DEFAULT_COLUMN_ORDER, DEFAULT_COLUMN_VISIBILITY, DEFAULT_UNIFIED_COLUMN_ORDER } from "@/lib/torrent-table/default-columns"
+import { themeArea } from "@/lib/theme-areas"
 
-// Default values for persisted state hooks (module scope for stable references)
 const DEFAULT_COLUMN_SIZING = {}
 const STREAM_STATUS_TRANSITION_DELAY_MS = 800
 const NAME_COLUMN_MIN_WIDTH = 160
-// ResizeObserver fires every frame while a window or panel is dragged, and a width
-// commit from that callback re-renders the whole table at ~10x the cost of the same
-// update from an event handler. Commit once the size has settled instead.
 const STRETCH_RESIZE_SETTLE_MS = 120
-// Must match the .ss-row-gutter width in spreadsheet-chrome.css.
 const SPREADSHEET_ROW_GUTTER_WIDTH = 44
 
 function columnDefId(col: TorrentTableColumnDef): string | null {
@@ -152,35 +143,6 @@ function columnDefId(col: TorrentTableColumnDef): string | null {
 
 type StreamPhase = "connecting" | "healthy" | "reconnecting" | "fallback"
 
-interface PersistedTorrentLayout {
-  sorting: SortingState
-  columnVisibility: ColumnVisibilityState
-  columnOrder: ColumnOrderState
-  columnSizing: ColumnSizingState
-}
-
-function persistTorrentLayout(layoutKey: string | number, layout: PersistedTorrentLayout) {
-  if (typeof window === "undefined") {
-    return
-  }
-
-  const keySuffix = String(layoutKey)
-  const entries: Array<[string, unknown]> = [
-    [`qui-column-sorting:${keySuffix}`, layout.sorting],
-    [`qui-column-visibility:${keySuffix}`, layout.columnVisibility],
-    [`qui-column-order:${keySuffix}`, layout.columnOrder],
-    [`qui-column-sizing:${keySuffix}`, layout.columnSizing],
-  ]
-
-  try {
-    entries.forEach(([storageKey, value]) => {
-      localStorage.setItem(storageKey, JSON.stringify(value))
-    })
-  } catch (error) {
-    console.error("Failed to persist torrent layout:", error)
-  }
-}
-
 interface TorrentTableOptimizedProps {
   instanceId: number
   instanceIds?: number[]
@@ -188,6 +150,8 @@ interface TorrentTableOptimizedProps {
   filters: TorrentFilters
   selectedTorrent?: Torrent | null
   onTorrentSelect?: (torrent: Torrent | null) => void
+  revealTorrent?: Torrent | null
+  onRevealDone?: () => void
   addTorrentModalOpen?: boolean
   onAddTorrentModalChange?: (open: boolean) => void
   onFilteredDataUpdate?: (
@@ -213,6 +177,8 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   filters,
   selectedTorrent,
   onTorrentSelect,
+  revealTorrent,
+  onRevealDone,
   addTorrentModalOpen,
   onAddTorrentModalChange,
   onFilteredDataUpdate,
@@ -231,23 +197,13 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     [instances]
   )
   const shouldShowCategory = useCallback((torrent: Torrent) => {
-    const rowInstanceId = (torrent as Partial<CrossInstanceTorrent>).instanceId ?? instanceId
+    const rowInstanceId = "instanceId" in torrent && typeof torrent.instanceId === "number" ? torrent.instanceId : instanceId
     return instanceById.get(rowInstanceId)?.clientType !== "transmission"
   }, [instanceById, instanceId])
-  const [torrentLayoutSyncEnabled, setTorrentLayoutSyncEnabled] = usePersistedTorrentLayoutSync()
-  const syncedTorrentLayoutKey = isUnifiedView
-    ? SYNCED_UNIFIED_TORRENT_LAYOUT_KEY
-    : instance?.clientType === "transmission"
-      ? SYNCED_TRANSMISSION_TORRENT_LAYOUT_KEY
-      : SYNCED_TORRENT_LAYOUT_KEY
-  const torrentLayoutKey = torrentLayoutSyncEnabled ? syncedTorrentLayoutKey : instanceId
-  // State management
-  // Move default values outside the component for stable references
-  // (This should be at module scope, not inside the component)
-  const [sorting, setSorting] = usePersistedColumnSorting([], torrentLayoutKey)
+  useEffect(() => recordColumnSetupInstance(instanceId), [instanceId])
+  const [sorting, setSorting] = usePersistedColumnSorting([], instanceId)
   const [dropPayload, setDropPayload] = useState<AddTorrentDropPayload | null>(null)
 
-  // Instance preferences dialog state
   const [preferencesOpen, setPreferencesOpen] = useState(false)
 
   const [incognitoMode, setIncognitoMode] = useIncognitoMode()
@@ -256,19 +212,14 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   useLayoutEffect(() => {
     setStatusBarContainer(document.getElementById("qui-status-bar-container"))
   }, [])
-  const { exportTorrents, isExporting: isExportingTorrent } = useTorrentExporter({ instanceId, incognitoMode })
   const [speedUnit, setSpeedUnit] = useSpeedUnits()
   const { formatTimestamp } = useDateTimeFormatters()
   const instanceMaxRatio = useGlobalMaxRatio(instanceId)
   const listenPort = useListenPort(instanceId)
 
   const { viewMode: desktopViewMode, cycleViewMode } = usePersistedCompactViewState("desktop")
-
-  // Zoom level for the torrent list (persisted, synced with Torrents.tsx via custom event)
   const { zoomLevel, zoomIn, zoomOut, resetZoom } = usePersistedZoomLevel(100)
 
-  // Spreadsheet theme: row numbers down the left edge, with a blank corner cell
-  // in the header. Stacked (compact) rows have no column grid to number.
   const showRowGutter = useSpreadsheetDisguise() && desktopViewMode !== "compact"
 
   const { trackerIcons, trackerCustomizationLookup } = useTrackerIconCache()
@@ -289,113 +240,21 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     ])
   }, [instance?.clientType, isUnifiedView])
 
-  // These should be defined at module scope, not inside the component, to ensure stable references
-  // (If not already, move them to the top of the file)
-  // const DEFAULT_COLUMN_VISIBILITY, DEFAULT_COLUMN_ORDER, DEFAULT_COLUMN_SIZING
-
-  // Column visibility with persistence
-  const [columnVisibility, setColumnVisibility] = usePersistedColumnVisibility(DEFAULT_COLUMN_VISIBILITY, torrentLayoutKey)
-  // Column order with persistence (get default order at runtime to avoid initialization order issues)
-
-  const [stretchNameColumn, toggleStretchNameColumn] = usePersistedStretchMode(torrentLayoutKey)
-  // Latest accessor for the table's leaf column ids — reassigned after the table
-  // is created below; useColumnDnd reads it lazily at drag time.
+  const [columnVisibility, setColumnVisibility] = usePersistedColumnVisibility(DEFAULT_COLUMN_VISIBILITY, instanceId)
+  const [stretchNameColumn, toggleStretchNameColumn] = usePersistedStretchMode(instanceId)
   const leafColumnIdsRef = useRef<() => string[]>(() => [])
   const getLeafColumnIds = useCallback(() => leafColumnIdsRef.current(), [])
   const { columnOrder, setColumnOrder, sensors, onDragEnd } = useColumnDnd({
-    instanceId: torrentLayoutKey,
+    instanceId,
     defaultColumnOrder: isUnifiedView ? DEFAULT_UNIFIED_COLUMN_ORDER : DEFAULT_COLUMN_ORDER,
     getLeafColumnIds,
   })
-  // Column sizing with persistence
-  const [columnSizing, setColumnSizing] = usePersistedColumnSizing(DEFAULT_COLUMN_SIZING, torrentLayoutKey)
-  // Column filters with persistence
+  const [columnSizing, setColumnSizing] = usePersistedColumnSizing(DEFAULT_COLUMN_SIZING, instanceId)
   const [columnFilters, setColumnFilters] = usePersistedColumnFilters(instanceId)
 
-  // Delayed loading state to avoid flicker on fast loads
   const [showLoadingState, setShowLoadingState] = useState(false)
 
-  const handleTorrentLayoutSyncToggle = useCallback(() => {
-    const nextEnabled = !torrentLayoutSyncEnabled
-    persistTorrentLayout(nextEnabled ? syncedTorrentLayoutKey : instanceId, {
-      sorting,
-      columnVisibility,
-      columnOrder,
-      columnSizing,
-    })
-    setTorrentLayoutSyncEnabled(nextEnabled)
-  }, [columnOrder, columnSizing, columnVisibility, instanceId, setTorrentLayoutSyncEnabled, sorting, syncedTorrentLayoutKey, torrentLayoutSyncEnabled])
-
-  // Use the shared torrent actions hook
-  const torrentActions = useTorrentActions({
-    instanceId,
-    instanceIds,
-    onActionComplete: (action) => {
-      if (action === TORRENT_ACTIONS.DELETE) {
-        clearSelection()
-      }
-    },
-  })
-  const {
-    showDeleteDialog,
-    closeDeleteDialog,
-    deleteFiles,
-    setDeleteFiles,
-    isDeleteFilesLocked,
-    toggleDeleteFilesLock,
-    blockCrossSeeds,
-    setBlockCrossSeeds,
-    deleteCrossSeeds,
-    setDeleteCrossSeeds,
-    showTagsDialog,
-    setShowTagsDialog,
-    showCommentDialog,
-    setShowCommentDialog,
-    showCategoryDialog,
-    setShowCategoryDialog,
-    showCreateCategoryDialog,
-    setShowCreateCategoryDialog,
-    showShareLimitDialog,
-    setShowShareLimitDialog,
-    showSpeedLimitDialog,
-    setShowSpeedLimitDialog,
-    showLocationDialog,
-    setShowLocationDialog,
-    showRenameTorrentDialog,
-    setShowRenameTorrentDialog,
-    showRenameFileDialog,
-    setShowRenameFileDialog,
-    showRenameFolderDialog,
-    setShowRenameFolderDialog,
-    showRecheckDialog,
-    setShowRecheckDialog,
-    showReannounceDialog,
-    setShowReannounceDialog,
-    showTmmDialog,
-    setShowTmmDialog,
-    pendingTmmEnable,
-    showLocationWarningDialog,
-    setShowLocationWarningDialog,
-    isPending,
-    proceedToLocationDialog,
-    prepareDeleteAction,
-    prepareTagsAction,
-    prepareCommentAction,
-    prepareCategoryAction,
-    prepareCreateCategoryAction,
-    prepareShareLimitAction,
-    prepareSpeedLimitAction,
-    prepareLocationAction,
-    prepareRenameTorrentAction,
-    prepareTmmAction,
-  } = torrentActions
-
-  // Fetch metadata using shared hook
-  const { data: metadata, isLoading: isMetadataLoading } = useInstanceMetadata(instanceId, {
-    fallbackDelayMs: 0,
-  })
-  const metadataTags = metadata?.tags || []
-  const metadataCategories = metadata?.categories || {}
+  const { pick: pickBulkAction, isPending, isExporting } = useBulkActions()
 
   const navigate = useNavigate()
 
@@ -405,7 +264,8 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   const activeSortOrder: "asc" | "desc" = sorting.length > 0 ? (sorting[0].desc ? "desc" : "asc") : "desc"
   const isAllInstancesView = instanceId <= 0
 
-  // Fetch torrents data with backend sorting
+  const [groupCopiesSetting, toggleGroupCopies] = usePersistedGroupCopies()
+
   const {
     torrents,
     totalCount,
@@ -435,6 +295,10 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     streamRetryAttempt,
     isCrossSeedFiltering,
     isCrossInstanceEndpoint,
+    visibleRows,
+    groupExpansion,
+    toggleGroup,
+    copyGroupsReady,
   } = useTorrentListController({
     instanceId,
     instanceIds,
@@ -443,10 +307,9 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     search: effectiveSearch,
     sort: activeSortField,
     order: activeSortOrder,
+    groupCopies: groupCopiesSetting,
   })
 
-  // When the stream drops but rows are already on screen, the data is stale but
-  // usable, so the fallback banner degrades to amber instead of a red error.
   const hasTorrentRows = torrents.length > 0
 
   const derivedStreamPhase = useMemo<StreamPhase>(() => {
@@ -484,9 +347,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
       typeof streamRetryAttempt === "number" && streamRetryAttempt > 0 ? streamRetryAttempt : 1
     const hasClientRetryScheduled = typeof streamNextRetryAt === "number"
 
-    // Client-side connection-state codes carry no displayable text: render the
-    // localized streamStatus.* message for them. Only genuine backend payload
-    // errors (dynamic server text we cannot translate) are shown verbatim.
     const backendStreamError = streamError && !isClientConnectionErrorCode(streamError) ? streamError : null
 
     switch (stableStreamPhase) {
@@ -543,6 +403,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
           secondary: t("statusBar.streamStatus.connecting.secondary", { seconds: TORRENT_STREAM_POLL_INTERVAL_SECONDS }),
           tone: streamConnected ? ("warning" as const) : ("muted" as const),
           animate: !streamConnected,
+          dotOnly: true,
         }
     }
   }, [
@@ -560,11 +421,11 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   const streamToneStyles = useMemo(() => {
     switch (streamStatus.tone) {
       case "success":
-        return { dotClass: "bg-emerald-500 shadow-[0_0_0_2px] shadow-emerald-500/25", textClass: "text-emerald-600 dark:text-emerald-400" }
+        return { dotClass: "bg-success shadow-[0_0_0_2px] shadow-success/25", textClass: "text-success" }
       case "error":
         return { dotClass: "bg-destructive shadow-[0_0_0_2px] shadow-destructive/20", textClass: "text-destructive" }
       case "warning":
-        return { dotClass: "bg-amber-400 shadow-[0_0_0_2px] shadow-amber-400/25", textClass: "text-amber-600 dark:text-amber-400" }
+        return { dotClass: "bg-warning shadow-[0_0_0_2px] shadow-warning/25", textClass: "text-warning" }
       default:
         return { dotClass: "bg-muted-foreground/60", textClass: "text-muted-foreground" }
     }
@@ -580,22 +441,15 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   })
   const instanceSubcategoriesEnabled = useSubcategoriesEnabled(instanceId, capabilities, subcategoriesFromData)
   const allowSubcategories = isAllInstancesView? Boolean(subcategoriesFromData): instanceSubcategoriesEnabled
-  const availableTags = isCrossInstanceEndpoint ? (tags ?? metadataTags) : metadataTags
-  const availableCategories = isCrossInstanceEndpoint ? (categories ?? metadataCategories) : metadataCategories
-  const isLoadingTags = isMetadataLoading && availableTags.length === 0
-  const isLoadingCategories = isMetadataLoading && Object.keys(availableCategories).length === 0
 
-  // Delayed loading state to avoid flicker on fast loads
   useEffect(() => {
     let timeoutId: ReturnType<typeof setTimeout>
 
     if (isLoading && torrents.length === 0) {
-      // Start a timer to show loading state after 500ms
       timeoutId = setTimeout(() => {
         setShowLoadingState(true)
       }, 500)
     } else {
-      // Clear the timer and hide loading state when not loading
       setShowLoadingState(false)
     }
 
@@ -610,13 +464,11 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   const hasFilterControls = hasSidebarFilters(filters) || columnFilters.length > 0
   const emptyStateMessage = useTorrentListEmptyMessage(hasFilterControls, hasSearchQuery)
 
-  // Use torrents directly from backend (already sorted)
   const sortedTorrents = torrents
+  const sortedColumnId = sorting[0]?.id ?? "added_on"
 
   const effectiveServerState = useEffectiveServerState({ instanceId, serverState })
 
-  // Aggregate (all-instances) views have no single serverState; derive footer
-  // transfer rates from the aggregated stats totals instead of showing 0.
   const footerSpeeds = useMemo(
     () => resolveFooterSpeeds(isAllInstancesView, stats, effectiveServerState),
     [isAllInstancesView, stats, effectiveServerState]
@@ -640,7 +492,9 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     handleCheckboxPointerDown,
     handleCheckboxChange,
   } = useTorrentSelection({
-    sortedTorrents,
+    visibleTorrents: visibleRows,
+    groupExpansion,
+    groupedRows: copyGroupsReady === true,
     isReadOnly,
     isCrossInstanceEndpoint,
     instanceId,
@@ -648,8 +502,8 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   })
 
   const { selection, publishSummary } = useTorrentSelectionContext()
+  const { hasGroups, describeRow: describeCopyGroupRow } = useCopyGroupRows({ rows: torrents, expansion: groupExpansion, selection, getSelectionIdentity })
 
-  // Memoize columns to avoid unnecessary recalculations
   const { columns, torrentIdentityCounts } = useTorrentTableColumns({
     handleSelectAll,
     isSelectAllChecked,
@@ -674,9 +528,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     sortedTorrents,
   })
 
-  // Stretch mode pushes Name's width through TanStack's columnSizing rather than CSS,
-  // so header drag/resize geometry stays correct. Summed from the column defs because
-  // the table (and its getSize) does not exist yet; every def sets a size.
   const [containerWidth, setContainerWidth] = useState(0)
   const fixedColsWidth = useMemo(() => {
     return columns.reduce((sum, col) => {
@@ -687,20 +538,19 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   }, [columns, columnVisibility, columnSizing])
   const availableWidth = containerWidth - (showRowGutter ? SPREADSHEET_ROW_GUTTER_WIDTH : 0)
   const effectiveStretch = stretchNameColumn && fixedColsWidth + NAME_COLUMN_MIN_WIDTH <= availableWidth
+  const widenSelect = copyGroupsReady && columnVisibility.name === false
   const effectiveColumnSizing = useMemo(() => {
-    if (!effectiveStretch) return columnSizing
-    return { ...columnSizing, name: availableWidth - fixedColsWidth }
-  }, [effectiveStretch, columnSizing, availableWidth, fixedColsWidth])
+    const sizing = widenSelect ? { ...columnSizing, select: GROUPED_SELECT_COLUMN_WIDTH } : columnSizing
+    if (!effectiveStretch) return sizing
+    return { ...sizing, name: availableWidth - fixedColsWidth }
+  }, [effectiveStretch, columnSizing, availableWidth, fixedColsWidth, widenSelect])
 
   const table = useTable({
     features: torrentTableFeatures,
-    data: sortedTorrents,
+    data: visibleRows,
     columns,
-    // For cross-seed filtering, enable client-side sorting and filtering
-    // For regular filtering, backend handles sorting and column filters
     manualSorting: !isCrossSeedFiltering,
     manualFiltering: !isCrossSeedFiltering,
-    // Prefer stable torrent hash for row identity while keeping duplicates unique
     getRowId: (row: Torrent, index: number) => {
       const baseIdentity = row.hash ?? row.infohash_v1 ?? row.infohash_v2
       const crossInstanceId = (row as Partial<CrossInstanceTorrent>).instanceId
@@ -719,13 +569,11 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
 
       return baseIdentity
     },
-    // State management
     state: {
       sorting,
       columnSizing: effectiveColumnSizing,
       columnVisibility,
       columnOrder,
-      // Convert our custom ColumnFilter format to TanStack Table format when doing client-side filtering
       ...(isCrossSeedFiltering && {
         columnFilters: columnFilters.map(filter => ({
           id: filter.columnId,
@@ -737,12 +585,10 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     onColumnSizingChange: setColumnSizing,
     onColumnVisibilityChange: setColumnVisibility,
     onColumnOrderChange: setColumnOrder,
-    // Enable column resizing
     enableColumnResizing: true,
     columnResizeMode: "onChange" as const,
   })
 
-  // Keep the leaf-column accessor current for useColumnDnd (drag reads it lazily).
   leafColumnIdsRef.current = () => table.getAllLeafColumns().map(col => col.id)
 
   const {
@@ -763,13 +609,14 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     actionTarget,
     selectedTotalSize,
     selectedFormattedSize,
-    deleteDialogTotalSize,
-    deleteDialogFormattedSize,
+    totalSize,
+    excludedSize,
   } = useTorrentSelectionDerivations({
     selection,
     getSelectionIdentity,
     getVisibleRows: () => table.getRowModel().rows,
     sortedTorrents,
+    isGrouped: hasGroups,
     columnFiltersExpr,
     clientSideFiltering: isCrossSeedFiltering,
     filters,
@@ -791,7 +638,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   const isAltSpeedKnown = altSpeedOverride !== null || hasAltSpeedStatus
   const altSpeedEnabled = altSpeedOverride ?? serverAltSpeedEnabled ?? false
   const AltSpeedIcon = altSpeedEnabled ? Turtle : Rabbit
-  const altSpeedIconClass = isAltSpeedKnown ? altSpeedEnabled ? "text-destructive" : "text-green-500" : "text-muted-foreground"
+  const altSpeedIconClass = isAltSpeedKnown ? altSpeedEnabled ? "text-destructive" : "text-success" : "text-muted-foreground"
 
   useEffect(() => {
     setAltSpeedOverride(null)
@@ -803,6 +650,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
       queryClient.invalidateQueries({ queryKey: ["torrents-list", instanceId] })
       queryClient.invalidateQueries({ queryKey: ["alternative-speed-limits", instanceId] })
     },
+    onError: (error: Error) => toast.error(incognitoMode ? t("common:errors.altSpeedToggleHidden") : t("common:errors.altSpeedToggle", { message: formatErrorMessage(error.message) })),
   })
 
   useEffect(() => {
@@ -814,8 +662,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
       setAltSpeedOverride(null)
     }
   }, [serverAltSpeedEnabled, altSpeedOverride])
-
-  // Poll for async cross-seed filtering status updates
 
 
   const handleToggleAltSpeedLimits = useCallback(async () => {
@@ -847,10 +693,19 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
   const isFirewalled = normalizedConnectionStatus === "firewalled"
   const ConnectionStatusIcon = isConnectable ? Globe : isFirewalled ? BrickWallFire : hasConnectionStatus ? Ban : Globe
   const connectionStatusTooltip = hasConnectionStatus ? `${isConnectable ? t("statusBar.connectionConnectable") : connectionStatusDisplay}${listenPort ? `. ${t("statusBar.connectionPort", { port: listenPort })}` : ""}` : t("statusBar.connectionUnknown")
-  const connectionStatusIconClass = hasConnectionStatus ? isConnectable ? "text-green-500" : isFirewalled ? "text-amber-500" : "text-destructive" : "text-muted-foreground"
+  const connectionStatusIconClass = hasConnectionStatus ? isConnectable ? "text-success" : isFirewalled ? "text-warning" : "text-destructive" : "text-muted-foreground"
   const connectionStatusAriaLabel = hasConnectionStatus ? t("statusBar.connectionAriaLabel", { status: connectionStatusDisplay || formattedConnectionStatus }) : t("statusBar.connectionAriaLabelUnknown")
 
-  // Fire parent-facing notifications when filtered data or selection changes
+  const listFacts = useMemo<ListFacts>(() => ({
+    isCrossInstance: Boolean(isCrossInstanceEndpoint),
+    categories,
+    tags,
+    allowSubcategories,
+    capabilities,
+    sortField: activeSortField,
+    sortOrder: activeSortOrder,
+  }), [isCrossInstanceEndpoint, categories, tags, allowSubcategories, capabilities, activeSortField, activeSortOrder])
+
   useTorrentTableNotifications({
     onFilteredDataUpdate,
     isLoading,
@@ -864,17 +719,16 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     supportsTrackerHealth,
     onSelectionChange: publishSummary,
     actionTarget,
-    selectedTotalSize,
+    totalSize,
+    excludedSize,
+    instanceIds,
+    listFacts,
   })
 
-  // Callback for context menu to fetch field values on demand: explicit
-  // selection when given, otherwise the active filter scope (select-all).
   const fetchTorrentField = useCallback(async (
     field: TorrentFieldName,
     selection?: TorrentFieldSelection
   ): Promise<string[]> => {
-    // The scope is only read without an explicit selection, so this is the
-    // select-all part of the Action target, like a bulk action (#1925).
     const scope: TorrentFieldScope = {
       isCrossInstance: isCrossInstanceEndpoint ?? false,
       sort: activeSortField,
@@ -885,7 +739,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     return response.values
   }, [instanceId, selectAllTarget, activeSortField, activeSortOrder, isCrossInstanceEndpoint])
 
-  // Virtualization setup with progressive loading
   const { rows } = table.getRowModel()
 
   const {
@@ -904,7 +757,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     isLoadingMore,
   })
 
-  // Layout effect so the first paint already has the stretched Name width.
   useLayoutEffect(() => {
     const el = parentRef.current
     if (!el) return
@@ -921,7 +773,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     }
   }, [parentRef])
 
-  // Keyed on the state that changes widths, not on the per-render `table` object.
   const minTableWidth = useMemo(() => {
     return table.getVisibleLeafColumns().reduce((width, col) => {
       return width + col.getSize()
@@ -934,13 +785,14 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     onFilterChange?.(EMPTY_SIDEBAR_FILTERS)
   }, [setColumnFilters, onFilterChange])
 
-  // The controller starts the list again at the first rows; scroll to them.
   useEffect(() => {
     if (parentRef.current) {
       parentRef.current.scrollTop = 0
     }
     virtualizer.scrollToOffset(0)
   }, [listKey, parentRef, virtualizer])
+
+  useRevealRow({ target: revealTorrent, rows, totalCount, safeLoadedRows, isLoading, loadMore: reportNearEnd, virtualizer, getSelectionIdentity, onDone: onRevealDone })
 
   useTorrentTableArrowNavigation({
     rows,
@@ -961,45 +813,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     selectAll,
   })
 
-  // Dialog wiring: each wrapper passes its value with the Action target to the handler.
-  const targetCapabilities = useMemo(() => resolveTorrentTargetCapabilities({
-    torrents: actionTarget.previewTorrents,
-    fallbackInstanceId: instanceId,
-    instanceIds,
-    isAllSelected: actionTarget.kind === "selectAll",
-    instances,
-  }), [actionTarget, instanceId, instanceIds, instances])
-  const {
-    crossSeedWarning,
-    hasCrossSeedTag,
-    renameHash,
-    runAction,
-    handleExportWrapper,
-    handleDeleteWrapper,
-    handleSetCommentWrapper,
-    handleTagsWrapper,
-    handleSetCategoryWrapper,
-    handleSetLocationWrapper,
-    handleRenameTorrentWrapper,
-    handleRenameFileWrapper,
-    handleRenameFolderWrapper,
-    prepareRecheckWrapper,
-    prepareReannounceWrapper,
-    handleRecheckWrapper,
-    handleReannounceWrapper,
-    handleTmmConfirmWrapper,
-    handleSetShareLimitWrapper,
-    handleSetSpeedLimitsWrapper,
-  } = useTorrentListActions({
-    instanceId,
-    actionTarget,
-    supportsQbittorrentOnlyActions: targetCapabilities.supportsQbittorrentOnlyActions,
-    actions: torrentActions,
-    exportTorrents,
-    sort: activeSortField,
-    order: activeSortOrder,
-  })
-
   const handleDropPayload = useCallback((payload: AddTorrentDropPayload) => {
     setDropPayload(payload)
     onAddTorrentModalChange?.(true)
@@ -1009,12 +822,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     setDropPayload(null)
   }, [])
 
-  // Latest-ref for the row interaction handlers: rows are memoized, so these
-  // handlers must keep one identity for the lifetime of the table while still
-  // reading current state at click time. Assigned during render, same pattern
-  // as leafColumnIdsRef above.
   const rowInteraction = {
-    // v9's useTable returns a new table object every render; read it here, never from a dep array.
     table,
     isReadOnly,
     effectiveSelectionCount,
@@ -1028,7 +836,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
 
   const handleRowClick = useCallback((e: React.MouseEvent, row: TorrentRow, isSelected: boolean, isRowSelected: boolean) => {
     const s = rowInteractionRef.current
-    // Don't select when clicking checkbox or its wrapper
     const target = e.target as HTMLElement
     if (target.closest("[data-slot=\"checkbox\"]") || target.closest("[role=\"checkbox\"]") || target.closest(".p-1.-m-1")) {
       return
@@ -1043,31 +850,25 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     const allRows = s.table.getRowModel().rows
     const currentIndex = allRows.findIndex(r => r.id === row.id)
 
-    // Handle shift-click for range selection - EXACTLY like checkbox
     if (e.shiftKey) {
-      e.preventDefault() // Prevent text selection
+      e.preventDefault()
       if (lastSelectedIndexRef.current !== null) {
         const start = Math.min(lastSelectedIndexRef.current, currentIndex)
         const end = Math.max(lastSelectedIndexRef.current, currentIndex)
         s.tickRows(allRows.slice(start, end + 1), true)
-        // Don't update lastSelectedIndexRef on shift-click (keeps anchor stable)
       } else {
-        // No anchor - just select this row
         s.tickRows([row], true)
         lastSelectedIndexRef.current = currentIndex
       }
       return
     }
 
-    // Ctrl/Cmd click - toggle single row EXACTLY like checkbox
     if (e.ctrlKey || e.metaKey) {
       s.tickRows([row], !isRowSelected)
       lastSelectedIndexRef.current = currentIndex
       return
     }
 
-    // Plain click - select only this torrent and open details panel.
-    // Re-clicking the focused row when it is the only selection toggles both details and selection off.
     if (isSelected && isRowSelected && s.effectiveSelectionCount <= 1) {
       s.clearSelection()
       s.onTorrentSelect?.(null)
@@ -1075,7 +876,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     }
 
     s.selectOnly(torrent, currentIndex)
-    // The page closes the panel when it gets the open torrent again.
     if (!isSelected) {
       s.onTorrentSelect?.(torrent)
     }
@@ -1086,16 +886,11 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     if (s.isReadOnly) {
       return
     }
-    // A row outside the selection replaces it, so the menu acts on that row only.
     if (!isRowSelected) {
       s.selectOnly(row.original, s.table.getRowModel().rows.findIndex(r => r.id === row.id))
     }
   }, [])
 
-  // One context-menu props bundle shared by every row, memoized so the row memo
-  // compares a single reference. A member changing (selection, capabilities,
-  // pending state) re-renders the rows, which is exactly when menu content can
-  // differ.
   const rowMenuProps = useMemo<TorrentRowMenuProps>(() => ({
     instanceId,
     instanceIds,
@@ -1103,33 +898,17 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
     readOnly: isReadOnly,
     actionTarget,
     onTorrentSelect,
-    onAction: runAction,
-    onPrepareDelete: prepareDeleteAction,
-    onPrepareTags: prepareTagsAction,
-    onPrepareComment: prepareCommentAction,
-    onPrepareCategory: prepareCategoryAction,
-    onPrepareCreateCategory: prepareCreateCategoryAction,
-    onPrepareShareLimit: prepareShareLimitAction,
-    onPrepareSpeedLimits: prepareSpeedLimitAction,
-    onPrepareLocation: prepareLocationAction,
-    onPrepareRenameTorrent: prepareRenameTorrentAction,
-    onPrepareRecheck: prepareRecheckWrapper,
-    onPrepareReannounce: prepareReannounceWrapper,
-    onPrepareTmm: prepareTmmAction,
-    availableCategories,
-    onSetCategory: handleSetCategoryWrapper,
+    onPick: pickBulkAction,
     isPending,
-    onExport: handleExportWrapper,
-    isExporting: isExportingTorrent,
+    isExporting,
     capabilities,
-    useSubcategories: allowSubcategories,
     canCrossSeedSearch,
     onCrossSeedSearch,
     isCrossSeedSearching,
     onManualCrossSeed,
     onFilterChange,
     onFetchTorrentField: fetchTorrentField,
-  }), [instanceId, instanceIds, instances, isReadOnly, actionTarget, onTorrentSelect, runAction, prepareDeleteAction, prepareTagsAction, prepareCommentAction, prepareCategoryAction, prepareCreateCategoryAction, prepareShareLimitAction, prepareSpeedLimitAction, prepareLocationAction, prepareRenameTorrentAction, prepareRecheckWrapper, prepareReannounceWrapper, prepareTmmAction, availableCategories, handleSetCategoryWrapper, isPending, handleExportWrapper, isExportingTorrent, capabilities, allowSubcategories, canCrossSeedSearch, onCrossSeedSearch, isCrossSeedSearching, onManualCrossSeed, onFilterChange, fetchTorrentField])
+  }), [instanceId, instanceIds, instances, isReadOnly, actionTarget, onTorrentSelect, pickBulkAction, isPending, isExporting, capabilities, canCrossSeedSearch, onCrossSeedSearch, isCrossSeedSearching, onManualCrossSeed, onFilterChange, fetchTorrentField])
 
   const showCompactCheckbox = table.getColumn("select")?.getIsVisible() !== false
   const compactRowProps = useMemo<CompactRowSharedProps>(() => ({
@@ -1152,18 +931,15 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
         enabled={!isReadOnly && sortedTorrents.length > 0}
       />
       <div className="relative h-full flex flex-col">
-        {/* Search and Actions */}
         <div className="flex flex-col gap-2 flex-shrink-0">
-          {/* Search bar row */}
           <div className="flex items-center gap-1 sm:gap-2">
-            {/* Action buttons - now handled by Management Bar in Header */}
             <div className="flex gap-1 sm:gap-2 flex-shrink-0">
 
-              {/* Column controls next to search via portal, with inline fallback */}
               {(() => {
                 const container = typeof document !== "undefined" ? document.getElementById("header-search-actions") : null
                 const actions = (
                   <>
+                    <GroupCopiesToolbar groupCopies={groupCopiesSetting} onToggleGroupCopies={toggleGroupCopies} />
                     {desktopViewMode === "compact" && compactSortOptions.length > 0 && (
                       <div className="flex items-center">
                         <DropdownMenu>
@@ -1233,7 +1009,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                         <TooltipTrigger
                           asChild
                           onFocus={(e) => {
-                            // Prevent tooltip from showing on focus - only show on hover
                             e.preventDefault()
                           }}
                         >
@@ -1251,31 +1026,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                       </Tooltip>
                     )}
 
-                    {/* Layout sync toggle */}
-                    <Tooltip>
-                      <TooltipTrigger
-                        asChild
-                        onFocus={(e) => {
-                          e.preventDefault()
-                        }}
-                      >
-                        <Button
-                          variant={torrentLayoutSyncEnabled ? "secondary" : "outline"}
-                          size="icon"
-                          className="h-8 w-8"
-                          onClick={handleTorrentLayoutSyncToggle}
-                          aria-label={t("tableView.syncLayout")}
-                          aria-pressed={torrentLayoutSyncEnabled}
-                        >
-                          <Link2 className="h-4 w-4" />
-                          <span className="sr-only">{t("tableView.syncLayout")}</span>
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>
-                        {torrentLayoutSyncEnabled ? t("tableView.layoutSyncEnabled") : t("tableView.layoutSyncDisabled")}
-                      </TooltipContent>
-                    </Tooltip>
-
                     {desktopViewMode !== "compact" && (
                       <>
                         <Tooltip disableHoverableContent={true}>
@@ -1283,7 +1033,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                             <Button
                               variant="outline"
                               size="icon"
-                              // Muted while the preference is on but the visible columns do not leave room for Name.
                               className={stretchNameColumn && !effectiveStretch ? "text-muted-foreground" : undefined}
                               onClick={toggleStretchNameColumn}
                             >
@@ -1306,7 +1055,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                             <TooltipTrigger
                               asChild
                               onFocus={(e) => {
-                                // Prevent tooltip from showing on focus - only show on hover
                                 e.preventDefault()
                               }}
                             >
@@ -1322,8 +1070,8 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                             </TooltipTrigger>
                             <TooltipContent>{t("tableView.toggleColumns")}</TooltipContent>
                           </Tooltip>
-                          <DropdownMenuContent align="end" className="w-52">
-                            <DropdownMenuLabel>{t("tableView.toggleColumns")}</DropdownMenuLabel>
+                          <DropdownMenuContent align="end" className="w-64">
+                            <ColumnsMenuHeader instanceId={instanceId} instanceName={instance?.name} />
                             <DropdownMenuSeparator />
                             <ColumnOrderMenu
                               table={table}
@@ -1355,19 +1103,17 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
           </div>
         </div>
 
-        {/* Table container */}
         <div className="flex flex-col flex-1 min-h-0 mt-2 sm:mt-0 overflow-hidden">
-          {/* Virtual scroll container with paint containment optimization for improved rendering performance */}
           <TorrentDropZone
             ref={parentRef}
+            {...themeArea("torrent-table")}
             className="relative flex-1 overflow-auto scrollbar-thin select-none will-change-transform contain-paint"
             role="grid"
             aria-label={t("tableView.tableAriaLabel")}
-            aria-rowcount={totalCount}
+            aria-rowcount={copyGroupsReady ? -1 : totalCount}
             aria-colcount={table.getVisibleLeafColumns().length}
             onDropPayload={handleDropPayload}
           >
-            {/* Loading overlay - positioned absolute to scroll container */}
             {torrents.length === 0 && showLoadingState && (
               <div className="absolute inset-0 flex items-center justify-center bg-background/80 backdrop-blur-sm z-50 animate-in fade-in duration-300">
                 <div className="text-center animate-in zoom-in-95 duration-300">
@@ -1392,7 +1138,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
             )}
 
             <div style={{ position: "relative", minWidth: "min-content" }}>
-              {/* Header - show in normal and dense table views */}
               <TableColumnHeader
                 table={table}
                 sensors={sensors}
@@ -1405,10 +1150,8 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                 stretchedColumnId={effectiveStretch ? "name" : undefined}
               />
 
-              {/* Body */}
               <div
                 onClick={(e) => {
-                  // Click on empty table space clears all selection.
                   if (e.target !== e.currentTarget) {
                     return
                   }
@@ -1434,6 +1177,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                   const rowInstanceID = (torrent as Partial<CrossInstanceTorrent>).instanceId ?? instanceId
                   const isSelected = selectedTorrent?.hash === torrent.hash && selectedInstanceID === rowInstanceID
                   const isRowSelected = isTorrentSelected(torrent)
+                  const copyGroup = describeCopyGroupRow(torrent)
 
                   return (
                     <TorrentTableRow
@@ -1455,6 +1199,15 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                       compact={compactRowProps}
                       onRowClick={handleRowClick}
                       onRowContextMenu={handleRowContextMenu}
+                      copyGroupId={copyGroup.groupId}
+                      copyGroupOpen={copyGroup.open}
+                      copies={copyGroup.copies}
+                      hiddenCopyProblem={copyGroup.hiddenProblem}
+                      hiddenCopyTicks={copyGroup.hiddenTicks}
+                      sortedTorrent={copyGroup.sortedTorrent}
+                      sortedColumnId={copyGroup.sortedTorrent ? sortedColumnId : undefined}
+                      nestedCopy={copyGroup.nestedCopy}
+                      onToggleCopyGroup={toggleGroup}
                     />
                   )
                 })}
@@ -1462,16 +1215,18 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
             </div>
           </TorrentDropZone>
 
-          {/* Status bar */}
           {(() => {
             const statusBarContent = (
               <div className="flex flex-wrap items-center justify-between gap-2 px-2 py-1.5 border-t flex-shrink-0 select-none">
                 <div className="flex items-center gap-3 text-xs text-muted-foreground">
-                  {/* Compact SSE status */}
                   {hasStreamStatusDetails ? (
                     <Tooltip>
                       <TooltipTrigger asChild>
-                        <div className="flex items-center gap-1.5 cursor-default text-[11px]">
+                        <div
+                          className="flex items-center gap-1.5 cursor-default text-[11px]"
+                          role={streamStatus.dotOnly ? "img" : undefined}
+                          aria-label={streamStatus.dotOnly ? streamStatus.label : undefined}
+                        >
                           <span
                             className={cn(
                               "h-1.5 w-1.5 rounded-full transition",
@@ -1479,7 +1234,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                               streamStatus.animate && "animate-pulse"
                             )}
                           />
-                          {hasStreamStatusLabel && (
+                          {hasStreamStatusLabel && !streamStatus.dotOnly && (
                             <span className={cn("opacity-80", streamToneStyles.textClass)}>{streamStatus.label}</span>
                           )}
                         </div>
@@ -1510,7 +1265,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                           {isAllSelected && excludedFromSelectAll.size === 0 ? t("statusBar.allSelected") : t("statusBar.selected", { count: effectiveSelectionCount })}
                           {selectedTotalSize > 0 && <> • {selectedFormattedSize}</>}
                         </span>
-                        {/* Keyboard shortcuts helper - only show on desktop */}
                         <Tooltip>
                           <TooltipTrigger asChild>
                             <span className="hidden sm:inline-block ml-2 text-xs opacity-70 cursor-help">
@@ -1527,7 +1281,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                       </>
                     ) : (
                       <>
-                        {/* Show special loading message when fetching without cache (cold load) */}
                         {isLoading && !isCachedData && !isStaleData && torrents.length === 0 ? (
                           <>
                             <Loader2 className="h-3 w-3 animate-spin inline mr-1"/>
@@ -1550,6 +1303,12 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                       </>
                     )}
                   </div>
+                  {copyGroupsReady === false && (
+                    <span className="flex items-center gap-1 opacity-70">
+                      <Loader2 className="h-3 w-3 animate-spin"/>
+                      {t("copyGroups.grouping")}
+                    </span>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
@@ -1579,8 +1338,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                         {speedUnit === "bytes" ? t("statusBar.switchToBits") : t("statusBar.switchToBytes")}
                       </TooltipContent>
                     </Tooltip>
-                    {/* Alternative speed limits are per-instance; the aggregate scope has
-                        no single instance to toggle (and no serverState to read status from). */}
                     {!isAllInstancesView && (
                       <Tooltip>
                         <TooltipTrigger asChild>
@@ -1616,14 +1373,13 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                               e.preventDefault()
                               e.stopPropagation()
                               void navigate({
-                                to: "/instances/$instanceId",
-                                params: { instanceId: String(instanceId) },
+                                to: "/automations",
                                 search: { tab: "reannounce" },
                               })
                             }}
                             className="h-6 w-6 text-muted-foreground hover:text-accent-foreground"
                           >
-                            <RefreshCcw className="h-4 w-4 text-green-500" />
+                            <RefreshCcw className="h-4 w-4 text-success" />
                           </Button>
                         </TooltipTrigger>
                         <TooltipContent>{t("statusBar.reannounceEnabled")}</TooltipContent>
@@ -1631,6 +1387,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                     )}
                   </div>
                   <div className="flex items-center gap-2 pr-2 border-r last:border-r-0 last:pr-0">
+                    <DisplayProfileChip />
                     <Button
                       variant="ghost"
                       size="sm"
@@ -1675,10 +1432,10 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                       <TooltipTrigger asChild>
                         <Button
                           variant="ghost"
-                          size="sm"
+                          size="icon"
                           onClick={zoomOut}
                           disabled={zoomLevel <= 50}
-                          className="h-6 w-6 p-0 text-muted-foreground hover:text-accent-foreground"
+                          className="h-6 w-6"
                         >
                           <ZoomOut className="h-3 w-3" />
                         </Button>
@@ -1689,9 +1446,9 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                       <TooltipTrigger asChild>
                         <Button
                           variant="ghost"
-                          size="sm"
+                          size="xs"
                           onClick={resetZoom}
-                          className="h-6 px-1.5 text-xs text-muted-foreground hover:text-accent-foreground"
+                          className="h-6"
                         >
                           {zoomLevel}%
                         </Button>
@@ -1702,10 +1459,10 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                       <TooltipTrigger asChild>
                         <Button
                           variant="ghost"
-                          size="sm"
+                          size="icon"
                           onClick={zoomIn}
                           disabled={zoomLevel >= 200}
-                          className="h-6 w-6 p-0 text-muted-foreground hover:text-accent-foreground"
+                          className="h-6 w-6"
                         >
                           <ZoomIn className="h-3 w-3" />
                         </Button>
@@ -1732,7 +1489,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
                         <TooltipTrigger asChild>
                           <Badge
                             variant="outline"
-                            className="gap-1 px-1.5 py-0.5 text-[11px] leading-none text-muted-foreground"
+                            size="sm"
                             aria-label={t("statusBar.externalIpAddresses")}
                           >
                             <EthernetPort className="h-3.5 w-3.5 text-muted-foreground" />
@@ -1785,78 +1542,6 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
           })()}
         </div>
 
-        <TorrentTableDialogs
-          instanceId={instanceId}
-          instances={instances}
-          actionTarget={actionTarget}
-          isPending={isPending}
-          showDeleteDialog={showDeleteDialog}
-          closeDeleteDialog={closeDeleteDialog}
-          showCommentDialog={showCommentDialog}
-          setShowCommentDialog={setShowCommentDialog}
-          showTagsDialog={showTagsDialog}
-          setShowTagsDialog={setShowTagsDialog}
-          showCategoryDialog={showCategoryDialog}
-          setShowCategoryDialog={setShowCategoryDialog}
-          showCreateCategoryDialog={showCreateCategoryDialog}
-          setShowCreateCategoryDialog={setShowCreateCategoryDialog}
-          showShareLimitDialog={showShareLimitDialog}
-          setShowShareLimitDialog={setShowShareLimitDialog}
-          showSpeedLimitDialog={showSpeedLimitDialog}
-          setShowSpeedLimitDialog={setShowSpeedLimitDialog}
-          showLocationDialog={showLocationDialog}
-          setShowLocationDialog={setShowLocationDialog}
-          showRenameTorrentDialog={showRenameTorrentDialog}
-          setShowRenameTorrentDialog={setShowRenameTorrentDialog}
-          showRenameFileDialog={showRenameFileDialog}
-          setShowRenameFileDialog={setShowRenameFileDialog}
-          showRenameFolderDialog={showRenameFolderDialog}
-          setShowRenameFolderDialog={setShowRenameFolderDialog}
-          showRecheckDialog={showRecheckDialog}
-          setShowRecheckDialog={setShowRecheckDialog}
-          showReannounceDialog={showReannounceDialog}
-          setShowReannounceDialog={setShowReannounceDialog}
-          showTmmDialog={showTmmDialog}
-          setShowTmmDialog={setShowTmmDialog}
-          pendingTmmEnable={pendingTmmEnable}
-          showLocationWarningDialog={showLocationWarningDialog}
-          setShowLocationWarningDialog={setShowLocationWarningDialog}
-          deleteFiles={deleteFiles}
-          setDeleteFiles={setDeleteFiles}
-          isDeleteFilesLocked={isDeleteFilesLocked}
-          toggleDeleteFilesLock={toggleDeleteFilesLock}
-          blockCrossSeeds={blockCrossSeeds}
-          setBlockCrossSeeds={setBlockCrossSeeds}
-          deleteCrossSeeds={deleteCrossSeeds}
-          setDeleteCrossSeeds={setDeleteCrossSeeds}
-          handleDeleteWrapper={handleDeleteWrapper}
-          handleSetCommentWrapper={handleSetCommentWrapper}
-          handleTagsWrapper={handleTagsWrapper}
-          handleSetCategoryWrapper={handleSetCategoryWrapper}
-          handleSetShareLimitWrapper={handleSetShareLimitWrapper}
-          handleSetSpeedLimitsWrapper={handleSetSpeedLimitsWrapper}
-          handleSetLocationWrapper={handleSetLocationWrapper}
-          renameHash={renameHash}
-          handleRenameTorrentWrapper={handleRenameTorrentWrapper}
-          handleRenameFileWrapper={handleRenameFileWrapper}
-          handleRenameFolderWrapper={handleRenameFolderWrapper}
-          handleRecheckWrapper={handleRecheckWrapper}
-          handleReannounceWrapper={handleReannounceWrapper}
-          handleTmmConfirmWrapper={handleTmmConfirmWrapper}
-          proceedToLocationDialog={proceedToLocationDialog}
-          deleteDialogTotalSize={deleteDialogTotalSize}
-          deleteDialogFormattedSize={deleteDialogFormattedSize}
-          crossSeedWarning={crossSeedWarning}
-          hasCrossSeedTag={hasCrossSeedTag}
-          availableTags={availableTags}
-          availableCategories={availableCategories}
-          isLoadingTags={isLoadingTags}
-          isLoadingCategories={isLoadingCategories}
-          allowSubcategories={allowSubcategories}
-          capabilities={capabilities}
-        />
-
-        {/* Instance Preferences Dialog */}
         {instance && instanceId > 0 && (
           <InstancePreferencesDialog
             open={preferencesOpen}
@@ -1866,13 +1551,7 @@ export const TorrentTableOptimized = memo(function TorrentTableOptimized({
           />
         )}
 
-        {/* Scroll to top button*/}
-        <div className="hidden lg:block">
-          <ScrollToTopButton
-            scrollContainerRef={parentRef}
-            className="bottom-4 right-6"
-          />
-        </div>
+        <ScrollToTopButton scrollContainerRef={parentRef} />
       </div>
     </>
   )

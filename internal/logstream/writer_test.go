@@ -6,8 +6,10 @@ package logstream
 import (
 	"bytes"
 	"io"
+	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestSwitchableWriter_Write(t *testing.T) {
@@ -24,7 +26,6 @@ func TestSwitchableWriter_Write(t *testing.T) {
 		t.Errorf("expected 'hello world\\n', got %q", buf.String())
 	}
 
-	// Check that line was captured to hub
 	history := hub.History(10)
 	if len(history) != 1 {
 		t.Errorf("expected 1 line in hub, got %d", len(history))
@@ -62,19 +63,16 @@ func TestSwitchableWriter_PartialLines(t *testing.T) {
 	hub := NewHub(100)
 	sw := NewSwitchableWriter(&buf, hub)
 
-	// Write partial line
 	_, err := sw.Write([]byte("partial"))
 	if err != nil {
 		t.Fatalf("Write error: %v", err)
 	}
 
-	// No complete line yet
 	history := hub.History(10)
 	if len(history) != 0 {
 		t.Errorf("expected 0 lines, got %d", len(history))
 	}
 
-	// Complete the line
 	_, err = sw.Write([]byte(" complete\n"))
 	if err != nil {
 		t.Fatalf("Write error: %v", err)
@@ -94,16 +92,13 @@ func TestSwitchableWriter_Swap(t *testing.T) {
 	hub := NewHub(100)
 	sw := NewSwitchableWriter(&buf1, hub)
 
-	// Write to first buffer
 	_, err := sw.Write([]byte("first\n"))
 	if err != nil {
 		t.Fatalf("Write error: %v", err)
 	}
 
-	// Swap to second buffer
 	sw.Swap(&buf2, nil)
 
-	// Write to second buffer
 	_, err = sw.Write([]byte("second\n"))
 	if err != nil {
 		t.Fatalf("Write error: %v", err)
@@ -122,23 +117,19 @@ func TestSwitchableWriter_SwapCloser(t *testing.T) {
 	hub := NewHub(100)
 	sw := NewSwitchableWriter(&buf, hub)
 
-	// Create a mock closer
 	closed := false
 	mockCloser := &mockWriter{
 		w:       &bytes.Buffer{},
 		closeFn: func() error { closed = true; return nil },
 	}
 
-	// Swap with a closer
 	sw.Swap(mockCloser.w, mockCloser)
 
-	// Swap again, should return the old closer
 	oldCloser := sw.Swap(&buf, nil)
 	if oldCloser == nil {
 		t.Error("expected to get old closer back")
 	}
 
-	// Close the old closer
 	if err := oldCloser.Close(); err != nil {
 		t.Errorf("close error: %v", err)
 	}
@@ -165,7 +156,6 @@ func (m *mockWriter) Close() error {
 }
 
 func TestSwitchableWriter_ConcurrentWrite(t *testing.T) {
-	// Use a thread-safe writer for the test
 	hub := NewHub(1000)
 	sw := NewSwitchableWriter(&safeBuffer{}, hub)
 
@@ -183,13 +173,11 @@ func TestSwitchableWriter_ConcurrentWrite(t *testing.T) {
 
 	wg.Wait()
 
-	// Verify all lines were captured
-	if hub.Count() != 1000 {
-		t.Errorf("expected 1000 lines, got %d", hub.Count())
+	if got := len(hub.History(0)); got != 1000 {
+		t.Errorf("expected 1000 lines, got %d", got)
 	}
 }
 
-// safeBuffer is a thread-safe bytes.Buffer for testing.
 type safeBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -212,5 +200,38 @@ func TestSwitchableWriter_NilHub(t *testing.T) {
 
 	if buf.String() != "test\n" {
 		t.Errorf("expected 'test\\n', got %q", buf.String())
+	}
+}
+
+func TestSwitchableWriter_KeepsAtMostMaxLineBytesOfALine(t *testing.T) {
+	var buf bytes.Buffer
+	hub := NewHub(100)
+	sw := NewSwitchableWriter(&buf, hub)
+
+	long := `{"level":"warn","user_agent":"` + strings.Repeat("é", 1<<20) + `"}`
+	_, err := sw.Write([]byte(long + "\nshort\n"))
+	if err != nil {
+		t.Fatalf("Write error: %v", err)
+	}
+
+	if buf.Len() != len(long)+len("\nshort\n") {
+		t.Errorf("the target got %d bytes, want the whole input", buf.Len())
+	}
+
+	history := hub.History(10)
+	if len(history) != 2 {
+		t.Fatalf("expected 2 lines in hub, got %d", len(history))
+	}
+	if len(history[0]) > 64<<10 {
+		t.Errorf("the hub keeps %d bytes of one line, want at most 64 KiB", len(history[0]))
+	}
+	if !strings.HasPrefix(history[0], `{"level":"warn","user_agent":"éé`) {
+		t.Errorf("the kept line lost its start: %q", history[0][:40])
+	}
+	if !utf8.ValidString(history[0]) {
+		t.Error("the kept line is cut inside a character")
+	}
+	if history[1] != "short" {
+		t.Errorf("expected 'short', got %q", history[1])
 	}
 }

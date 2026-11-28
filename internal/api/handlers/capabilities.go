@@ -9,7 +9,6 @@ import (
 	internalqbittorrent "github.com/autobrr/qui/internal/qbittorrent"
 )
 
-// InstanceCapabilitiesResponse describes supported features for an instance.
 type InstanceCapabilitiesResponse struct {
 	SupportsTorrentCreation     bool   `json:"supportsTorrentCreation"`
 	SupportsTorrentExport       bool   `json:"supportsTorrentExport"`
@@ -30,13 +29,13 @@ type InstanceCapabilitiesResponse struct {
 	SupportsSetRSSFeedURL       bool   `json:"supportsSetRSSFeedURL"`
 	SupportsShareLimitsAction   bool   `json:"supportsShareLimitsAction"`
 	SupportsShareLimitsMode     bool   `json:"supportsShareLimitsMode"`
+	SupportsFreeSpaceAtPath     bool   `json:"supportsFreeSpaceAtPath"`
 	SupportsLiveReannounce      bool   `json:"supportsLiveReannounce"`
 	SupportsListFieldsV5        bool   `json:"supportsListFieldsV5"`
 	SupportsListCreatedBy       bool   `json:"supportsListCreatedBy"`
 	WebAPIVersion               string `json:"webAPIVersion,omitempty"`
 }
 
-// NewInstanceCapabilitiesResponse creates a response payload from a qBittorrent client.
 func NewInstanceCapabilitiesResponse(client *internalqbittorrent.Client) InstanceCapabilitiesResponse {
 	return InstanceCapabilitiesResponse{
 		SupportsTorrentCreation:     client.Supports(internalqbittorrent.CapTorrentCreation),
@@ -61,6 +60,7 @@ func NewInstanceCapabilitiesResponse(client *internalqbittorrent.Client) Instanc
 		SupportsLiveReannounce:      client.Supports(internalqbittorrent.CapLiveReannounce),
 		SupportsListFieldsV5:        client.Supports(internalqbittorrent.CapListFieldsV5),
 		SupportsListCreatedBy:       client.Supports(internalqbittorrent.CapListCreatedBy),
+		SupportsFreeSpaceAtPath:     client.Supports(internalqbittorrent.CapFreeSpaceAtPath),
 		WebAPIVersion:               client.GetWebAPIVersion(),
 	}
 }

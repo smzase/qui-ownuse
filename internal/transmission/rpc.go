@@ -165,7 +165,7 @@ func (c *rpcClient) call(ctx context.Context, method string, arguments map[strin
 		case http.StatusConflict:
 			// CSRF handshake: adopt the new session id and retry once.
 			newID := resp.Header.Get("X-Transmission-Session-Id")
-			io.Copy(io.Discard, resp.Body) //nolint:errcheck
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			if newID == "" {
 				return errors.New("transmission: 409 without session id header")
@@ -175,11 +175,11 @@ func (c *rpcClient) call(ctx context.Context, method string, arguments map[strin
 			c.sessionIDMu.Unlock()
 			continue
 		case http.StatusUnauthorized, http.StatusForbidden:
-			io.Copy(io.Discard, resp.Body) //nolint:errcheck
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			return ErrUnauthorized
 		default:
-			io.Copy(io.Discard, resp.Body) //nolint:errcheck
+			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			return fmt.Errorf("%w: %s returned %d", ErrRPCFailure, method, resp.StatusCode)
 		}

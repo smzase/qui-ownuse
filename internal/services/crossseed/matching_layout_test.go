@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	internalqb "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/releases"
 	"github.com/autobrr/qui/pkg/stringutils"
 )
@@ -60,7 +62,7 @@ func TestFindBestCandidateMatch_PrefersLayoutCompatibleTorrent(t *testing.T) {
 
 	candidate := CrossSeedCandidate{
 		InstanceID: 1,
-		Torrents: []qbt.Torrent{
+		Torrents: []*qbt.Torrent{
 			{Hash: "rar", Name: "Example.RAR.Release", Progress: 1.0},
 			{Hash: "mkv", Name: "Example.2024.1080p.GRP", Progress: 1.0},
 		},
@@ -96,13 +98,12 @@ func TestFindBestCandidateMatch_PrefersLayoutCompatibilityBeforeTopLevelFolder(t
 
 	candidate := CrossSeedCandidate{
 		InstanceID: 1,
-		Torrents: []qbt.Torrent{
+		Torrents: []*qbt.Torrent{
 			{Hash: "single", Name: "Minimal.Payload", Progress: 1.0},
 			{Hash: "folder", Name: "Minimal.Payload", Progress: 1.0},
 		},
 	}
 
-	// The candidate torrents are local, and the source is the new torrent.
 	localRelease := svc.releaseCache.Parse("Minimal.Payload")
 	singleMatch := svc.matcher().getMatchTypeWithReason(localRelease, &sourceRelease, svc.syncManager.(*candidateSelectionSyncManager).files["single"], sourceFiles, 0).MatchType
 	folderMatch := svc.matcher().getMatchTypeWithReason(localRelease, &sourceRelease, svc.syncManager.(*candidateSelectionSyncManager).files["folder"], sourceFiles, 0).MatchType
@@ -136,7 +137,7 @@ func TestFindBestCandidateMatch_FolderIncomingPrefersFolderExisting(t *testing.T
 
 	candidate := CrossSeedCandidate{
 		InstanceID: 1,
-		Torrents: []qbt.Torrent{
+		Torrents: []*qbt.Torrent{
 			{Hash: "rootless", Name: "Payload.Rootless", Progress: 1.0},
 			{Hash: "folder", Name: "Payload.Folder", Progress: 1.0},
 		},
@@ -170,7 +171,7 @@ func TestFindBestCandidateMatch_FilenameAlignmentBeatsRootFolderAlignment(t *tes
 
 	candidate := CrossSeedCandidate{
 		InstanceID: 1,
-		Torrents: []qbt.Torrent{
+		Torrents: []*qbt.Torrent{
 			{Hash: "folder", Name: "Payload.Folder", Progress: 1.0},
 			{Hash: "filename", Name: "Payload.Rootless", Progress: 1.0},
 		},
@@ -212,7 +213,7 @@ func TestFindBestCandidateMatch_UploadCXRootlessRegression(t *testing.T) {
 
 	candidate := CrossSeedCandidate{
 		InstanceID: 1,
-		Torrents: []qbt.Torrent{
+		Torrents: []*qbt.Torrent{
 			{Hash: "folder", Name: "Some.Release.2017.LIMITED.1080p.BluRay.x264-DRONES", Progress: 1.0},
 			{Hash: "rootless", Name: "some.release.2017.limited.1080p.bluray.x264-drones.mkv", Progress: 1.0},
 		},
@@ -249,7 +250,7 @@ func TestFindBestCandidateMatch_RejectsSeasonPackAgainstEpisodeCandidate(t *test
 
 	candidate := CrossSeedCandidate{
 		InstanceID: 1,
-		Torrents: []qbt.Torrent{
+		Torrents: []*qbt.Torrent{
 			{Hash: "ep", Name: "The.Show.S01E01.2160p.WEB-DL-GRP", Progress: 1.0},
 		},
 	}
@@ -266,7 +267,7 @@ type candidateSelectionSyncManager struct {
 	files map[string]qbt.TorrentFiles
 }
 
-func (c *candidateSelectionSyncManager) GetTorrents(context.Context, int, qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
+func (c *candidateSelectionSyncManager) GetTorrentRefs(context.Context, int, internalqb.TorrentRefFilter) ([]*qbt.Torrent, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -293,7 +294,7 @@ func (c *candidateSelectionSyncManager) GetTorrentFilesBatch(ctx context.Context
 	result := make(map[string]qbt.TorrentFiles, len(hashes))
 	for _, h := range hashes {
 		if files, err := c.GetTorrentFiles(ctx, instanceID, h); err == nil && files != nil {
-			result[normalizeHash(h)] = *files
+			result[h] = *files
 		}
 	}
 	return result, nil
@@ -303,7 +304,7 @@ func (*candidateSelectionSyncManager) ExportTorrent(context.Context, int, string
 	return nil, "", "", errors.New("not implemented")
 }
 
-func (*candidateSelectionSyncManager) HasTorrentByAnyHash(context.Context, int, []string) (*qbt.Torrent, bool, error) {
+func (*candidateSelectionSyncManager) HasTorrentByAnyHash(context.Context, int, []infohash.Hash) (*qbt.Torrent, bool, error) {
 	return nil, false, nil
 }
 
@@ -323,7 +324,7 @@ func (c *candidateSelectionSyncManager) ExtractDomainFromURL(string) string {
 	return ""
 }
 
-func (c *candidateSelectionSyncManager) GetQBittorrentSyncManager(context.Context, int) (*qbt.SyncManager, error) {
+func (c *candidateSelectionSyncManager) GetSyncOwner(context.Context, int) (*syncowner.Owner, error) {
 	return nil, errors.New("not implemented")
 }
 
@@ -361,7 +362,6 @@ func TestGetMatchTypeFromTitle_FallbackWhenReleaseKeysMissing(t *testing.T) {
 	targetRelease := svc.releaseCache.Parse("[TestGroup] Example Show - 1150 (1080p) [ABCDEF01]")
 	candidateRelease := svc.releaseCache.Parse("[TestGroup] Example Show - 1150 (1080p) [ABCDEF01]")
 
-	// Use a filename that won't produce any usable release keys when parsed.
 	candidateFiles := qbt.TorrentFiles{
 		{Name: "random_data_file.bin", Size: 1024},
 	}
@@ -378,8 +378,6 @@ func TestGetMatchTypeFromTitle_NonEpisodicRequiresMatchingReleaseKey(t *testing.
 		stringNormalizer: stringutils.NewDefaultNormalizer(),
 	}
 
-	// Non-episodic content with different years should not match purely because
-	// candidate files have some parsed metadata.
 	targetRelease := rls.Release{
 		Title: "Movie 2020",
 		Year:  2020,
@@ -432,8 +430,6 @@ func TestGetMatchTypeFromTitle_GameSceneReleasesWithRARFiles(t *testing.T) {
 		stringNormalizer: stringutils.NewDefaultNormalizer(),
 	}
 
-	// Game scene releases have RAR files with group prefixes, no year, no episode info.
-	// These should match based on title alone when the titles match.
 	targetRelease := rls.Release{
 		Title: "Oddsparks An Automation Adventure Coaster Rush",
 		Group: "RUNE",
@@ -446,7 +442,6 @@ func TestGetMatchTypeFromTitle_GameSceneReleasesWithRARFiles(t *testing.T) {
 		Type:  rls.Game,
 	}
 
-	// RAR files don't produce usable release keys when parsed
 	candidateFiles := qbt.TorrentFiles{
 		{Name: "rune-oddsparks.rar", Size: 100 << 20},
 		{Name: "rune-oddsparks.r00", Size: 100 << 20},

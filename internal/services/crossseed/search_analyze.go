@@ -22,16 +22,16 @@ import (
 
 	"github.com/autobrr/qui/internal/domain"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/services/arr"
 	"github.com/autobrr/qui/internal/services/crossseed/gazellemusic"
 	"github.com/autobrr/qui/internal/services/jackett"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/stringutils"
 )
 
 var findGazelleMatch = gazellemusic.FindMatch
 
-// newGazelleClient builds the RED/OPS clients of a search. Tests point it at a
-// local fake.
 var newGazelleClient = gazellemusic.NewClient
 
 func (s *Service) selectContentDetectionRelease(torrentName string, sourceRelease *rls.Release, files qbt.TorrentFiles) (*rls.Release, bool) {
@@ -58,10 +58,6 @@ func (s *Service) selectContentDetectionRelease(torrentName string, sourceReleas
 		return sourceRelease, false
 	}
 
-	// qBittorrent file names are torrent-relative paths, and anime folders repeat the
-	// release name inside themselves, so parsing the full path makes rls read the title
-	// twice and invent a Group ("Azure Compass" -> "Compass"). Folder-only fields are
-	// backfilled from the torrent-name parse below.
 	largestRelease := s.matcher().parseFileRelease(path.Base(largestFile.Name))
 	largestRelease = enrichReleaseFromTorrent(largestRelease, sourceRelease)
 	if largestRelease.Type == rls.Unknown {
@@ -89,14 +85,10 @@ func (s *Service) selectContentDetectionRelease(torrentName string, sourceReleas
 		fileContent.ContentType != "" && fileContent.ContentType != "unknown" &&
 		sourceContent.ContentType != fileContent.ContentType
 
-	// Special case: file has explicit episode markers → trust it for TV detection
-	// Handles season packs where torrent name has year but files have episode numbers
-	// Only apply when titles match (to avoid unrelated files in wrong folders)
-	// Music too: series folders like "Show (2006)" parse as music and lose the markers.
 	if contentMismatch && !titleMismatch && fileContent.ContentType == "tv" &&
 		(sourceContent.ContentType == "movie" || sourceContent.ContentType == "music") {
 		if largestRelease.Episode > 0 || largestRelease.Series > 0 {
-			log.Debug().
+			log.Trace().
 				Str("torrentName", torrentName).
 				Str("largestFile", largestFile.Name).
 				Int("episode", largestRelease.Episode).
@@ -110,7 +102,7 @@ func (s *Service) selectContentDetectionRelease(torrentName string, sourceReleas
 		return sourceRelease, false
 	}
 
-	log.Debug().
+	log.Trace().
 		Str("torrentName", torrentName).
 		Str("largestFile", largestFile.Name).
 		Str("fileContentType", fileContent.ContentType).
@@ -120,14 +112,11 @@ func (s *Service) selectContentDetectionRelease(torrentName string, sourceReleas
 	return largestRelease, true
 }
 
-// AnalyzeTorrentForSearchAsync analyzes a torrent and performs capability filtering immediately,
-// while optionally performing content filtering asynchronously in the background.
-// This allows the UI to update immediately with capability results while waiting for content filtering.
-func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID int, hash string, enableContentFiltering bool) (*AsyncTorrentAnalysis, error) {
+func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID int, requested infohash.Hash, enableContentFiltering bool) (*AsyncTorrentAnalysis, error) {
 	if instanceID <= 0 {
 		return nil, fmt.Errorf("%w: invalid instance id %d", ErrInvalidRequest, instanceID)
 	}
-	if strings.TrimSpace(hash) == "" {
+	if requested.IsZero() {
 		return nil, fmt.Errorf("%w: torrent hash is required", ErrInvalidRequest)
 	}
 
@@ -139,49 +128,42 @@ func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID i
 		return nil, fmt.Errorf("%w: instance %d not found", ErrInvalidRequest, instanceID)
 	}
 
-	torrents, err := s.syncManager.GetTorrents(ctx, instanceID, qbt.TorrentFilterOptions{
-		Hashes: []string{hash},
-	})
+	torrents, err := s.syncManager.GetTorrentRefs(ctx, instanceID, qbittorrent.TorrentRefFilter{Hashes: []infohash.Hash{requested}})
 	if err != nil {
 		return nil, fmt.Errorf("load torrents: %w", err)
 	}
-	if len(torrents) == 0 {
-		return nil, fmt.Errorf("%w: torrent %s not found in instance %d", ErrTorrentNotFound, hash, instanceID)
+	if len(torrents) == 0 || s.isHelper(instanceID, torrents[0].Hash) {
+		return nil, fmt.Errorf("%w: torrent %s not found in instance %d", ErrTorrentNotFound, requested, instanceID)
 	}
-	sourceTorrent := &torrents[0]
+	sourceTorrent := torrents[0]
 	if err := s.requireSource(sourceTorrent); err != nil {
 		return nil, err
 	}
+	hash := sourceTorrent.Hash
 
-	// Pre-fetch all indexer info (names and domains) for performance
 	var indexerInfo map[int]jackett.EnabledIndexerInfo
 	if s.jackettService != nil {
 		indexerInfo, err = s.jackettService.GetEnabledIndexersInfo(ctx)
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to fetch indexer info during analysis, using fallback lookups")
-			indexerInfo = make(map[int]jackett.EnabledIndexerInfo) // Empty map as fallback
+			indexerInfo = make(map[int]jackett.EnabledIndexerInfo)
 		}
 	} else {
 		indexerInfo = make(map[int]jackett.EnabledIndexerInfo)
 	}
 
-	// Get files to find the largest file for better content type detection
 	sourceFiles, err := s.getTorrentFilesCached(ctx, instanceID, hash)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get torrent files: %w", err)
 	}
 
-	// Parse and detect content type
 	sourceRelease := s.releaseCache.Parse(sourceTorrent.Name)
 	contentDetectionRelease, _ := s.selectContentDetectionRelease(sourceTorrent.Name, sourceRelease, sourceFiles)
 
-	// Use unified content type detection
 	contentInfo := s.applyCategoryMappingRule(ctx, sourceTorrent, DetermineContentTypeWithFiles(contentDetectionRelease, sourceFiles))
 
-	// Detect disc layout
 	isDiscLayout, discMarker := isDiscLayoutTorrent(sourceFiles)
 
-	// Get all available indexers first
 	var allIndexers []int
 	var torznabErr error
 	if s.jackettService != nil {
@@ -200,7 +182,6 @@ func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID i
 		}
 	}
 
-	// Build base TorrentInfo
 	torrentInfo := &TorrentInfo{
 		InstanceID:       instanceID,
 		InstanceName:     instance.Name,
@@ -217,10 +198,6 @@ func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID i
 		DiscMarker:       discMarker,
 	}
 
-	// Reuse a filtering run, finished or still running, only when it was computed
-	// for the same content type; category mapping rules can change the type at
-	// runtime (#2313). A running run is reused so that a search after the dialog
-	// opens waits for it and does not start a second one.
 	if s.asyncFilteringCache != nil {
 		cacheKey := asyncFilteringCacheKey(instanceID, hash)
 		if existing, found := s.asyncFilteringCache.Get(cacheKey); found {
@@ -245,7 +222,6 @@ func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID i
 		}
 	}
 
-	// Initialize filtering state
 	filteringState := &AsyncIndexerFilteringState{
 		CapabilitiesCompleted: false,
 		ContentCompleted:      false,
@@ -260,9 +236,6 @@ func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID i
 		FilteringState: filteringState,
 	}
 
-	// Publish the correctly typed state so it replaces a stale entry (#2313).
-	// Skipped when discovery failed (it would cache an empty run) or when
-	// content filtering is off (the state completes below without filtering).
 	if s.asyncFilteringCache != nil && enableContentFiltering && torznabErr == nil {
 		s.asyncFilteringCache.Set(asyncFilteringCacheKey(instanceID, hash), filteringState, ttlcache.DefaultTTL)
 	}
@@ -274,7 +247,6 @@ func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID i
 		Bool("enableContentFiltering", enableContentFiltering).
 		Msg("[CROSSSEED-ASYNC] Starting async torrent analysis")
 
-	// Phase 1: Capability filtering (fast, synchronous)
 	if len(allIndexers) > 0 && s.jackettService != nil {
 		capabilityIndexers, err := s.jackettService.FilterIndexersForCapabilities(ctx, allIndexers, contentInfo.RequiredCaps, contentInfo.Categories)
 		if err != nil {
@@ -328,8 +300,6 @@ func (s *Service) AnalyzeTorrentForSearchAsync(ctx context.Context, instanceID i
 	return result, nil
 }
 
-// performAsyncContentFiltering performs content filtering in the background and updates the filtering state
-// This method handles concurrent access to the state safely
 func (s *Service) performAsyncContentFiltering(ctx context.Context, instanceID int, hash string, indexerIDs []int, indexerInfo map[int]jackett.EnabledIndexerInfo, state *AsyncIndexerFilteringState) {
 	log.Trace().
 		Str("torrentHash", hash).
@@ -366,7 +336,6 @@ func (s *Service) performAsyncContentFiltering(ctx context.Context, instanceID i
 		}
 	}
 
-	// Mark content filtering as completed (this should be the last operation)
 	state.ContentCompleted = true
 	snapshot = state.cloneLocked()
 	state.Unlock()
@@ -380,10 +349,6 @@ func (s *Service) performAsyncContentFiltering(ctx context.Context, instanceID i
 		Bool("contentCompleted", snapshot.ContentCompleted).
 		Msg("[CROSSSEED-ASYNC] Content filtering completed successfully")
 
-	// No cache write here: the cache already holds this state (or a newer run's
-	// state that replaced it, which a finished worker must not clobber, #2313).
-	// An entry that expired mid-run stays gone; the next request refilters.
-
 	log.Debug().
 		Str("torrentHash", hash).
 		Int("instanceID", instanceID).
@@ -394,12 +359,7 @@ func (s *Service) performAsyncContentFiltering(ctx context.Context, instanceID i
 		Msg("[CROSSSEED-ASYNC] Background content filtering completed")
 }
 
-// AnalyzeTorrentForSearch analyzes a torrent and returns metadata about how it would be searched,
-// without actually performing the search. This method now uses async filtering with immediate capability
-// results and optional content filtering for better performance.
-func (s *Service) AnalyzeTorrentForSearch(ctx context.Context, instanceID int, hash string) (*TorrentInfo, error) {
-	// The async analysis reuses a completed same-content-type filtering run from
-	// cache or starts a fresh one; that post-detection decision lives there (#2313).
+func (s *Service) AnalyzeTorrentForSearch(ctx context.Context, instanceID int, hash infohash.Hash) (*TorrentInfo, error) {
 	asyncResult, err := s.AnalyzeTorrentForSearchAsync(ctx, instanceID, hash, true)
 	if err != nil {
 		return nil, err
@@ -415,12 +375,11 @@ func (s *Service) AnalyzeTorrentForSearch(ctx context.Context, instanceID int, h
 			torrentInfo.ExcludedIndexers = stateSnapshot.ExcludedIndexers
 			torrentInfo.ContentMatches = stateSnapshot.ContentMatches
 		} else {
-			// Content filtering still runs, so return the capability results.
 			torrentInfo.FilteredIndexers = stateSnapshot.CapabilityIndexers
 		}
 
 		log.Debug().
-			Str("torrentHash", hash).
+			Stringer("torrentHash", hash).
 			Int("instanceID", instanceID).
 			Bool("capabilitiesCompleted", stateSnapshot.CapabilitiesCompleted).
 			Bool("contentCompleted", stateSnapshot.ContentCompleted).
@@ -428,7 +387,7 @@ func (s *Service) AnalyzeTorrentForSearch(ctx context.Context, instanceID int, h
 			Msg("[CROSSSEED-ANALYZE] Returning filtering results")
 	} else {
 		log.Warn().
-			Str("torrentHash", hash).
+			Stringer("torrentHash", hash).
 			Int("instanceID", instanceID).
 			Msg("[CROSSSEED-ANALYZE] Capability filtering not completed, returning empty results")
 
@@ -436,11 +395,21 @@ func (s *Service) AnalyzeTorrentForSearch(ctx context.Context, instanceID int, h
 		torrentInfo.FilteredIndexers = []int{}
 	}
 
+	_, sourceTorrent, err := s.loadSearchSource(ctx, instanceID, hash)
+	if err != nil {
+		return nil, err
+	}
+	clients, err := s.buildGazelleClientSet(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("load RED/OPS settings: %w", err)
+	}
+	if torrentInfo.GazellePlan, err = s.collectGazellePlan(ctx, instanceID, sourceTorrent, clients); err != nil {
+		return nil, err
+	}
+
 	return torrentInfo, nil
 }
 
-// mapContentTypeToARR maps crossseed content type to ARR content type for ID lookup.
-// Returns empty string for content types that don't have ARR lookup support.
 func mapContentTypeToARR(contentType string) arr.ContentType {
 	switch contentType {
 	case "movie":
@@ -448,18 +417,12 @@ func mapContentTypeToARR(contentType string) arr.ContentType {
 	case "tv":
 		return arr.ContentTypeTV
 	case "anime":
-		// Anime is handled by Sonarr, same as TV
 		return arr.ContentTypeAnime
 	default:
-		// No ARR lookup for music, books, games, adult, unknown, etc.
 		return ""
 	}
 }
 
-// lookupARRExternalIDs resolves external IDs for the torrent via ARR. The second
-// return value is the QueryDegraded reason when the lookup could not supply IDs
-// (so the search will run title-only), or "" when IDs resolved or no ARR lookup
-// applies.
 func (s *Service) lookupARRExternalIDs(ctx context.Context, title, contentType string) (*arr.ExternalIDsResult, string) {
 	if isNilARRLookupService(s.arrService) {
 		return nil, ""
@@ -478,8 +441,6 @@ func (s *Service) lookupARRExternalIDs(ctx context.Context, title, contentType s
 		return nil, QueryDegradedARRLookupFailed
 	}
 	if result == nil {
-		// A nil result with no error means no enabled ARR instance covers this
-		// content type — normal steady state, not a degradation of this search.
 		return nil, ""
 	}
 	if result.IDs == nil || result.IDs.IsEmpty() {
@@ -507,50 +468,7 @@ func (s *Service) lookupARRExternalIDs(ctx context.Context, title, contentType s
 	return result, ""
 }
 
-const (
-	gazelleIndexerIDRedacted = -1001
-	gazelleIndexerIDOrpheus  = -1002
-)
-
-func gazelleIndexerIDForHost(host string) int {
-	switch normalizeLowerTrim(host) {
-	case "redacted.sh":
-		return gazelleIndexerIDRedacted
-	case "orpheus.network":
-		return gazelleIndexerIDOrpheus
-	default:
-		return -1
-	}
-}
-
-func gazelleIndexerNameForHost(host string) string {
-	switch normalizeLowerTrim(host) {
-	case "redacted.sh":
-		return "Gazelle (RED)"
-	case "orpheus.network":
-		return "Gazelle (OPS)"
-	default:
-		return "Gazelle"
-	}
-}
-
-func gazelleTargetForSource(sourceSiteHost string) string {
-	switch normalizeLowerTrim(sourceSiteHost) {
-	case "redacted.sh":
-		return "orpheus.network"
-	case "orpheus.network":
-		return "redacted.sh"
-	default:
-		return ""
-	}
-}
-
-// gazellePlausibleExtensions lists the extensions of content that RED/OPS host:
-// audio (music, audiobooks, comedy) and e-books or comics. The list excludes
-// applications and e-learning videos on purpose. Video and archive extensions
-// re-admit every movie, TV, and game torrent that the gate excludes.
 var gazellePlausibleExtensions = map[string]bool{
-	// audio
 	".flac": true,
 	".mp3":  true,
 	".m4a":  true,
@@ -564,7 +482,6 @@ var gazellePlausibleExtensions = map[string]bool{
 	".aiff": true,
 	".dsf":  true,
 	".dff":  true,
-	// e-books or comics
 	".epub": true,
 	".mobi": true,
 	".azw3": true,
@@ -574,15 +491,6 @@ var gazellePlausibleExtensions = map[string]bool{
 	".djvu": true,
 }
 
-// gazellePlausibleContent reports whether the bulk of a torrent is content that
-// RED/OPS can host. The gate reads file extensions on purpose. Release names for
-// music, audiobooks, and books often defeat the rls parser, but file extensions
-// are reliable.
-//
-// The gate weighs bytes instead of picking the single largest file, because
-// booklet scans and cover art outweigh individual tracks in many music releases.
-// It also skips the cross-seed ignore lists on purpose: those match on the whole
-// path, so a release directory named "[Bonus Tracks]" hides every file below it.
 func gazellePlausibleContent(files qbt.TorrentFiles) bool {
 	var plausibleBytes, otherBytes int64
 	for _, file := range files {
@@ -611,8 +519,8 @@ func (s *Service) detectGazelleSourceSite(torrent *qbt.Torrent) (string, bool) {
 		if domain == "" || domain == "unknown" {
 			continue
 		}
-		if site, ok := gazellemusic.TrackerToSite[domain]; ok && site != "" {
-			seen[site] = struct{}{}
+		if site, ok := gazellemusic.SiteByAnnounceDomain(domain); ok {
+			seen[site.Host] = struct{}{}
 		}
 	}
 
@@ -625,205 +533,151 @@ func (s *Service) detectGazelleSourceSite(torrent *qbt.Torrent) (string, bool) {
 	return "", false
 }
 
-// searchGazelleMatches asks the RED/OPS hosts of the Search scope for one torrent.
 func (s *Service) searchGazelleMatches(
 	ctx context.Context,
-	instanceID int,
 	sourceTorrent *qbt.Torrent,
 	sourceFiles qbt.TorrentFiles,
-	targetHosts []string,
+	scope searchScope,
 	clients *gazelleClientSet,
 ) gazelleSearchOutcome {
-	if s == nil || sourceTorrent == nil {
-		return gazelleSearchOutcome{results: []TorrentSearchResult{}}
-	}
-	out := gazelleSearchOutcome{results: make([]TorrentSearchResult, 0, len(targetHosts)), lookupCompleted: true}
-	contentMatchedHosts := make(map[string]struct{}, len(targetHosts))
-
-	// Run local content prefilter once before any remote Gazelle calls.
-	if s.syncManager != nil {
-		sourceRelease := s.releaseCache.Parse(sourceTorrent.Name)
-		instanceTorrents, err := s.syncManager.GetCachedInstanceTorrents(ctx, instanceID)
-		if err != nil {
-			log.Warn().
-				Err(err).
-				Int("instanceID", instanceID).
-				Msg("[CROSSSEED-GAZELLE] failed to load cached instance torrents for prefilter")
-		} else {
-			matchedContent, _, _, err := s.findLayoutAwareContentPrefilterMatches(
-				ctx,
-				instanceID,
-				normalizeHash(sourceTorrent.Hash),
-				sourceTorrent,
-				sourceRelease,
-				instanceTorrents,
-			)
-			if err != nil {
-				log.Warn().Err(err).
-					Int("instanceID", instanceID).
-					Str("hash", sourceTorrent.Hash).
-					Msg("[CROSSSEED-GAZELLE] failed to run content prefilter")
-			} else {
-				for _, match := range matchedContent {
-					for _, targetHost := range targetHosts {
-						if _, already := contentMatchedHosts[targetHost]; already {
-							continue
-						}
-						if s.trackerDomainsMatchIndexerDomain(match.trackerDomains, "", targetHost) {
-							contentMatchedHosts[targetHost] = struct{}{}
-						}
-					}
-				}
-			}
-		}
-	}
-
+	lookups := slices.Clone(scope.gazelle)
+	results := make([]*TorrentSearchResult, len(lookups))
 	localMap := buildFileSizeMap(sourceFiles)
-	var torrentBytes []byte
-	exportAttempted := false
-
-	for _, targetHost := range targetHosts {
-		client := clients.byHost[normalizeLowerTrim(targetHost)]
-
-		if _, matched := contentMatchedHosts[targetHost]; matched {
-			log.Debug().
-				Str("targetHost", targetHost).
-				Str("hash", sourceTorrent.Hash).
-				Msg("[CROSSSEED-GAZELLE] Target tracker content already present locally, skipping search")
+	var wg sync.WaitGroup
+	for i, lookup := range lookups {
+		if lookup.Status != GazelleWillAsk {
 			continue
 		}
-
-		if clients.denied[client.Host()] != nil {
-			out.lookupCompleted = false
-			continue
-		}
-
-		if !exportAttempted && s.syncManager != nil {
-			exportAttempted = true
-			exported, _, _, exportErr := s.syncManager.ExportTorrent(ctx, instanceID, sourceTorrent.Hash)
-			if exportErr != nil {
-				log.Warn().
-					Err(exportErr).
-					Str("hash", sourceTorrent.Hash).
-					Msg("[CROSSSEED-GAZELLE] Export torrent failed; falling back to filename matching only")
-			} else {
-				torrentBytes = exported
-			}
-		}
-
-		// If the target-site hash already exists locally, skip remote requests for this host.
-		if len(torrentBytes) > 0 && s.syncManager != nil {
-			if hashes, err := client.TargetHashes(torrentBytes); err == nil {
-				_, exists, hashErr := s.syncManager.HasTorrentByAnyHash(ctx, instanceID, hashes)
-				if hashErr == nil && exists {
-					log.Debug().
-						Str("targetHost", targetHost).
-						Str("hash", sourceTorrent.Hash).
-						Strs("targetHashes", hashes).
-						Msg("[CROSSSEED-GAZELLE] Target hash already present locally, skipping search")
-					continue
-				}
-			}
-		}
-
-		out.remoteRequestsMade = true
-		if clients.queried == nil {
-			clients.queried = make(map[string]struct{}, len(clients.byHost))
-		}
-		clients.queried[client.Host()] = struct{}{}
-		match, matchErr := findGazelleMatch(ctx, client, torrentBytes, localMap, sourceTorrent.Size)
-		if errors.Is(matchErr, gazellemusic.ErrAccessDenied) {
-			log.Warn().
-				Err(matchErr).
-				Str("targetHost", targetHost).
-				Msg("[CROSSSEED-GAZELLE] Tracker rejects every request; skipping it for the rest of the search")
-			if clients.denied == nil {
-				clients.denied = make(map[string]error, 1)
-			}
-			clients.denied[client.Host()] = matchErr
-			out.lookupCompleted = false
-			continue
-		}
-		if matchErr != nil {
-			log.Warn().
-				Err(matchErr).
-				Str("targetHost", targetHost).
-				Str("hash", sourceTorrent.Hash).
-				Msg("[CROSSSEED-GAZELLE] Search failed")
-			out.lookupCompleted = false
-			out.timedOut = out.timedOut || errors.Is(matchErr, context.DeadlineExceeded)
-			continue
-		}
-		if match == nil {
-			log.Debug().
-				Str("targetHost", targetHost).
-				Str("hash", sourceTorrent.Hash).
-				Msg("[CROSSSEED-GAZELLE] No match found")
-			continue
-		}
-
-		log.Info().
-			Str("targetHost", targetHost).
-			Str("hash", sourceTorrent.Hash).
-			Int64("torrentID", match.TorrentID).
-			Str("reason", match.Reason).
-			Msg("[CROSSSEED-GAZELLE] Match found")
-
-		out.results = append(out.results, TorrentSearchResult{
-			Indexer:              gazelleIndexerNameForHost(targetHost),
-			IndexerID:            gazelleIndexerIDForHost(targetHost),
-			Title:                match.Title,
-			DownloadURL:          gazellemusic.BuildDownloadURL(targetHost, match.TorrentID),
-			Size:                 match.Size,
-			Seeders:              0,
-			Leechers:             0,
-			CategoryID:           jackett.CategoryAudio,
-			CategoryName:         "Audio",
-			PublishDate:          "",
-			DownloadVolumeFactor: 1,
-			UploadVolumeFactor:   1,
-			GUID:                 "",
-			MatchReason:          "gazelle:" + match.Reason,
-			MatchScore:           1.0,
+		wg.Go(func() {
+			lookups[i], results[i] = s.askGazelleSite(ctx, lookup, sourceTorrent, scope.exportedTorrent, localMap, clients, scope.sourceInstanceID, sourceFiles)
 		})
 	}
+	wg.Wait()
 
+	out := gazelleSearchOutcome{results: []TorrentSearchResult{}, lookups: lookups}
+	for _, result := range results {
+		if result != nil {
+			out.results = append(out.results, *result)
+		}
+	}
 	return out
+}
+
+func (s *Service) askGazelleSite(
+	ctx context.Context,
+	lookup GazelleLookup,
+	sourceTorrent *qbt.Torrent,
+	torrentBytes []byte,
+	localMap map[string]int64,
+	clients *gazelleClientSet,
+	instanceID int,
+	sourceFiles qbt.TorrentFiles,
+) (GazelleLookup, *TorrentSearchResult) {
+	host := lookup.Site
+	if err := clients.keyErrs[host]; err != nil {
+		return lookup.failed(GazelleReasonError, "decrypt API key: "+err.Error()), nil
+	}
+	client := clients.byHost[host]
+	if denied := clients.deniedErr(host); denied != nil {
+		return lookup.failed(GazelleReasonKeyRejected, denied.Error()), nil
+	}
+	clients.markQueried(host)
+	lookup.sent = true
+	match, matchErr := findGazelleMatch(ctx, client, torrentBytes, localMap, searchSourceSize(sourceTorrent))
+	if errors.Is(matchErr, gazellemusic.ErrAccessDenied) {
+		log.Warn().
+			Err(matchErr).
+			Str("targetHost", host).
+			Msg("[CROSSSEED-GAZELLE] Tracker rejects every request; skipping it for the rest of the search")
+		clients.deny(host, matchErr)
+		s.setKeyRejectedNotice(gazelleLookupSite(lookup), clients.keyGens[host], true, matchErr.Error()) //nolint:contextcheck // the notice notification must outlive the search that opened it
+		return lookup.failed(GazelleReasonKeyRejected, matchErr.Error()), nil
+	}
+	if matchErr != nil {
+		log.Warn().
+			Err(matchErr).
+			Str("targetHost", host).
+			Str("hash", sourceTorrent.Hash).
+			Msg("[CROSSSEED-GAZELLE] Search failed")
+		if errors.Is(matchErr, context.DeadlineExceeded) {
+			return lookup.failed(GazelleReasonTimedOut, matchErr.Error()), nil
+		}
+		return lookup.failed(GazelleReasonError, matchErr.Error()), nil
+	}
+	if match == nil {
+		log.Debug().
+			Str("targetHost", host).
+			Str("hash", sourceTorrent.Hash).
+			Msg("[CROSSSEED-GAZELLE] No match found")
+		lookup.Status = GazelleNoMatch
+		return lookup, nil
+	}
+
+	if match.Host != host {
+		lookup.Status, lookup.Detail = GazelleNoMatch, "selected target host changed"
+		return lookup, nil
+	}
+	decision, decisionErr := s.gazelleDecision(instanceID, sourceTorrent, sourceFiles, match)
+	if decisionErr != nil {
+		lookup.Status, lookup.Detail = GazelleNoMatch, decisionErr.Error()
+		return lookup, nil
+	}
+	log.Info().
+		Str("targetHost", host).
+		Str("hash", sourceTorrent.Hash).
+		Int64("torrentID", match.TorrentID).
+		Str("reason", string(match.Kind)).
+		Msg("[CROSSSEED-GAZELLE] Match found")
+
+	lookup.Status = GazelleMatch
+	return lookup, &TorrentSearchResult{
+		Indexer:              lookup.Name,
+		IndexerID:            lookup.IndexerID,
+		Title:                match.Title,
+		InfoHashV1:           match.TargetHash.String(),
+		SearchDecision:       decision,
+		DownloadURL:          gazellemusic.BuildDownloadURL(host, match.TorrentID),
+		Size:                 match.Size,
+		Seeders:              0,
+		Leechers:             0,
+		CategoryID:           jackett.CategoryAudio,
+		CategoryName:         "Audio",
+		PublishDate:          "",
+		DownloadVolumeFactor: 1,
+		UploadVolumeFactor:   1,
+		GUID:                 "",
+		MatchReason:          "gazelle:" + string(match.Kind),
+		MatchScore:           1.0,
+	}
 }
 
 type gazelleSearchOutcome struct {
 	results []TorrentSearchResult
-	// lookupCompleted reports that RED/OPS needs no retry: each lookup ran
-	// without error or had nothing to look up. The caller stamps the RED/OPS
-	// cooldown only then.
-	lookupCompleted    bool
-	remoteRequestsMade bool
-	// timedOut reports that a lookup ran out of the time that ctx allows.
-	timedOut bool
+	lookups []GazelleLookup
 }
 
-// startGazelleSearch starts the RED/OPS lookup of one search with its own
-// gazelleSearchTimeout, so it runs beside the Torznab search. The returned
-// function waits for the lookup; it is safe to call more than once.
 func (s *Service) startGazelleSearch(
 	ctx context.Context,
-	instanceID int,
 	sourceTorrent *qbt.Torrent,
 	sourceFiles qbt.TorrentFiles,
 	scope searchScope,
 	clients *gazelleClientSet,
 ) func() gazelleSearchOutcome {
-	if len(scope.gazelleHosts) == 0 {
-		outcome := gazelleSearchOutcome{results: []TorrentSearchResult{}, lookupCompleted: scope.gazelleCooldownWithoutLookup}
+	if !scope.asksGazelle() {
+		outcome := gazelleSearchOutcome{results: []TorrentSearchResult{}, lookups: scope.gazelle}
 		return func() gazelleSearchOutcome { return outcome }
 	}
 	done := make(chan gazelleSearchOutcome, 1)
 	go func() {
 		gazelleCtx, cancel := context.WithTimeout(ctx, gazelleSearchTimeout)
 		defer cancel()
-		outcome := s.searchGazelleMatches(gazelleCtx, instanceID, sourceTorrent, sourceFiles, scope.gazelleHosts, clients)
-		// A canceled caller is not a RED/OPS timeout.
-		outcome.timedOut = outcome.timedOut && ctx.Err() == nil
+		outcome := s.searchGazelleMatches(gazelleCtx, sourceTorrent, sourceFiles, scope, clients)
+		for i, l := range outcome.lookups {
+			if l.Reason == GazelleReasonTimedOut && ctx.Err() != nil {
+				outcome.lookups[i].Reason = GazelleReasonError
+			}
+		}
+		s.closeKeyRejectedNotices(outcome.lookups, clients) //nolint:contextcheck // it only closes notices; the shared helper can also open one, which outlives the search
 		done <- outcome
 	}()
 	return sync.OnceValue(func() gazelleSearchOutcome { return <-done })
@@ -837,20 +691,9 @@ func buildFileSizeMap(files qbt.TorrentFiles) map[string]int64 {
 	return out
 }
 
-// alternateConnectorQuery returns a variant of query with the title connector
-// swapped between "and" and "&", so trackers that index a show with the opposite
-// spelling are still reachable (e.g. "Law and Order" vs "Law & Order"). Returns
-// ("", false) when no swap applies.
-//
-// Only standalone, whitespace-delimited connector tokens are swapped, so
-// intra-token ampersands like "AT&T" or "R&B" and embedded words like "Andor"
-// are left intact. The spelled-out connector is matched case-insensitively
-// because the query is built from the rls-parsed title, which preserves the
-// source release's original casing ("and", "And", "AND" are all common).
 func alternateConnectorQuery(query string) (string, bool) {
 	tokens := strings.Split(query, " ")
 
-	// Prefer swapping a spelled-out connector to "&": match any casing.
 	swapped := false
 	for i, tok := range tokens {
 		if strings.EqualFold(tok, "and") {
@@ -862,7 +705,6 @@ func alternateConnectorQuery(query string) (string, bool) {
 		return strings.Join(tokens, " "), true
 	}
 
-	// Otherwise swap a standalone "&" connector to "and".
 	for i, tok := range tokens {
 		if tok == "&" {
 			tokens[i] = "and"
@@ -876,42 +718,26 @@ func alternateConnectorQuery(query string) (string, bool) {
 	return "", false
 }
 
-// AlternateTitleQuery returns the first alternate title under which the same
-// content can be indexed: *arr alternate titles first (scene, localized, and
-// renamed forms), then the Title keys of the release other than its main title
-// (the parsed Alt title, "AKA" segments, the sides of a slash title), then the
-// parsed subtitle joined to the title, and last the title without its season
-// numeral. A candidate counts only when its normalized form differs from the
-// primary query, so the retry never repeats the query that already returned
-// nothing.
-// Returns ("", false) when no distinct alternate title exists.
-// Dir Scan has no Service, so it parses through the default parser.
-func AlternateTitleQuery(primaryQuery string, release *rls.Release, arrTitles []string, releaseName string) (string, bool) {
-	query, _, ok := matcher{}.alternateTitleQuery(primaryQuery, namedRelease{release: release, rawName: releaseName}, arrTitles)
-	return query, ok
+func AlternateTitleQuery(primaryQuery string, release *rls.Release, arrTitles []string, releaseName string) (query string, season int, ok bool) {
+	side := namedRelease{release: release, rawName: releaseName}
+	if isTVRelease(release) {
+		side.seasonNumeral = inferredSeasonNumeral(release)
+	}
+	return matcher{}.alternateTitleQuery(primaryQuery, side, arrTitles)
 }
 
-// TitlesMatch reports whether two release names pass the title rule of the
-// Match verdict. A bare title numeral counts as a season only when it names the
-// season of the other name. Dir Scan has no Service, so it parses through the
-// default parser.
 func TitlesMatch(source *rls.Release, sourceName string, candidate *rls.Release, candidateName string) bool {
 	var comparison releaseComparison
 	matcher{}.compareTitles(&comparison, withTitleNumeralSeason(source, candidate), withTitleNumeralSeason(candidate, source), sourceName, candidateName, nil, nil)
 	return comparison.matched()
 }
 
-// alternateTitleQuery reads a Read release. season is the inferred Season
-// numeral when the query is the title without it, so that the retry searches
-// that season, and 0 otherwise.
 func (m matcher) alternateTitleQuery(primaryQuery string, side namedRelease, arrTitles []string) (query string, season int, ok bool) {
 	release := side.release
 	primary := stringutils.NormalizeForMatching(primaryQuery)
 	candidates := append([]string(nil), arrTitles...)
-	// The primary query already reads the main title, the first one.
 	candidates = append(candidates, m.appendReleaseTitles(nil, release, side.rawName)[1:]...)
 	candidates = append(candidates, subtitleTitleQuery(release))
-	// A movie keeps its numeral: "Rocky III" is not "Rocky".
 	withoutNumeral := ""
 	if release.Series > 0 || side.seasonNumeral > 0 {
 		withoutNumeral = numeralFreeTitle(release)
@@ -933,15 +759,6 @@ func (m matcher) alternateTitleQuery(primaryQuery string, side namedRelease, arr
 	return "", 0, false
 }
 
-// subtitleTitleQuery joins a release's title and parsed subtitle into a query.
-// rls parks the tokens between the year and the resolution in Subtitle, so a
-// title-only query for "Powerboat1.2026.Lisbon.Grand.Prix.1080p.WEB.h264-QUIET"
-// drops the only text that identifies the release. Releases with a numbered
-// season or episode are skipped: their subtitle is an episode title, which no
-// tracker indexes. A seasonless pack (TV type from file inspection, Series
-// still zero) keeps its subtitle: that text is the arc or batch name.
-// A dotted "AKA" never reaches rawAKATitleParts, which needs the spaced form,
-// so it lands here instead, and it replaces the title rather than extending it.
 func subtitleTitleQuery(release *rls.Release) string {
 	if release == nil || release.Series > 0 || release.Episode > 0 {
 		return ""
@@ -958,28 +775,61 @@ func subtitleTitleQuery(release *rls.Release) string {
 }
 
 type gazelleClientSet struct {
-	byHost map[string]*gazellemusic.Client
-	// denied holds, per host, the gazellemusic.ErrAccessDenied that tracker
-	// returned. The set lives as long as one search, so a denied host gets no
-	// more requests in that search.
-	denied map[string]error
-	// queried holds each host the search sent a request to. A configured host
-	// can go unqueried: sources from OPS only ever target RED.
+	off     bool
+	keyGens map[string]uint64
+	byHost  map[string]*gazellemusic.Client
+	keyErrs map[string]error
+
+	mu      sync.Mutex
+	denied  map[string]error
 	queried map[string]struct{}
 }
 
-// hosts returns the RED/OPS hosts that have a client.
+func (c *gazelleClientSet) disabled() bool {
+	return c != nil && c.off
+}
+
 func (c *gazelleClientSet) hosts() []string {
 	if c == nil {
 		return nil
 	}
-	return slices.Sorted(maps.Keys(c.byHost))
+	hosts := slices.Collect(maps.Keys(c.byHost))
+	hosts = append(hosts, slices.Collect(maps.Keys(c.keyErrs))...)
+	slices.Sort(hosts)
+	return hosts
 }
 
-// deniedMessage describes each tracker that rejected the key or the IP, for the
-// run record. allDenied reports that every tracker the search queried rejected it.
+func (c *gazelleClientSet) deniedErr(host string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.denied[host]
+}
+
+func (c *gazelleClientSet) deny(host string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.denied == nil {
+		c.denied = make(map[string]error, 1)
+	}
+	c.denied[host] = err
+}
+
+func (c *gazelleClientSet) markQueried(host string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.queried == nil {
+		c.queried = make(map[string]struct{}, len(c.byHost))
+	}
+	c.queried[host] = struct{}{}
+}
+
 func (c *gazelleClientSet) deniedMessage() (message string, allDenied bool) {
-	if c == nil || len(c.denied) == 0 {
+	if c == nil {
+		return "", false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.denied) == 0 {
 		return "", false
 	}
 	lines := make([]string, 0, len(c.denied))
@@ -991,62 +841,56 @@ func (c *gazelleClientSet) deniedMessage() (message string, allDenied bool) {
 }
 
 func (s *Service) buildGazelleClientSet(ctx context.Context, settings *models.CrossSeedAutomationSettings) (*gazelleClientSet, error) {
+	out := &gazelleClientSet{byHost: map[string]*gazellemusic.Client{}, keyErrs: map[string]error{}}
 	if s == nil {
-		return &gazelleClientSet{byHost: map[string]*gazellemusic.Client{}}, nil
+		return out, nil
 	}
+	out.keyGens = s.gazelleKeyGensNow()
 	if settings == nil {
 		loaded, err := s.GetAutomationSettings(ctx)
 		if err != nil {
-			return &gazelleClientSet{byHost: map[string]*gazellemusic.Client{}}, err
+			return out, err
 		}
 		if loaded == nil {
 			loaded = models.DefaultCrossSeedAutomationSettings()
 		}
 		settings = loaded
 	}
-	if settings == nil || !settings.GazelleEnabled {
-		return &gazelleClientSet{byHost: map[string]*gazellemusic.Client{}}, nil
-	}
-	if s.automationStore == nil {
-		// Allow building clients directly from settings when keys are supplied as plaintext.
-		// In normal runtime settings are loaded from the DB with redacted placeholders, so this path
-		// is mainly for tests and non-DB settings loaders.
-		out := &gazelleClientSet{byHost: make(map[string]*gazellemusic.Client, 2)}
-		if settings != nil {
-			if key := strings.TrimSpace(settings.RedactedAPIKey); key != "" && !domain.IsRedactedString(key) {
-				if c, err := newGazelleClient(redHost, "", key); err == nil {
-					out.byHost[redHost] = c
-				}
-			}
-			if key := strings.TrimSpace(settings.OrpheusAPIKey); key != "" && !domain.IsRedactedString(key) {
-				if c, err := newGazelleClient(opsHost, "", key); err == nil {
-					out.byHost[opsHost] = c
-				}
-			}
-		}
+	if !settings.GazelleEnabled {
+		out.off = true
 		return out, nil
 	}
 
-	out := &gazelleClientSet{byHost: make(map[string]*gazellemusic.Client, 2)}
-	for _, host := range gazelleSites {
-		hostKey := normalizeLowerTrim(host)
-		if hostKey == "" {
-			continue
+	keys := models.GazelleAPIKeys{Keys: map[string]string{}}
+	if s.automationStore == nil {
+		for _, site := range gazellemusic.Sites() {
+			if key := strings.TrimSpace(settings.GazelleAPIKey(site.SettingsName)); key != "" && !domain.IsRedactedString(key) {
+				keys.Keys[site.SettingsName] = key
+			}
 		}
-		key, ok, err := s.automationStore.GetDecryptedGazelleAPIKey(ctx, host)
+	} else {
+		stored, err := s.automationStore.GetDecryptedGazelleAPIKeys(ctx)
 		if err != nil {
-			log.Warn().Err(err).Str("host", host).Msg("[CROSSSEED-GAZELLE] Failed to decrypt API key")
+			return out, err
+		}
+		keys = stored
+	}
+
+	for _, site := range gazellemusic.Sites() {
+		if err := keys.Errs[site.SettingsName]; err != nil {
+			out.keyErrs[site.Host] = err
 			continue
 		}
-		if !ok || strings.TrimSpace(key) == "" {
+		key := strings.TrimSpace(keys.Keys[site.SettingsName])
+		if key == "" {
 			continue
 		}
-		client, err := newGazelleClient(host, "", key)
+		client, err := newGazelleClient(site.Host, "", key)
 		if err != nil {
-			log.Warn().Err(err).Str("host", host).Msg("[CROSSSEED-GAZELLE] Failed to initialize client")
+			log.Warn().Err(err).Str("host", site.Host).Msg("[CROSSSEED-GAZELLE] Failed to initialize client")
 			continue
 		}
-		out.byHost[hostKey] = client
+		out.byHost[site.Host] = client
 	}
 	return out, nil
 }

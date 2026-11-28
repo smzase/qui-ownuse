@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025-2026, s0oup and the autobrr contributors.
+ * Copyright (c) 2025-2026, s0up and the autobrr contributors.
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -9,18 +9,18 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
+import { Textarea } from "@/components/ui/textarea"
 import { api } from "@/lib/api"
 import { formatErrorMessage } from "@/lib/format-error-message"
 import type { TransmissionPreferences } from "@/types"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Gauge, Globe, HardDrive, RefreshCw, Users } from "lucide-react"
-import { useEffect, useState, type FormEvent } from "react"
+import { useState, type FormEvent } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
 import { PreferencesFormShell } from "./PreferencesFormShell"
 
-// Transmission alt-speed day bitmasks: sun=1 mon=2 tue=4 wed=8 thu=16 fri=32 sat=64.
 const DAY_EVERYDAY = 127
 const DAY_WEEKDAYS = 62
 const DAY_WEEKENDS = 65
@@ -28,6 +28,13 @@ const DAY_WEEKENDS = 65
 const ENCRYPTION_PREFER = "preferred"
 const ENCRYPTION_ALLOW = "tolerated"
 const ENCRYPTION_REQUIRE = "required"
+
+function parseEncryption(value: string): TransmissionPreferences["encryption"] {
+  if (value === ENCRYPTION_PREFER || value === ENCRYPTION_ALLOW || value === ENCRYPTION_REQUIRE) {
+    return value
+  }
+  return ENCRYPTION_ALLOW
+}
 
 function minutesToTimeInput(minutes: number | undefined): string {
   const total = minutes ?? 0
@@ -51,11 +58,8 @@ interface TransmissionPreferencesFormProps {
 export function TransmissionPreferencesForm({ instanceId, section = "torrents", onSuccess }: TransmissionPreferencesFormProps) {
   const { t } = useTranslation("instances")
   const queryClient = useQueryClient()
-  // Each section is force-mounted by the preferences dialog so unsaved edits
-  // survive tab switches. Keep labels and controls unique across those mounts.
   const fieldId = (name: string) => `tr-${section}-${name}`
-  const [draft, setDraft] = useState<TransmissionPreferences | null>(null)
-  const [dirty, setDirty] = useState<ReadonlySet<string>>(new Set())
+  const [edits, setEdits] = useState<Partial<TransmissionPreferences>>({})
 
   const { data: preferences, isLoading, error } = useQuery({
     queryKey: ["transmission-preferences", instanceId],
@@ -63,16 +67,11 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
     staleTime: 30000,
   })
 
-  // Sync the draft from the server while the user has not edited anything.
-  useEffect(() => {
-    if (preferences && dirty.size === 0) {
-      setDraft(preferences)
-    }
-  }, [preferences, dirty.size])
+  const draft = preferences ? { ...preferences, ...edits } : null
+  const isDirty = Object.keys(edits).length > 0
 
   const setField = <K extends keyof TransmissionPreferences>(key: K, value: TransmissionPreferences[K]) => {
-    setDraft(prev => (prev ? { ...prev, [key]: value } : prev))
-    setDirty(prev => new Set(prev).add(key))
+    setEdits(prev => ({ ...prev, [key]: value }))
   }
 
   const saveMutation = useMutation({
@@ -81,8 +80,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
     onSuccess: updated => {
       queryClient.setQueryData(["transmission-preferences", instanceId], updated)
       void queryClient.invalidateQueries({ queryKey: ["instance-preferences", instanceId], exact: true })
-      setDraft(updated)
-      setDirty(new Set())
+      setEdits({})
       toast.success(t("preferences.transmission.toast.success"))
       onSuccess?.()
     },
@@ -111,12 +109,8 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
 
   const handleSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault()
-    if (!draft || dirty.size === 0) return
-    const patch: Partial<TransmissionPreferences> = {}
-    dirty.forEach(key => {
-      (patch as Record<string, unknown>)[key] = draft[key as keyof TransmissionPreferences]
-    })
-    saveMutation.mutate(patch)
+    if (!draft || !isDirty) return
+    saveMutation.mutate(edits)
   }
 
   if (isLoading && !draft) {
@@ -149,7 +143,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
       footer={(
         <Button
           type="submit"
-          disabled={dirty.size === 0 || saveMutation.isPending}
+          disabled={!isDirty || saveMutation.isPending}
           className="min-w-32"
         >
           {saveMutation.isPending ? t("preferences.common.saving") : t("preferences.common.saveChanges")}
@@ -164,7 +158,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
           </h4>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-2">
-              <Label htmlFor={fieldId("download-dir")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("download-dir")}>
                 {t("preferences.transmission.torrents.downloadDir")}
               </Label>
               <Input
@@ -181,7 +175,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["incomplete-dir-enabled"] ?? false}
                   onCheckedChange={checked => setField("incomplete-dir-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("incomplete-enabled")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("incomplete-enabled")}>
                   {t("preferences.transmission.torrents.tempFolder")}
                 </Label>
               </div>
@@ -200,7 +194,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                 checked={draft["start-added-torrents"] ?? false}
                 onCheckedChange={checked => setField("start-added-torrents", checked)}
               />
-              <Label htmlFor={fieldId("start-added-torrents")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("start-added-torrents")}>
                 {t("preferences.transmission.torrents.startAdded")}
               </Label>
             </div>
@@ -210,7 +204,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                 checked={draft["rename-partial-files"] ?? false}
                 onCheckedChange={checked => setField("rename-partial-files", checked)}
               />
-              <Label htmlFor={fieldId("rename-partial-files")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("rename-partial-files")}>
                 {t("preferences.transmission.torrents.appendPart")}
               </Label>
             </div>
@@ -221,7 +215,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["download-queue-enabled"] ?? false}
                   onCheckedChange={checked => setField("download-queue-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("dl-queue-enabled")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("dl-queue-enabled")}>
                   {t("preferences.transmission.torrents.downloadQueue")}
                 </Label>
               </div>
@@ -243,7 +237,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["seedRatioLimited"] ?? false}
                   onCheckedChange={checked => setField("seedRatioLimited", checked)}
                 />
-                <Label htmlFor={fieldId("seed-ratio-limited")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("seed-ratio-limited")}>
                   {t("preferences.transmission.torrents.stopRatio")}
                 </Label>
               </div>
@@ -266,7 +260,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["idle-seeding-limit-enabled"] ?? false}
                   onCheckedChange={checked => setField("idle-seeding-limit-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("idle-limited")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("idle-limited")}>
                   {t("preferences.transmission.torrents.stopIdle")}
                 </Label>
               </div>
@@ -287,7 +281,6 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
           </div>
         </section>}
 
-        {/* Speed */}
         {section === "speed" && <section className="space-y-4 border-t border-border pt-6">
           <h4 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wider text-muted-foreground">
             <Gauge className="h-4 w-4" aria-hidden="true" />
@@ -301,7 +294,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["speed-limit-up-enabled"] ?? false}
                   onCheckedChange={checked => setField("speed-limit-up-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("speed-up-enabled")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("speed-up-enabled")}>
                   {t("preferences.transmission.speed.uploadLimit")}
                 </Label>
               </div>
@@ -326,7 +319,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["speed-limit-down-enabled"] ?? false}
                   onCheckedChange={checked => setField("speed-limit-down-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("speed-down-enabled")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("speed-down-enabled")}>
                   {t("preferences.transmission.speed.downloadLimit")}
                 </Label>
               </div>
@@ -353,7 +346,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                 checked={draft["alt-speed-enabled"] ?? false}
                 onCheckedChange={checked => setField("alt-speed-enabled", checked)}
               />
-              <Label htmlFor={fieldId("alt-enabled")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("alt-enabled")}>
                 {t("preferences.transmission.speed.altLimits")}
               </Label>
             </div>
@@ -389,14 +382,14 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["alt-speed-time-enabled"] ?? false}
                   onCheckedChange={checked => setField("alt-speed-time-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("alt-time-enabled")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("alt-time-enabled")}>
                   {t("preferences.transmission.speed.schedule")}
                 </Label>
               </div>
               {(draft["alt-speed-time-enabled"] ?? false) && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                   <div className="space-y-2">
-                    <Label htmlFor={fieldId("alt-from")} className="text-sm font-medium">
+                    <Label htmlFor={fieldId("alt-from")}>
                       {t("preferences.transmission.speed.from")}
                     </Label>
                     <Input
@@ -407,7 +400,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor={fieldId("alt-to")} className="text-sm font-medium">
+                    <Label htmlFor={fieldId("alt-to")}>
                       {t("preferences.transmission.speed.to")}
                     </Label>
                     <Input
@@ -418,7 +411,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                     />
                   </div>
                   <div className="space-y-2">
-                    <Label htmlFor={fieldId("alt-days")} className="text-sm font-medium">
+                    <Label htmlFor={fieldId("alt-days")}>
                       {t("preferences.transmission.speed.onDays")}
                     </Label>
                     <Select
@@ -447,7 +440,6 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
           </div>
         </section>}
 
-        {/* Peers */}
         {section === "peers" && <section className="space-y-4 border-t border-border pt-6">
           <h4 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wider text-muted-foreground">
             <Users className="h-4 w-4" aria-hidden="true" />
@@ -455,7 +447,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
           </h4>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-2">
-              <Label htmlFor={fieldId("peer-limit-torrent")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("peer-limit-torrent")}>
                 {t("preferences.transmission.peers.maxPeersPerTorrent")}
               </Label>
               <Input
@@ -468,7 +460,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor={fieldId("peer-limit-global")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("peer-limit-global")}>
                 {t("preferences.transmission.peers.maxPeersOverall")}
               </Label>
               <Input
@@ -481,12 +473,12 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor={fieldId("encryption")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("encryption")}>
                 {t("preferences.transmission.peers.encryption")}
               </Label>
               <Select
                 value={draft.encryption ?? ENCRYPTION_ALLOW}
-                onValueChange={value => setField("encryption", value as TransmissionPreferences["encryption"])}
+                onValueChange={value => setField("encryption", parseEncryption(value))}
               >
                 <SelectTrigger id={fieldId("encryption")} className="w-full">
                   <SelectValue />
@@ -511,7 +503,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["pex-enabled"] ?? false}
                   onCheckedChange={checked => setField("pex-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("pex")} className="text-sm font-medium">{t("preferences.transmission.network.pex")}</Label>
+                <Label htmlFor={fieldId("pex")}>{t("preferences.transmission.network.pex")}</Label>
               </div>
               <div className="flex items-center gap-3">
                 <Switch
@@ -519,7 +511,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["dht-enabled"] ?? false}
                   onCheckedChange={checked => setField("dht-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("dht")} className="text-sm font-medium">{t("preferences.transmission.network.dht")}</Label>
+                <Label htmlFor={fieldId("dht")}>{t("preferences.transmission.network.dht")}</Label>
               </div>
               <div className="flex items-center gap-3">
                 <Switch
@@ -527,7 +519,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["lpd-enabled"] ?? false}
                   onCheckedChange={checked => setField("lpd-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("lpd")} className="text-sm font-medium">{t("preferences.transmission.network.lpd")}</Label>
+                <Label htmlFor={fieldId("lpd")}>{t("preferences.transmission.network.lpd")}</Label>
               </div>
             </div>
           </div>
@@ -539,14 +531,14 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                 checked={draft["blocklist-enabled"] ?? false}
                 onCheckedChange={checked => setField("blocklist-enabled", checked)}
               />
-              <Label htmlFor={fieldId("blocklist-enabled")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("blocklist-enabled")}>
                 {t("preferences.transmission.peers.blocklistEnable")}
               </Label>
             </div>
             {(draft["blocklist-enabled"] ?? false) && (
               <div className="space-y-3">
                 <div className="space-y-2">
-                  <Label htmlFor={fieldId("blocklist-url")} className="text-sm font-medium">
+                  <Label htmlFor={fieldId("blocklist-url")}>
                     {t("preferences.transmission.peers.blocklistUrl")}
                   </Label>
                   <Input
@@ -577,7 +569,6 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
           </div>
         </section>}
 
-        {/* Network */}
         {section === "network" && <section className="space-y-4 border-t border-border pt-6">
           <h4 className="flex items-center gap-2 text-sm font-semibold uppercase tracking-wider text-muted-foreground">
             <Globe className="h-4 w-4" aria-hidden="true" />
@@ -585,7 +576,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
           </h4>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-2">
-              <Label htmlFor={fieldId("peer-port")} className="text-sm font-medium">
+              <Label htmlFor={fieldId("peer-port")}>
                 {t("preferences.transmission.network.peerPort")}
               </Label>
               <Input
@@ -606,7 +597,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["peer-port-random-on-start"] ?? false}
                   onCheckedChange={checked => setField("peer-port-random-on-start", checked)}
                 />
-                <Label htmlFor={fieldId("port-random")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("port-random")}>
                   {t("preferences.transmission.network.randomizePort")}
                 </Label>
               </div>
@@ -616,7 +607,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["port-forwarding-enabled"] ?? false}
                   onCheckedChange={checked => setField("port-forwarding-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("port-forwarding")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("port-forwarding")}>
                   {t("preferences.transmission.network.portForwarding")}
                 </Label>
               </div>
@@ -626,7 +617,7 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
                   checked={draft["utp-enabled"] ?? false}
                   onCheckedChange={checked => setField("utp-enabled", checked)}
                 />
-                <Label htmlFor={fieldId("utp")} className="text-sm font-medium">
+                <Label htmlFor={fieldId("utp")}>
                   {t("preferences.transmission.network.utp")}
                 </Label>
               </div>
@@ -634,16 +625,18 @@ export function TransmissionPreferencesForm({ instanceId, section = "torrents", 
           </div>
           {draft["default-trackers"] !== undefined && (
             <div className="space-y-2">
-              <Label htmlFor={fieldId("default-trackers")} className="flex items-center gap-2 text-sm font-medium">
-                {t("preferences.transmission.network.defaultTrackers")}
+              <div className="flex items-center gap-2">
+                <Label htmlFor={fieldId("default-trackers")}>
+                  {t("preferences.transmission.network.defaultTrackers")}
+                </Label>
                 <FieldHelp>{t("preferences.transmission.network.defaultTrackersHelp")}</FieldHelp>
-              </Label>
-              <textarea
+              </div>
+              <Textarea
                 id={fieldId("default-trackers")}
                 value={draft["default-trackers"] ?? ""}
                 onChange={e => setField("default-trackers", e.target.value)}
                 rows={4}
-                className="flex w-full rounded-md border border-input bg-transparent px-3 py-2 text-sm font-mono shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                className="font-mono"
               />
             </div>
           )}

@@ -20,13 +20,9 @@ import (
 
 type TrackerCustomizationHandler struct {
 	store          *models.TrackerCustomizationStore
-	onMutationHook func() // Called after create/update/delete to allow cache invalidation
+	onMutationHook func()
 }
 
-// NewTrackerCustomizationHandler creates a new handler for tracker customization endpoints.
-// The onMutationHook parameter is called after any create/update/delete operation to allow
-// external components (like SyncManager) to invalidate caches when customizations change.
-// Pass nil if no cache invalidation is needed.
 func NewTrackerCustomizationHandler(store *models.TrackerCustomizationStore, onMutationHook func()) *TrackerCustomizationHandler {
 	return &TrackerCustomizationHandler{
 		store:          store,
@@ -34,8 +30,6 @@ func NewTrackerCustomizationHandler(store *models.TrackerCustomizationStore, onM
 	}
 }
 
-// invokeMutationHook safely calls the mutation hook if set.
-// It recovers from panics to prevent hook failures from breaking HTTP responses.
 func (h *TrackerCustomizationHandler) invokeMutationHook(action string, id int) {
 	if h.onMutationHook == nil {
 		return
@@ -56,47 +50,16 @@ func (h *TrackerCustomizationHandler) invokeMutationHook(action string, id int) 
 }
 
 type TrackerCustomizationPayload struct {
-	DisplayName     string   `json:"displayName"`
-	Domains         []string `json:"domains"`
-	IncludedInStats []string `json:"includedInStats,omitempty"`
+	DisplayName string   `json:"displayName"`
+	Domains     []string `json:"domains"`
 }
 
 func (p *TrackerCustomizationPayload) toModel(id int) *models.TrackerCustomization {
-	domains := normalizeDomains(p.Domains)
-	included := sanitizeIncludedInStats(normalizeDomains(p.IncludedInStats), domains)
-
 	return &models.TrackerCustomization{
-		ID:              id,
-		DisplayName:     strings.TrimSpace(p.DisplayName),
-		Domains:         domains,
-		IncludedInStats: included,
+		ID:          id,
+		DisplayName: strings.TrimSpace(p.DisplayName),
+		Domains:     normalizeDomains(p.Domains),
 	}
-}
-
-// sanitizeIncludedInStats filters the included list to only contain secondary domains that:
-// 1. Exist in the domains list
-// 2. Are not the primary domain (first in list - primary is always included implicitly)
-func sanitizeIncludedInStats(included, domains []string) []string {
-	if len(domains) == 0 || len(included) == 0 {
-		return nil
-	}
-
-	// Build set of valid secondary domains (excluding primary)
-	validForInclusion := make(map[string]struct{}, len(domains)-1)
-	for i, d := range domains {
-		if i > 0 { // Skip primary domain
-			validForInclusion[d] = struct{}{}
-		}
-	}
-
-	// Filter included to only valid secondary domains
-	var sanitized []string
-	for _, inc := range included {
-		if _, ok := validForInclusion[inc]; ok {
-			sanitized = append(sanitized, inc)
-		}
-	}
-	return sanitized
 }
 
 func (h *TrackerCustomizationHandler) List(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +70,7 @@ func (h *TrackerCustomizationHandler) List(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, customizations)
+	RespondJSON(w, r, http.StatusOK, customizations)
 }
 
 func (h *TrackerCustomizationHandler) Create(w http.ResponseWriter, r *http.Request) {
@@ -136,7 +99,7 @@ func (h *TrackerCustomizationHandler) Create(w http.ResponseWriter, r *http.Requ
 
 	h.invokeMutationHook("create", customization.ID)
 
-	RespondJSON(w, http.StatusCreated, customization)
+	RespondJSON(w, r, http.StatusCreated, customization)
 }
 
 func (h *TrackerCustomizationHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +139,7 @@ func (h *TrackerCustomizationHandler) Update(w http.ResponseWriter, r *http.Requ
 
 	h.invokeMutationHook("update", id)
 
-	RespondJSON(w, http.StatusOK, customization)
+	RespondJSON(w, r, http.StatusOK, customization)
 }
 
 func (h *TrackerCustomizationHandler) Delete(w http.ResponseWriter, r *http.Request) {

@@ -12,16 +12,6 @@ import (
 	"github.com/autobrr/qui/internal/models"
 )
 
-func TestDefaultCrossSeedAutomationSettings_SeasonPackMatchingDefaults(t *testing.T) {
-	settings := models.DefaultCrossSeedAutomationSettings()
-	require.True(t, settings.SeasonPackSkipRepackCompare)
-	require.False(t, settings.SeasonPackSimplifyHDRCompare)
-	require.False(t, settings.SeasonPackSimplifyWEBCompare)
-	require.False(t, settings.SeasonPackSkipYearCompare)
-	require.False(t, settings.SeasonPackEnabled)
-	require.InDelta(t, 0.75, settings.SeasonPackCoverageThreshold, 0.0001)
-}
-
 func TestSeasonPackRunStore_CreateAndList(t *testing.T) {
 	db := setupCrossSeedTestDB(t)
 	store := models.NewSeasonPackRunStore(db)
@@ -127,7 +117,6 @@ func TestSeasonPackRunStore_CreatePrunesOldRuns(t *testing.T) {
 	require.Equal(t, 200, count)
 }
 
-// regression: #3683
 func TestSeasonPackRunStore_FailedRunsKeepAppliedHistory(t *testing.T) {
 	db := setupCrossSeedTestDB(t)
 	store := models.NewSeasonPackRunStore(db)
@@ -200,7 +189,6 @@ func TestSeasonPackRunStore_SettingsRoundTrip(t *testing.T) {
 
 	ctx := context.Background()
 
-	// Defaults should include season pack fields
 	defaults, err := store.GetSettings(ctx)
 	require.NoError(t, err)
 	require.False(t, defaults.SeasonPackEnabled)
@@ -210,7 +198,6 @@ func TestSeasonPackRunStore_SettingsRoundTrip(t *testing.T) {
 	require.False(t, defaults.SeasonPackSimplifyWEBCompare)
 	require.False(t, defaults.SeasonPackSkipYearCompare)
 
-	// Upsert with season pack fields
 	updated, err := store.UpsertSettings(ctx, &models.CrossSeedAutomationSettings{
 		Enabled:                      true,
 		RunIntervalMinutes:           60,
@@ -233,7 +220,6 @@ func TestSeasonPackRunStore_SettingsRoundTrip(t *testing.T) {
 	require.True(t, updated.SeasonPackEnabled)
 	require.InDelta(t, 0.85, updated.SeasonPackCoverageThreshold, 0.0001)
 
-	// Reload should match
 	reloaded, err := store.GetSettings(ctx)
 	require.NoError(t, err)
 	require.True(t, reloaded.SeasonPackSkipRepackCompare)

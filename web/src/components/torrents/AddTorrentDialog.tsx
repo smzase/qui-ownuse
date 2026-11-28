@@ -5,6 +5,12 @@
 
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger
+} from "@/components/ui/collapsible"
 import {
   Dialog,
   DialogContent,
@@ -13,6 +19,7 @@ import {
   DialogTitle,
   DialogTrigger
 } from "@/components/ui/dialog"
+import { FieldHelp } from "@/components/ui/field-help"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
@@ -25,40 +32,39 @@ import {
 import { Switch } from "@/components/ui/switch"
 import {
   Tabs,
-  TabsContent,
   TabsList,
   TabsTrigger
 } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger
-} from "@/components/ui/tooltip"
-import { Checkbox } from "@/components/ui/checkbox"
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { TruncatedText } from "@/components/ui/truncated-text"
 import { useInstanceCapabilities } from "@/hooks/useInstanceCapabilities.ts"
 import { useInstanceMetadata, type InstanceMetadata } from "@/hooks/useInstanceMetadata"
 import { useInstances } from "@/hooks/useInstances"
 import { usePathAutocomplete } from "@/hooks/usePathAutocomplete"
 import { usePersistedBulkAddTorrentInstances } from "@/hooks/usePersistedBulkAddTorrentInstances"
-import { useAddTorrentPreferences } from "@/hooks/usePreferenceValues"
+import { useAddTorrentPreferences, useSubcategoriesEnabled } from "@/hooks/usePreferenceValues"
+import { addFilesInBatches, BatchAddError } from "@/lib/add-torrent-files"
+import { addUrlsByIndexer } from "@/lib/add-torrent-urls"
 import { api } from "@/lib/api"
 import { getCachedInstanceMetadata, setCachedInstanceMetadata } from "@/lib/instance-metadata-cache"
 import { canOfferManualCrossSeed } from "@/lib/manual-cross-seed"
+import { resolveDestinationPath } from "@/lib/save-path"
 import { cn } from "@/lib/utils"
 import type { AddTorrentResponse, Category, InstanceResponse, Torrent } from "@/types"
 import { useForm } from "@tanstack/react-form"
 import { useMutation, useQueries, useQueryClient } from "@tanstack/react-query"
-import { AlertCircle, Link, Loader2, Plus, Upload, X } from "lucide-react"
+import { AlertCircle, ChevronDown, FileText, Link, Loader2, Plus, SlidersHorizontal, Upload, X } from "lucide-react"
 import type { Instance as ParsedTorrent } from "parse-torrent"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { useDropzone } from "react-dropzone"
 import { toast } from "sonner"
 
+import { CategoryPicker, TagPicker } from "./AddTorrentPickers"
+import { DestinationFreeSpace } from "./DestinationFreeSpace"
 import { ManualCrossSeedDialog } from "./ManualCrossSeedDialog"
 
-// Extract info hash from magnet link
 function extractHashFromMagnet(magnetUrl: string): string | null {
   const btihMatch = magnetUrl.match(/[?&]xt=urn:btih:([a-f0-9]{40}|[a-z2-7]{32})/i)
   if (btihMatch) {
@@ -71,7 +77,6 @@ function extractHashFromMagnet(magnetUrl: string): string | null {
   }
 
   const multihash = btmhMatch[1].toLowerCase()
-  // Multihash format: <code><digest-length><digest>. For v2 torrents qBittorrent expects SHA2-256 (0x12) with 32 byte digest.
   if (!multihash.startsWith("1220")) {
     return null
   }
@@ -80,12 +85,9 @@ function extractHashFromMagnet(magnetUrl: string): string | null {
   return /^[a-f0-9]{64}$/.test(digest) ? digest : null
 }
 
-// Parse torrent file and extract info hash
 async function parseTorrentFile(file: File): Promise<string | null> {
   try {
     const arrayBuffer = await file.arrayBuffer()
-    // Only reached when the user actually hands us a .torrent file, so keep the
-    // parser (and its node polyfills) off the boot path.
     const { default: parseTorrent } = await import("parse-torrent")
     const parsed = await parseTorrent(new Uint8Array(arrayBuffer))
     const parsedTorrent = parsed as ParsedTorrent & { infoHashV2?: string }
@@ -104,7 +106,7 @@ async function parseTorrentFile(file: File): Promise<string | null> {
 
 export type AddTorrentDropPayload =
   | { type: "file"; files: File[] }
-  | { type: "url"; urls: string[]; indexerId?: number }
+  | { type: "url"; urls: string[]; indexerByUrl?: Record<string, number> }
 
 interface BulkAddTorrentResult {
   instanceId: number
@@ -152,7 +154,7 @@ interface FormData {
   rename: string
   tempPathEnabled: boolean
   tempPath: string
-  indexerId?: number
+  indexerByUrl?: Record<string, number>
 }
 
 interface DuplicateEntryDetails {
@@ -178,6 +180,10 @@ function createFileKey(file: File): string {
   return `${file.name}__${file.size}__${file.lastModified}`
 }
 
+function linesDescription(lines: string[]) {
+  return { description: lines.join("\n"), descriptionClassName: "whitespace-pre-line" }
+}
+
 async function fetchInstanceMetadata(instanceId: number): Promise<InstanceMetadata> {
   const [categories, tags] = await Promise.all([
     api.getCategories(instanceId),
@@ -189,8 +195,6 @@ async function fetchInstanceMetadata(instanceId: number): Promise<InstanceMetada
     tags: Array.isArray(tags) ? tags : [],
   }
 
-  // Persist to localStorage so a slow/unavailable instance doesn't block
-  // the bulk-add dialog on next open.
   setCachedInstanceMetadata(instanceId, metadata)
 
   return metadata
@@ -238,10 +242,6 @@ function getErrorMessage(error: unknown): string {
   return "Unknown error"
 }
 
-function areNumberArraysEqual(left: number[], right: number[]): boolean {
-  return left.length === right.length && left.every((value, index) => value === right[index])
-}
-
 export function AddTorrentDialog({
   instanceId,
   open: controlledOpen,
@@ -261,21 +261,21 @@ export function AddTorrentDialog({
   )
   const [internalOpen, setInternalOpen] = useState(false)
   const [activeTab, setActiveTab] = useState<TabValue>("file")
-  const [selectedTags, setSelectedTags] = useState<string[]>([])
-  const [newTag, setNewTag] = useState("")
-  const [showFileList, setShowFileList] = useState(false)
-  const [categorySearch, setCategorySearch] = useState("")
-  const [tagSearch, setTagSearch] = useState("")
-  const [bulkSelectedInstanceIds, setBulkSelectedInstanceIds] = useState<number[]>([])
+  const [showMoreOptions, setShowMoreOptions] = useState(false)
+  const [wasOpen, setWasOpen] = useState(false)
+  const [bulkSelectionOverride, setBulkSelectionOverride] = useState<number[] | null>(null)
   const [duplicateSummary, setDuplicateSummary] = useState<DuplicateSummary>(() => createEmptyDuplicateSummary())
   const [manualCrossSeedFile, setManualCrossSeedFile] = useState<File | null>(null)
   const [duplicateCheckStatus, setDuplicateCheckStatus] = useState<"idle" | "pending" | "visible">("idle")
+  const [batchProgress, setBatchProgress] = useState<{ current: number; total: number } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const bulkSelectionInitializedRef = useRef(false)
+  const moreOptionsRef = useRef<HTMLDivElement>(null)
   const duplicateCheckRequestRef = useRef(0)
+  const dialogSessionRef = useRef(0)
   const duplicateCheckIndicatorTimeoutRef = useRef<number | null>(null)
   const queryClient = useQueryClient()
   const [persistedBulkInstanceIds, saveBulkInstanceIds] = usePersistedBulkAddTorrentInstances()
+
   const selectableInstances = useMemo(
     () => effectiveInstances.filter((instance) => instance.connected && instance.isActive),
     [effectiveInstances]
@@ -284,17 +284,24 @@ export function AddTorrentDialog({
     () => selectableInstances.map((instance) => instance.id),
     [selectableInstances]
   )
+  const bulkSelectedInstanceIds = useMemo(() => {
+    if (!isBulkMode || selectableInstanceIds.length === 0) return []
+    const selectableIdSet = new Set(selectableInstanceIds)
+    if (bulkSelectionOverride !== null) {
+      return bulkSelectionOverride.filter((id) => selectableIdSet.has(id))
+    }
+    const filteredPersistedIds = persistedBulkInstanceIds.filter((id) => selectableIdSet.has(id))
+    return filteredPersistedIds.length > 0 ? filteredPersistedIds : selectableInstanceIds
+  }, [bulkSelectionOverride, isBulkMode, persistedBulkInstanceIds, selectableInstanceIds])
   const selectedBulkInstances = useMemo(() => {
     const selectedIdSet = new Set(bulkSelectedInstanceIds)
     return selectableInstances.filter((instance) => selectedIdSet.has(instance.id))
   }, [bulkSelectedInstanceIds, selectableInstances])
   const primaryInstanceId = isBulkMode ? selectedBulkInstances[0]?.id ?? selectableInstances[0]?.id ?? instanceId : instanceId
 
-  // Use controlled state if provided, otherwise use internal state
   const open = controlledOpen !== undefined ? controlledOpen : internalOpen
   const setOpen = onOpenChange || setInternalOpen
 
-  // Fetch metadata (categories and tags) with single API call
   const { data: singleMetadata } = useInstanceMetadata(primaryInstanceId)
   const bulkMetadataQueries = useQueries({
     queries: selectedBulkInstances.map((instance) => ({
@@ -316,9 +323,6 @@ export function AddTorrentDialog({
       .filter((metadata): metadata is InstanceMetadata => Boolean(metadata)),
     [bulkMetadataQueries]
   )
-  // Progressive loading: show common categories as soon as at least one
-  // instance has data (from cache or fresh fetch). Don't block on the
-  // slowest instance — categories will update as more data arrives.
   const bulkMetadataReady = !isBulkMode ||
     (selectedBulkInstances.length > 0 && loadedBulkMetadata.length > 0)
   const bulkMetadataLoadingMore = isBulkMode &&
@@ -343,69 +347,22 @@ export function AddTorrentDialog({
   )
   const hasUnknownTargetInstance = isBulkMode
     ? selectedBulkInstances.length === 0 || selectedBulkInstances.some((instance) => !instance.clientType)
-    : targetInstances.length === 0
+    : (effectiveInstances.length > 0 && targetInstances.length === 0) || targetInstances.some((instance) => !instance.clientType)
   const hasTransmissionTarget = targetInstances.some((instance) => instance.clientType === "transmission")
   const supportsQbittorrentOnlyOptions = !hasTransmissionTarget && !hasUnknownTargetInstance
   const supportsTorrentTmpPath = supportsQbittorrentOnlyOptions && (capabilities?.supportsTorrentTmpPath ?? false)
   const supportsPathAutocomplete = supportsQbittorrentOnlyOptions && (capabilities?.supportsPathAutocomplete ?? false)
+  const subcategoriesEnabled = useSubcategoriesEnabled(primaryInstanceId, capabilities, false, { enabled: open })
+  const parentCategoryPaths = supportsQbittorrentOnlyOptions && (capabilities?.supportsTorrentCreation ?? true) && subcategoriesEnabled
 
-  useEffect(() => {
-    if (!isBulkMode) {
-      return
-    }
+  if (open !== wasOpen) {
+    setWasOpen(open)
+    if (open) setShowMoreOptions(false)
+    else setBatchProgress(null)
+  }
 
-    if (selectableInstanceIds.length === 0) {
-      bulkSelectionInitializedRef.current = false
-      setBulkSelectedInstanceIds([])
-      return
-    }
-
-    const selectableIdSet = new Set(selectableInstanceIds)
-    setBulkSelectedInstanceIds((currentIds) => {
-      const filteredCurrentIds = currentIds.filter((id) => selectableIdSet.has(id))
-      if (bulkSelectionInitializedRef.current) {
-        return areNumberArraysEqual(filteredCurrentIds, currentIds) ? currentIds : filteredCurrentIds
-      }
-
-      bulkSelectionInitializedRef.current = true
-      const filteredPersistedIds = persistedBulkInstanceIds.filter((id) => selectableIdSet.has(id))
-      const nextIds = filteredPersistedIds.length > 0 ? filteredPersistedIds : selectableInstanceIds
-      return areNumberArraysEqual(nextIds, currentIds) ? currentIds : nextIds
-    })
-  }, [isBulkMode, persistedBulkInstanceIds, selectableInstanceIds])
-
-  const updateBulkSelectedInstanceIds = useCallback((nextIds: number[]) => {
-    const selectedIdSet = new Set(nextIds)
-    const orderedIds = selectableInstanceIds.filter((id) => selectedIdSet.has(id))
-    setBulkSelectedInstanceIds(orderedIds)
-    saveBulkInstanceIds(orderedIds)
-  }, [saveBulkInstanceIds, selectableInstanceIds])
-
-  const handleBulkInstanceChange = useCallback((instanceId: number, checked: boolean) => {
-    const selectedIdSet = new Set(bulkSelectedInstanceIds)
-    if (checked) {
-      selectedIdSet.add(instanceId)
-    } else {
-      selectedIdSet.delete(instanceId)
-    }
-    updateBulkSelectedInstanceIds(Array.from(selectedIdSet))
-  }, [bulkSelectedInstanceIds, updateBulkSelectedInstanceIds])
-
-  const handleBulkSelectAllToggle = useCallback(() => {
-    if (bulkSelectedInstanceIds.length === selectableInstanceIds.length) {
-      updateBulkSelectedInstanceIds([])
-      return
-    }
-    updateBulkSelectedInstanceIds(selectableInstanceIds)
-  }, [bulkSelectedInstanceIds.length, selectableInstanceIds, updateBulkSelectedInstanceIds])
-
-  // Reset tag state when dialog closes
   useEffect(() => {
     if (!open) {
-      setSelectedTags([])
-      setNewTag("")
-      setTagSearch("")
-      setShowFileList(false)
       setDuplicateSummary(createEmptyDuplicateSummary())
       setDuplicateCheckStatus("idle")
       if (duplicateCheckIndicatorTimeoutRef.current !== null) {
@@ -429,8 +386,7 @@ export function AddTorrentDialog({
     [instanceId, isBulkMode, selectedBulkInstances]
   )
 
-  // Check for duplicate torrents when files or URLs are loaded
-  const checkForDuplicates = useCallback(async (files: File[] | null, urls: string) => {
+  const checkForDuplicates = useCallback(async (files: File[] | null, urls: string, targetInstanceIdsOverride?: number[]) => {
     duplicateCheckRequestRef.current += 1
     const requestId = duplicateCheckRequestRef.current
     setDuplicateCheckStatus("pending")
@@ -637,8 +593,9 @@ export function AddTorrentDialog({
 
     try {
       const hashList = Array.from(hashesForApi).slice(0, 512)
+      const targetIds = targetInstanceIdsOverride ?? duplicateCheckInstanceIds
       const duplicateResponses = await Promise.all(
-        duplicateCheckInstanceIds.map((targetInstanceId) =>
+        targetIds.map((targetInstanceId) =>
           api.checkTorrentDuplicates(targetInstanceId, hashList).catch((error) => {
             console.error("[checkForDuplicates] Failed to check duplicates via API:", error)
             return null
@@ -656,7 +613,7 @@ export function AddTorrentDialog({
             duplicate.hash ||
             duplicate.infohash_v1 ||
             duplicate.infohash_v2 ||
-            "Existing torrent"
+            t("addTorrentDialog.duplicate.existingTorrent")
           if (displayName) {
             duplicateNameSet.add(displayName)
           }
@@ -699,11 +656,7 @@ export function AddTorrentDialog({
 
     publishResults()
     finalizeCheck()
-  }, [duplicateCheckInstanceIds, torrents])
-
-
-  // Combine API tags with temporarily added new tags and sort alphabetically
-  const allAvailableTags = [...(availableTags || []), ...selectedTags.filter(tag => !availableTags?.includes(tag))].sort()
+  }, [duplicateCheckInstanceIds, torrents, t])
 
   const duplicateFileEntries = duplicateSummary.fileMatches
   const duplicateUrlEntries = duplicateSummary.urlMatches
@@ -714,12 +667,27 @@ export function AddTorrentDialog({
   const duplicatePreviewRemaining = Math.max(duplicateSummary.existingNames.length - duplicatePreviewNames.length, 0)
   const showDuplicateCheckIndicator = duplicateCheckStatus === "visible"
 
-  const mutation = useMutation<AddTorrentMutationResponse, Error, FormData>({
-    retry: false, // Don't retry - could cause duplicate torrent additions
-    mutationFn: async (data: FormData) => {
-      // Use the user's explicit TMM choice
+  const refetchAfterAdd = (targetInstanceIds: number[] = [instanceId]) => {
+    setTimeout(() => {
+      targetInstanceIds.forEach((targetInstanceId) => {
+        queryClient.refetchQueries({
+          queryKey: ["torrents-list", targetInstanceId],
+          exact: false,
+          type: "active",
+        })
+        queryClient.refetchQueries({
+          queryKey: ["instance-metadata", targetInstanceId],
+          exact: false,
+          type: "active",
+        })
+      })
+    }, 500)
+  }
+
+  const mutation = useMutation<AddTorrentMutationResponse, Error, FormData & { session: number }>({
+    retry: false,
+    mutationFn: async ({ session, ...data }) => {
       const autoTMM = supportsQbittorrentOnlyOptions ? data.autoTMM : undefined
-      // When autoTMM is enabled, temp path settings aren't visible/relevant
       const tempPathChanged =
         supportsQbittorrentOnlyOptions && !autoTMM && (data.tempPathEnabled !== preferenceDefaults.tempPathEnabled ||
         (data.tempPathEnabled && data.tempPath !== preferenceDefaults.tempPath))
@@ -730,7 +698,7 @@ export function AddTorrentDialog({
         useDownloadPath: tempPathChanged ? data.tempPathEnabled : undefined,
         downloadPath: tempPathChanged && data.tempPathEnabled ? data.tempPath : undefined,
         autoTMM: autoTMM,
-        category: supportsQbittorrentOnlyOptions && data.category !== "__none__" ? data.category || undefined : undefined,
+        category: supportsQbittorrentOnlyOptions ? (isBulkMode && data.category && !Object.values(categories ?? {}).some((c) => c.name === data.category) ? undefined : data.category || undefined) : undefined,
         tags: data.tags.length > 0 ? data.tags : undefined,
         skipHashCheck: supportsQbittorrentOnlyOptions ? data.skipHashCheck : undefined,
         sequentialDownload: supportsQbittorrentOnlyOptions ? data.sequentialDownload : undefined,
@@ -743,13 +711,15 @@ export function AddTorrentDialog({
         rename: supportsQbittorrentOnlyOptions ? data.rename || undefined : undefined,
       }
 
-      if (activeTab === "file" && data.torrentFiles && data.torrentFiles.length > 0) {
-        submitData.torrentFiles = data.torrentFiles
-      } else if (activeTab === "url" && data.urls) {
-        submitData.urls = data.urls.split("\n").map(u => u.trim()).filter(Boolean)
-        if (data.indexerId) {
-          submitData.indexerId = data.indexerId
+      const sendToInstance = (targetInstanceId: number, onProgress?: (current: number, total: number) => void) => {
+        if (activeTab === "file" && data.torrentFiles && data.torrentFiles.length > 0) {
+          return addFilesInBatches(request => api.addTorrent(targetInstanceId, request), submitData, data.torrentFiles, onProgress ?? (() => {}))
         }
+        if (activeTab === "url" && data.urls) {
+          const urls = data.urls.split("\n").map(u => u.trim()).filter(Boolean)
+          return addUrlsByIndexer(request => api.addTorrent(targetInstanceId, request), submitData, urls, data.indexerByUrl)
+        }
+        return api.addTorrent(targetInstanceId, submitData)
       }
 
       if (isBulkMode) {
@@ -760,7 +730,7 @@ export function AddTorrentDialog({
         const results = await Promise.all(
           selectedBulkInstances.map(async (instance): Promise<BulkAddTorrentResult> => {
             try {
-              const response = await api.addTorrent(instance.id, submitData)
+              const response = await sendToInstance(instance.id)
               return { instanceId: instance.id, instanceName: instance.name, response }
             } catch (error) {
               return { instanceId: instance.id, instanceName: instance.name, error }
@@ -771,9 +741,30 @@ export function AddTorrentDialog({
         return { mode: "bulk", results }
       }
 
-      return api.addTorrent(instanceId, submitData)
+      return sendToInstance(instanceId, (current, total) => {
+        if (session === dialogSessionRef.current) setBatchProgress({ current, total })
+      })
     },
-    onError: (error) => {
+    onSettled: (_data, _error, { session }) => {
+      if (session === dialogSessionRef.current) setBatchProgress(null)
+    },
+    onError: (error, submitted) => {
+      if (error instanceof BatchAddError) {
+        refetchAfterAdd()
+        if (submitted.session === dialogSessionRef.current) {
+          const addedSince = (form.getFieldValue("torrentFiles") ?? []).filter(file => !submitted.torrentFiles?.includes(file))
+          form.setFieldValue("torrentFiles", [...error.unconfirmed, ...addedSince])
+        }
+        toast.error(t("addTorrentDialog.toast.batchFailed", { added: error.added, total: error.total }), {
+          ...linesDescription([
+            t("addTorrentDialog.toast.batchFailedDescription", { batch: error.batch, batches: error.batches, error: error.message }),
+            ...error.failedFiles.slice(0, 3).map(f => `${f.filename}: ${f.error}`),
+          ]),
+          duration: 10000,
+        })
+        return
+      }
+
       let description = t("addTorrentDialog.toast.verifyInput")
       if (error instanceof Error && error.message && !error.message.startsWith("HTTP error! status:")) {
         description = error.message
@@ -784,7 +775,7 @@ export function AddTorrentDialog({
         duration: 5000,
       })
     },
-    onSuccess: (response) => {
+    onSuccess: (response, { session }) => {
       if ("mode" in response) {
         const results = response.results
         const successfulResults = results.filter((result) => result.response)
@@ -809,98 +800,66 @@ export function AddTorrentDialog({
         })
 
         if (successfulResults.length > 0) {
-          setTimeout(() => {
-            successfulResults.forEach((result) => {
-              queryClient.refetchQueries({
-                queryKey: ["torrents-list", result.instanceId],
-                exact: false,
-                type: "active",
-              })
-              queryClient.refetchQueries({
-                queryKey: ["instance-metadata", result.instanceId],
-                exact: false,
-                type: "active",
-              })
-            })
-          }, 500)
+          refetchAfterAdd(successfulResults.map((result) => result.instanceId))
         }
 
         if (totalAdded > 0 && totalFailed === 0) {
           toast.success(t("bulkAddTorrentSuccess", { count: totalAdded }))
         } else if (totalAdded > 0) {
           toast.warning(t("bulkAddTorrentPartialSuccess", { added: totalAdded, failed: totalFailed }), {
-            description: failedDetails.length > 0 ? failedDetails.slice(0, 3).join("\n") : undefined,
+            ...(failedDetails.length > 0 ? linesDescription(failedDetails.slice(0, 3)) : {}),
             duration: 5000,
           })
         } else {
           toast.error(t("bulkAddTorrentFailed"), {
-            description: failedDetails.length > 0 ? failedDetails.slice(0, 3).join("\n") : undefined,
+            ...(failedDetails.length > 0 ? linesDescription(failedDetails.slice(0, 3)) : {}),
             duration: 5000,
           })
         }
 
-        if (successfulResults.length === 0) {
+        if (successfulResults.length === 0 || session !== dialogSessionRef.current) {
           return
         }
 
         setOpen(false)
         form.reset()
-        setSelectedTags([])
-        setNewTag("")
-        setTagSearch("")
         return
       }
 
-      // Add small delay to allow qBittorrent to process the new torrent
-      setTimeout(() => {
-        // Use refetch instead of invalidate to avoid loading state
-        queryClient.refetchQueries({
-          queryKey: ["torrents-list", instanceId],
-          exact: false,
-          type: "active",
-        })
-        // Also refetch the metadata (categories, tags, counts)
-        queryClient.refetchQueries({
-          queryKey: ["instance-metadata", instanceId],
-          exact: false,
-          type: "active",
-        })
-      }, 500) // Give qBittorrent time to process
+      refetchAfterAdd()
 
-      // Show appropriate toast based on results
       if (response.failed === 0) {
         toast.success(
-          response.added === 1? t("addTorrentDialog.toast.addedOne"): t("addTorrentDialog.toast.addedMany", { count: response.added })
+          response.added === 1
+            ? t("addTorrentDialog.toast.addedOne")
+            : t("addTorrentDialog.toast.addedMany", { count: response.added })
         )
       } else if (response.added === 0) {
-        // All failed
         const failedDetails = [
           ...(response.failedURLs?.map(f => `${f.url}: ${f.error}`) ?? []),
           ...(response.failedFiles?.map(f => `${f.filename}: ${f.error}`) ?? []),
         ]
         toast.error(t("addTorrentDialog.toast.failedMany", { count: response.failed }), {
-          description: failedDetails.length > 0 ? failedDetails.slice(0, 3).join("\n") : undefined,
+          ...linesDescription(failedDetails.slice(0, 3)),
           duration: 5000,
         })
       } else {
-        // Partial success
         const failedDetails = [
           ...(response.failedURLs?.map(f => `${f.url}: ${f.error}`) ?? []),
           ...(response.failedFiles?.map(f => `${f.filename}: ${f.error}`) ?? []),
         ]
         toast.warning(t("addTorrentDialog.toast.partialSuccess", { added: response.added, failed: response.failed }), {
-          description: failedDetails.length > 0 ? failedDetails.slice(0, 3).join("\n") : undefined,
+          ...linesDescription(failedDetails.slice(0, 3)),
           duration: 5000,
         })
       }
 
+      if (session !== dialogSessionRef.current) return
       setOpen(false)
       form.reset()
-      setSelectedTags([])
-      setNewTag("")
-      setTagSearch("")
     },
   })
+  const resetMutation = mutation.reset
 
   const form = useForm({
     defaultValues: {
@@ -917,53 +876,49 @@ export function AddTorrentDialog({
       limitRatio: 0,
       limitSeedTime: 0,
       rename: "",
-      indexerId: undefined as number | undefined,
+      indexerByUrl: undefined as Record<string, number> | undefined,
     },
     onSubmit: async ({ value }) => {
-      // Use the currently selected tags
-      const allTags = [...selectedTags]
-      await mutation.mutateAsync({ ...value, tags: allTags })
+      await mutation.mutateAsync({ ...value, session: dialogSessionRef.current }).catch(() => undefined)
     },
   })
 
-  useEffect(() => {
-    if (!isBulkMode) {
+  const updateBulkSelectedInstanceIds = useCallback((nextIds: number[]) => {
+    const selectedIdSet = new Set(nextIds)
+    const orderedIds = selectableInstanceIds.filter((id) => selectedIdSet.has(id))
+    setBulkSelectionOverride(orderedIds)
+    saveBulkInstanceIds(orderedIds)
+    if (open) {
+      const rawFiles = form.getFieldValue("torrentFiles")
+      const currentFiles = Array.isArray(rawFiles) ? rawFiles.filter((file): file is File => file instanceof File) : null
+      const currentUrls = form.getFieldValue("urls") || ""
+      if ((currentFiles && currentFiles.length > 0) || currentUrls) {
+        void checkForDuplicates(currentFiles, currentUrls, orderedIds)
+      }
+    }
+  }, [checkForDuplicates, form, open, saveBulkInstanceIds, selectableInstanceIds])
+
+  const handleBulkInstanceChange = useCallback((targetInstanceId: number, checked: boolean) => {
+    const selectedIdSet = new Set(bulkSelectedInstanceIds)
+    if (checked) {
+      selectedIdSet.add(targetInstanceId)
+    } else {
+      selectedIdSet.delete(targetInstanceId)
+    }
+    updateBulkSelectedInstanceIds(Array.from(selectedIdSet))
+  }, [bulkSelectedInstanceIds, updateBulkSelectedInstanceIds])
+
+  const handleBulkSelectAllToggle = useCallback(() => {
+    if (bulkSelectedInstanceIds.length === selectableInstanceIds.length) {
+      updateBulkSelectedInstanceIds([])
       return
     }
+    updateBulkSelectedInstanceIds(selectableInstanceIds)
+  }, [bulkSelectedInstanceIds.length, selectableInstanceIds, updateBulkSelectedInstanceIds])
 
-    const selectedCategory = form.getFieldValue("category")
-    if (!selectedCategory || selectedCategory === "__none__") {
-      return
-    }
-
-    const categoryExists = Object.values(categories ?? {}).some((category) => category.name === selectedCategory)
-    if (!categoryExists) {
-      form.setFieldValue("category", "__none__")
-    }
-  }, [categories, form, isBulkMode])
-
-  useEffect(() => {
-    if (!isBulkMode || !open) {
-      return
-    }
-
-    const rawFiles = form.getFieldValue("torrentFiles")
-    const currentFiles = Array.isArray(rawFiles) ? (rawFiles as File[]) : null
-    const currentUrls = form.getFieldValue("urls") || ""
-    if ((!currentFiles || currentFiles.length === 0) && !currentUrls) {
-      return
-    }
-
-    checkForDuplicates(currentFiles, currentUrls)
-  }, [bulkSelectedInstanceIds, checkForDuplicates, form, isBulkMode, open])
-  // The dialog can mount before instance metadata resolves (magnet handler route),
-  // where defaultValues fall back to the hardcoded values, and each open fetches the
-  // preferences again. Seed the preference-derived fields each time preferences land,
-  // skipping anything the user already changed.
   useEffect(() => {
     if (!addTorrentPreferences.loaded) return
 
-    // Seeding is not a user edit, so leave the field meta pristine.
     const pristine = (field: keyof typeof preferenceDefaults) => !form.getFieldMeta(field)?.isDirty
     const opts = { dontUpdateMeta: true }
 
@@ -992,7 +947,7 @@ export function AddTorrentDialog({
     showSuggestions: showSaveSuggestions,
     inputRef: savePathInputRef,
     listRef: savePathListRef,
-  } = usePathAutocomplete(setSavePath, primaryInstanceId);
+  } = usePathAutocomplete(setSavePath, primaryInstanceId)
 
   const {
     suggestions: tempSuggestions,
@@ -1003,16 +958,17 @@ export function AddTorrentDialog({
     showSuggestions: showTempSuggestions,
     inputRef: tempPathInputRef,
     listRef: tempPathListRef,
-  } = usePathAutocomplete(setTempPath, primaryInstanceId);
+  } = usePathAutocomplete(setTempPath, primaryInstanceId)
 
   const onDrop = useCallback((acceptedFiles: File[]) => {
-    // Filter to .torrent files only (iOS Safari may bypass accept attribute filtering)
     const torrentFiles = acceptedFiles.filter(f => f.name.toLowerCase().endsWith(".torrent"))
     const rejectedCount = acceptedFiles.length - torrentFiles.length
 
     if (rejectedCount > 0) {
       toast.error(
-        rejectedCount === 1? t("addTorrentDialog.toast.rejectedOne"): t("addTorrentDialog.toast.rejectedMany", { count: rejectedCount })
+        rejectedCount === 1
+          ? t("addTorrentDialog.toast.rejectedOne")
+          : t("addTorrentDialog.toast.rejectedMany", { count: rejectedCount })
       )
     }
 
@@ -1024,7 +980,6 @@ export function AddTorrentDialog({
     const allFiles = [...existingFiles, ...torrentFiles]
     form.setFieldValue("torrentFiles", allFiles.length > 0 ? allFiles : null)
 
-    // Check for duplicates when files are dropped
     if (allFiles.length > 0) {
       checkForDuplicates(allFiles, form.getFieldValue("urls"))
     }
@@ -1033,10 +988,8 @@ export function AddTorrentDialog({
   const { getRootProps, getInputProps, isDragActive } = useDropzone({
     onDrop,
     accept: {
-      // Multiple MIME types for better iOS compatibility
-      // iOS Safari has bugs with accept attribute filtering
       "application/x-bittorrent": [".torrent"],
-      "application/octet-stream": [".torrent"],  // Fallback for browsers that report torrent as generic binary
+      "application/octet-stream": [".torrent"],
     },
     multiple: true,
     noClick: false,
@@ -1070,7 +1023,6 @@ export function AddTorrentDialog({
     form.setFieldValue("urls", nextUrls)
 
     if (!nextFiles) {
-      setShowFileList(false)
       if (fileInputRef.current) {
         fileInputRef.current.value = ""
       }
@@ -1093,7 +1045,6 @@ export function AddTorrentDialog({
     form.setFieldValue("torrentFiles", nextFiles)
 
     if (!nextFiles) {
-      setShowFileList(false)
       if (fileInputRef.current) {
         fileInputRef.current.value = ""
       }
@@ -1112,23 +1063,19 @@ export function AddTorrentDialog({
       setActiveTab("file")
       form.setFieldValue("torrentFiles", files.length > 0 ? files : null)
       form.setFieldValue("urls", "")
-      setShowFileList(files.length > 0)
       if (fileInputRef.current) {
         fileInputRef.current.value = ""
       }
-      // Check for duplicates when files are dropped
       checkForDuplicates(files, "")
     } else if (dropPayload.type === "url") {
       const urls = dropPayload.urls.map((url) => url.trim()).filter(Boolean)
       setActiveTab("url")
-      setShowFileList(false)
       form.setFieldValue("urls", urls.join("\n"))
       form.setFieldValue("torrentFiles", null)
-      form.setFieldValue("indexerId", dropPayload.indexerId)
+      form.setFieldValue("indexerByUrl", dropPayload.indexerByUrl)
       if (fileInputRef.current) {
         fileInputRef.current.value = ""
       }
-      // Check for duplicates when URLs are dropped
       checkForDuplicates(null, urls.join("\n"))
     }
 
@@ -1140,975 +1087,900 @@ export function AddTorrentDialog({
     if (open) {
       return
     }
+    dialogSessionRef.current += 1
+    resetMutation()
     form.reset()
     if (fileInputRef.current) {
       fileInputRef.current.value = ""
     }
-  }, [open, form])
+  }, [open, form, resetMutation])
+
+  const renderDuplicateMatches = (matches: string[]) => (
+    <span className="block text-[11px] text-warning">
+      {t("addTorrentDialog.duplicate.matchesExisting", { names: matches.slice(0, 2).join(", ") })}
+      {matches.length > 2 && ` ${t("addTorrentDialog.duplicate.more", { count: matches.length - 2 })}`}
+    </span>
+  )
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <ManualCrossSeedDialog
-        instanceId={instanceId}
-        open={manualCrossSeedFile !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) {
-            setManualCrossSeedFile(null)
-          }
-        }}
-        initialFile={manualCrossSeedFile}
-        onApplied={() => setOpen(false)}
-      />
+      {!isBulkMode && (
+        <ManualCrossSeedDialog
+          instanceId={instanceId}
+          open={manualCrossSeedFile !== null}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) {
+              setManualCrossSeedFile(null)
+            }
+          }}
+          initialFile={manualCrossSeedFile}
+          onApplied={() => setOpen(false)}
+        />
+      )}
       {controlledOpen === undefined && (
         <DialogTrigger asChild>
-          <Button variant={isBulkMode ? "outline" : "default"} size={isBulkMode ? "sm" : "default"} className={isBulkMode ? "w-full sm:w-auto" : undefined}>
+          <Button variant={isBulkMode ? "outline" : "default"} className={isBulkMode ? "w-full sm:w-auto" : undefined}>
             <Plus className="mr-2 h-4 w-4 transition-transform duration-200" />
             {isBulkMode ? t("bulkAddTorrent") : t("addTorrentDialog.trigger")}
           </Button>
         </DialogTrigger>
       )}
-      <DialogContent className="flex flex-col w-full max-w-[95vw] sm:max-w-lg md:max-w-xl lg:max-w-2xl max-h-[90vh] sm:max-h-[85vh] p-0 !translate-y-0 !top-[5vh] sm:!top-[7.5vh]">
-        <DialogHeader className="px-6 pt-6 pb-4 flex-shrink-0">
+      <DialogContent className="flex flex-col gap-0 w-full max-w-[95vw] sm:max-w-lg md:max-w-xl lg:max-w-2xl max-h-[90dvh] sm:max-h-[85dvh] p-0 !translate-y-0 !top-[5dvh] sm:!top-[7.5dvh]">
+        <DialogHeader className="px-5 sm:px-6 pt-5 pb-3 flex-shrink-0 text-left">
           <DialogTitle>{isBulkMode ? t("bulkAddTorrent") : t("addTorrentDialog.title")}</DialogTitle>
-          <DialogDescription>
+          <DialogDescription className={isBulkMode ? undefined : "sr-only"}>
             {isBulkMode ? t("bulkAddTorrentDesc") : t("addTorrentDialog.description")}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex-1 overflow-y-auto px-6">
+        <div className="flex-1 overflow-y-auto px-5 sm:px-6">
           <form
             onSubmit={(e) => {
               e.preventDefault()
               form.handleSubmit()
             }}
-            className="space-y-4 pb-2"
+            className="space-y-5 pt-1 pb-4"
           >
-            {/* Tab selection */}
-            <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as TabValue)}>
-              <TabsList className="grid w-full grid-cols-2">
-                <TabsTrigger value="file" className="gap-2">
-                  <Upload className="h-4 w-4" />
-                  {t("addTorrentDialog.file")}
-                </TabsTrigger>
-                <TabsTrigger value="url" className="gap-2">
-                  <Link className="h-4 w-4" />
-                  {t("addTorrentDialog.url")}
-                </TabsTrigger>
-              </TabsList>
-            </Tabs>
+            <section className="space-y-3">
+              <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as TabValue)}>
+                <TabsList className="grid w-full grid-cols-2">
+                  <TabsTrigger value="file" className="gap-2">
+                    <Upload className="h-4 w-4" />
+                    {t("addTorrentDialog.file")}
+                  </TabsTrigger>
+                  <TabsTrigger value="url" className="gap-2">
+                    <Link className="h-4 w-4" />
+                    {t("addTorrentDialog.url")}
+                  </TabsTrigger>
+                </TabsList>
+              </Tabs>
 
-            {isBulkMode && (
-              <div className="rounded-md border bg-muted/30 p-3 space-y-3">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="space-y-0.5">
-                    <Label>{t("targetInstances")}</Label>
-                    <p className="text-xs text-muted-foreground">
-                      {t("selectedInstancesCount", { count: selectedBulkInstances.length })}
-                    </p>
-                  </div>
-                  {selectableInstances.length > 1 && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      className="h-8 px-2 text-xs"
-                      onClick={handleBulkSelectAllToggle}
-                    >
-                      {bulkSelectedInstanceIds.length === selectableInstanceIds.length ? t("addTorrentDialog.options.clearAll") : t("selectAllInstances")}
-                    </Button>
-                  )}
-                </div>
-
-                {selectableInstances.length > 0 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-32 overflow-y-auto">
-                    {selectableInstances.map((instance) => {
-                      const checkboxId = `bulk-add-instance-${instance.id}`
-                      const checked = bulkSelectedInstanceIds.includes(instance.id)
-                      return (
-                        <label
-                          key={instance.id}
-                          htmlFor={checkboxId}
-                          className="flex items-center gap-2 rounded-md border bg-background/60 px-3 py-2 text-sm cursor-pointer hover:bg-accent"
-                        >
-                          <Checkbox
-                            id={checkboxId}
-                            checked={checked}
-                            onCheckedChange={(value) => handleBulkInstanceChange(instance.id, value === true)}
-                          />
-                          <span className="truncate">{instance.name}</span>
-                        </label>
-                      )
-                    })}
-                  </div>
-                ) : (
-                  <p className="text-sm text-muted-foreground">{t("noConnectedInstances")}</p>
-                )}
-              </div>
-            )}
-
-            {showDuplicateCheckIndicator && (
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-                {t("addTorrentDialog.duplicate.checking")}
-              </div>
-            )}
-
-            {duplicateSelectionCount > 0 && (
-              <div className="flex flex-wrap items-start justify-between gap-3 rounded-md border border-border bg-muted/60 px-3 py-2">
-                <div className="flex flex-col gap-1 text-sm">
-                  <span className="flex items-center gap-2 font-medium text-yellow-500">
-                    <AlertCircle className="h-4 w-4" />
-                    {t("addTorrentDialog.duplicate.selectionDetected", { count: duplicateSelectionCount })}
-                  </span>
-                  {duplicatePreviewNames.length > 0 ? (
-                    <span className="text-xs text-muted-foreground">
-                      {t("addTorrentDialog.duplicate.existingTorrents", { names: duplicatePreviewNames.join(", ") })}
-                      {duplicatePreviewRemaining > 0 && ` (+${duplicatePreviewRemaining} more)`}
-                    </span>
-                  ) : (
-                    <span className="text-xs text-muted-foreground">
-                      {t("addTorrentDialog.duplicate.highlightedBelow")}
-                    </span>
-                  )}
-                </div>
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="outline"
-                  className="text-yellow-600 border-yellow-600/40 hover:bg-yellow-600/10 hover:text-yellow-700"
-                  onClick={handleRemoveDuplicateSelections}
-                >
-                  {t("addTorrentDialog.duplicate.remove")}
-                </Button>
-              </div>
-            )}
-
-            {/* Main Content Tabs */}
-            <Tabs defaultValue="basic" className="w-full">
-              <TabsList className="grid w-full grid-cols-2">
-                <TabsTrigger value="basic">{t("addTorrentDialog.tabs.basic")}</TabsTrigger>
-                <TabsTrigger value="advanced">{t("addTorrentDialog.tabs.advanced")}</TabsTrigger>
-              </TabsList>
-
-              <TabsContent value="basic" className="space-y-4 mt-4">
-                {/* File upload or URL input */}
-                {activeTab === "file" ? (
-                  <form.Field
-                    name="torrentFiles"
-                    validators={{
-                      onChange: ({ value }) => {
-                        if ((!value || value.length === 0) && activeTab === "file") {
-                          return t("addTorrentDialog.validation.selectTorrentFile")
-                        }
-                        return undefined
-                      },
-                    }}
-                  >
-                    {(field) => (
-                      <div className="space-y-2">
-                        <Label htmlFor="torrentFiles">{t("addTorrentDialog.fileInput.label")}</Label>
-                        <div
-                          {...getRootProps({
-                            className: cn(
-                              "mt-2 border border-dashed rounded-md p-6 cursor-pointer transition-colors backdrop-blur-md",
-                              "data-[drag-active]:border-primary data-[drag-active]:bg-background/10",
-                              "border-border hover:border-primary/30 hover:bg-accent/30"
-                            ),
-                          })}
-                          data-drag-active={isDragActive ? "" : undefined}
-                        >
-                          <input {...getInputProps({ id: "torrentFiles" })} />
-                          <div className="flex flex-col items-center justify-center text-center space-y-2 h-22">
-                            <Upload className="h-8 w-8 text-muted-foreground" />
-                            {isDragActive ? (
-                              <p className="text-sm font-medium">{t("addTorrentDialog.fileInput.dropActive")}</p>
-                            ) : (
-                              <>
-                                <p className="text-sm font-medium">{t("addTorrentDialog.fileInput.dragDrop")}</p>
-                                <p className="text-xs text-muted-foreground">{t("addTorrentDialog.fileInput.browse")}</p>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                        {field.state.value && field.state.value.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
-                            <span>
-                              {t("addTorrentDialog.fileInput.selectedFiles", { count: field.state.value.length })}
-                            </span>
-                            {duplicateFileKeys.length > 0 && (
-                              <span className="flex items-center gap-1 text-xs font-medium text-yellow-500">
-                                <AlertCircle className="h-3 w-3" />
-                                {t("addTorrentDialog.fileInput.duplicateFiles", { count: duplicateFileKeys.length })}
-                              </span>
-                            )}
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  className="text-xs underline hover:text-foreground"
-                                  onClick={() => setShowFileList(!showFileList)}
-                                >
-                                  {showFileList ? t("addTorrentDialog.fileInput.hideFiles") : t("addTorrentDialog.fileInput.showFiles")}
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent>
-                                <div className="max-w-xs">
-                                  {Array.isArray(field.state.value) && field.state.value.slice(0, 3).map((file, index) => {
-                                    const fileKey = createFileKey(file)
-                                    const duplicateInfo = duplicateFileEntries[fileKey]
-                                    return (
-                                      <div
-                                        key={`${fileKey}-${index}`}
-                                        className={`text-xs truncate ${duplicateInfo ? "text-yellow-500" : ""}`}
-                                      >
-                                        • {file.name}
-                                      </div>
-                                    )
-                                  })}
-                                  {field.state.value.length > 3 && (
-                                    <div className="text-xs">{t("addTorrentDialog.fileInput.moreFiles", { count: field.state.value.length - 3 })}</div>
-                                  )}
-                                </div>
-                              </TooltipContent>
-                            </Tooltip>
-                          </div>
-                        )}
-                        {showFileList && field.state.value && field.state.value.length > 0 && (
-                          <div className="max-h-24 overflow-y-auto border rounded-md p-2">
-                            <div className="space-y-1 text-xs">
-                              {Array.isArray(field.state.value) && field.state.value.map((file, index) => {
-                                const fileKey = createFileKey(file)
-                                const duplicateInfo = duplicateFileEntries[fileKey]
-                                const isDuplicate = Boolean(duplicateInfo)
-                                return (
-                                  <div
-                                    key={`${fileKey}-${index}`}
-                                    className={`flex items-start gap-2 rounded-sm px-2 py-1 ${isDuplicate ? "bg-yellow-500/10 text-yellow-600" : "text-muted-foreground"}`}
-                                  >
-                                    <span className="select-none leading-5">•</span>
-                                    <div className="flex-1 break-all">
-                                      <span>{file.name}</span>
-                                      {isDuplicate && duplicateInfo?.matches.length ? (
-                                        <span className="block text-[11px] text-yellow-700">
-                                          {t("addTorrentDialog.duplicate.matchesExisting", { names: duplicateInfo.matches.slice(0, 2).join(", ") })}
-                                          {duplicateInfo.matches.length > 2 && ` (+${duplicateInfo.matches.length - 2} more)`}
-                                        </span>
-                                      ) : null}
-                                    </div>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleRemoveFile(index)}
-                                      className="shrink-0 h-5 w-5 rounded-sm hover:bg-destructive/10 hover:text-destructive flex items-center justify-center transition-colors"
-                                      title={t("addTorrentDialog.fileInput.removeFile")}
-                                    >
-                                      <X className="h-3 w-3" />
-                                    </button>
-                                  </div>
-                                )
-                              })}
-                            </div>
-                          </div>
-                        )}
-                        {field.state.meta.isTouched && field.state.meta.errors[0] && (
-                          <p className="text-sm text-destructive">{field.state.meta.errors[0]}</p>
-                        )}
-                      </div>
-                    )}
-                  </form.Field>
-                ) : (
-                  <form.Field
-                    name="urls"
-                    validators={{
-                      onChange: ({ value }) => {
-                        if (!value && activeTab === "url") {
-                          return t("addTorrentDialog.validation.enterUrl")
-                        }
-                        return undefined
-                      },
-                    }}
-                  >
-                    {(field) => (
-                      <div className="space-y-2">
-                        <Label htmlFor="urls">{t("addTorrentDialog.urlInput.label")}</Label>
-                        <Textarea
-                          id="urls"
-                          placeholder={t("addTorrentDialog.urlInput.placeholder")}
-                          rows={4}
-                          value={field.state.value}
-                          onBlur={field.handleBlur}
-                          onChange={(e) => {
-                            field.handleChange(e.target.value)
-                            // Check for duplicates when URLs are entered
-                            checkForDuplicates(form.getFieldValue("torrentFiles"), e.target.value)
-                          }}
-                        />
-                        {duplicateUrlKeys.length > 0 && (
-                          <div className="rounded-md border border-yellow-600/30 bg-yellow-500/5 p-2 space-y-2 text-xs">
-                            {duplicateUrlKeys.map((urlKey) => {
-                              const duplicateInfo = duplicateUrlEntries[urlKey]
-                              if (!duplicateInfo) {
-                                return null
-                              }
-                              return (
-                                <div key={urlKey} className="text-yellow-600 space-y-1">
-                                  <div className="font-medium truncate">{duplicateInfo.label}</div>
-                                  {duplicateInfo.matches.length > 0 && (
-                                    <div className="text-yellow-700 text-[11px]">
-                                      {t("addTorrentDialog.duplicate.matchesExisting", { names: duplicateInfo.matches.slice(0, 2).join(", ") })}
-                                      {duplicateInfo.matches.length > 2 && ` (+${duplicateInfo.matches.length - 2} more)`}
-                                    </div>
-                                  )}
-                                </div>
-                              )
-                            })}
-                          </div>
-                        )}
-                        {field.state.meta.isTouched && field.state.meta.errors[0] && (
-                          <p className="text-sm text-destructive">{field.state.meta.errors[0]}</p>
-                        )}
-                      </div>
-                    )}
-                  </form.Field>
-                )}
-
-                {activeTab === "file" && (
-                  <form.Subscribe selector={(state) => [state.values.torrentFiles, state.values.urls] as const}>
-                    {([files, urls]) => {
-                      if (!files || !canOfferManualCrossSeed({ fileCount: files.length, urlText: urls ?? "" })) {
-                        return null
-                      }
-                      return (
-                        <div className="flex items-center justify-between gap-3 rounded-md border p-3">
-                          <div className="min-w-0">
-                            <p className="text-sm font-medium">{t("manualCrossSeed.addOptionTitle")}</p>
-                            <p className="text-xs text-muted-foreground">{t("manualCrossSeed.addOptionDescription")}</p>
-                          </div>
-                          <Button
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setManualCrossSeedFile(files[0])}
-                          >
-                            {t("manualCrossSeed.addOptionButton")}
-                          </Button>
-                        </div>
-                      )
-                    }}
-                  </form.Subscribe>
-                )}
-
-                {/* Basic Toggles */}
-                <div className="flex items-center justify-center gap-8">
-                  <form.Field name="startPaused">
-                    {(field) => (
-                      <div className="flex items-center space-x-2">
-                        <Switch
-                          id="startPaused-left"
-                          checked={field.state.value}
-                          onCheckedChange={field.handleChange}
-                        />
-                        <Label htmlFor="startPaused-left">{t("addTorrentDialog.options.startPaused")}</Label>
-                      </div>
-                    )}
-                  </form.Field>
-
-                  {supportsQbittorrentOnlyOptions && <>
-                    <div className="w-px h-6 bg-border" />
-
-                    <form.Field name="skipHashCheck">
-                      {(field) => (
-                        <div className="flex items-center space-x-2">
-                          <Switch
-                            id="skipHashCheck-left"
-                            checked={field.state.value}
-                            onCheckedChange={field.handleChange}
-                          />
-                          <Label htmlFor="skipHashCheck-left">{t("addTorrentDialog.options.skipHashCheck")}</Label>
-                        </div>
-                      )}
-                    </form.Field>
-                  </>}
-                </div>
-
-                {/* Category */}
-                {supportsQbittorrentOnlyOptions && <div className="space-y-3">
-                  <form.Field name="category">
-                    {(field) => (
-                      <>
-                        {/* Header with search */}
-                        <div className="flex items-center gap-2 w-full">
-                          <Label className="shrink-0">{t("addTorrentDialog.options.category")}</Label>
-                          <Input
-                            id="categorySearch"
-                            value={categorySearch}
-                            onChange={(e) => setCategorySearch(e.target.value)}
-                            placeholder={t("addTorrentDialog.options.searchCategories")}
-                            className="h-8 text-sm flex-1 min-w-0"
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter" && categorySearch.trim()) {
-                                e.preventDefault()
-                                // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                                const filtered = Object.entries(categories || {}).filter(([_key, cat]) =>
-                                  cat.name.toLowerCase().includes(categorySearch.toLowerCase())
-                                )
-
-                                // If there's exactly one filtered category, select it
-                                if (filtered.length === 1) {
-                                  field.handleChange(filtered[0][1].name)
-                                  setCategorySearch("")
-                                }
-                              }
-                              if (e.key === "Escape") {
-                                setCategorySearch("")
-                              }
-                            }}
-                          />
-                        </div>
-
-                        {/* Available categories */}
-                        {categories && Object.entries(categories).length > 0 && (
-                          <div className="space-y-2">
-                            <Label className="text-xs text-muted-foreground">
-                              {categorySearch? t("addTorrentDialog.options.availableCategoriesFiltered", { query: categorySearch }): t("addTorrentDialog.options.availableCategories")}
-                            </Label>
-                            <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
-                              {[
-                                // Selected category first (if it matches search)
-                                ...(field.state.value && field.state.value !== "__none__" &&
-                                  (categorySearch === "" || field.state.value.toLowerCase().includes(categorySearch.toLowerCase())) ? [{ name: field.state.value, isSelected: true }] : []),
-                                // Then unselected categories
-                                ...Object.entries(categories)
-                                  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                                  .filter(([_key, cat]) => cat.name !== field.state.value)
-                                  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                                  .filter(([_key, cat]) => categorySearch === "" || cat.name.toLowerCase().includes(categorySearch.toLowerCase()))
-                                  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                                  .map(([_key, cat]) => ({ name: cat.name, isSelected: false })),
-                              ].map((cat) => (
-                                <Badge
-                                  key={cat.name}
-                                  variant={field.state.value === cat.name ? "secondary" : "outline"}
-                                  className="text-xs py-0.5 px-2 cursor-pointer hover:bg-accent"
-                                  onClick={() => field.handleChange(field.state.value === cat.name ? "__none__" : cat.name)}
-                                >
-                                  {cat.name}
-                                </Badge>
-                              ))}
-                            </div>
-                            {/* eslint-disable-next-line @typescript-eslint/no-unused-vars */}
-                            {categorySearch && Object.entries(categories).filter(([_key, cat]) => cat.name.toLowerCase().includes(categorySearch.toLowerCase())).length === 0 && (
-                              <p className="text-xs text-muted-foreground">{t("addTorrentDialog.options.noCategoriesMatch", { query: categorySearch })}</p>
-                            )}
-                          </div>
-                        )}
-                        {isBulkMode && selectedBulkInstances.length > 0 && !bulkMetadataReady && (
-                          <p className="text-xs text-muted-foreground">{t("loadingCommonCategories")}</p>
-                        )}
-                        {bulkMetadataLoadingMore && (
-                          <p className="text-xs text-muted-foreground flex items-center gap-1">
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                            {t("loadingMoreInstances", { loaded: loadedBulkMetadata.length, total: selectedBulkInstances.length })}
-                          </p>
-                        )}
-                        {isBulkMode && selectedBulkInstances.length > 0 && bulkMetadataReady && !bulkMetadataLoadingMore && Object.entries(categories || {}).length === 0 && (
-                          <p className="text-xs text-muted-foreground">{t("noCommonCategories")}</p>
-                        )}
-                      </>
-                    )}
-                  </form.Field>
-                </div>}
-
-                {/* Tags */}
-                <div className="space-y-3 pt-2">
-                  <div className="flex items-center gap-2 w-full">
-                    <Label className="shrink-0">{t("addTorrentDialog.options.tags")}</Label>
-                    <Input
-                      id="newTag"
-                      value={newTag}
-                      onChange={(e) => {
-                        const value = e.target.value
-                        setNewTag(value)
-                        setTagSearch(value) // Update search filter
-                      }}
-                      placeholder={t("addTorrentDialog.options.tagsPlaceholder")}
-                      className="h-8 text-sm flex-1 min-w-0"
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && newTag.trim()) {
-                          e.preventDefault()
-                          const filteredAvailable = allAvailableTags?.filter(tag =>
-                            !selectedTags.includes(tag) &&
-                            tag.toLowerCase().includes(newTag.toLowerCase())
-                          ) || []
-
-                          // If there's exactly one filtered tag, add it
-                          if (filteredAvailable.length === 1) {
-                            setSelectedTags([...selectedTags, filteredAvailable[0]])
-                            setNewTag("")
-                            setTagSearch("")
-                          }
-                          // Otherwise, create new tag
-                          else if (!selectedTags.includes(newTag.trim())) {
-                            setSelectedTags([...selectedTags, newTag.trim()])
-                            setNewTag("")
-                            setTagSearch("")
-                          }
-                        }
-                        if (e.key === "Escape") {
-                          setNewTag("")
-                          setTagSearch("")
-                        }
-                      }}
-                    />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        if (newTag.trim() && !selectedTags.includes(newTag.trim())) {
-                          setSelectedTags([...selectedTags, newTag.trim()])
-                          setNewTag("")
-                          setTagSearch("")
-                        }
-                      }}
-                      disabled={!newTag.trim() || selectedTags.includes(newTag.trim())}
-                      className="h-8 px-2"
-                    >
-                      <Plus className="h-3 w-3" />
-                    </Button>
-                    {selectedTags.length > 0 && (
+              {isBulkMode && (
+                <div className="rounded-md border bg-muted/30 p-3 space-y-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="space-y-0.5">
+                      <Label>{t("targetInstances")}</Label>
+                      <p className="text-xs text-muted-foreground">
+                        {t("selectedInstancesCount", { count: selectedBulkInstances.length })}
+                      </p>
+                    </div>
+                    {selectableInstances.length > 1 && (
                       <Button
                         type="button"
-                        size="sm"
                         variant="outline"
-                        onClick={() => setSelectedTags([])}
-                        className="h-8 px-2 text-xs"
+                        size="xs"
+                        onClick={handleBulkSelectAllToggle}
                       >
-                        {t("addTorrentDialog.options.clearAll")}
+                        {bulkSelectedInstanceIds.length === selectableInstanceIds.length ? t("addTorrentDialog.options.clearAll") : t("selectAllInstances")}
                       </Button>
                     )}
                   </div>
 
-                  {/* Available tags */}
-                  {allAvailableTags && allAvailableTags.length > 0 && (
-                    <div className="space-y-2">
-                      <Label className="text-xs text-muted-foreground">
-                        {tagSearch? t("addTorrentDialog.options.availableTagsFiltered", { query: tagSearch }): t("addTorrentDialog.options.availableTags")}
-                      </Label>
-                      <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto">
-                        {[...selectedTags.filter(tag => tagSearch === "" || tag.toLowerCase().includes(tagSearch.toLowerCase())),
-                          ...allAvailableTags
-                            .filter(tag => !selectedTags.includes(tag))
-                            .filter(tag => tagSearch === "" || tag.toLowerCase().includes(tagSearch.toLowerCase()))]
-                          .map((tag) => (
-                            <Badge
-                              key={tag}
-                              variant={selectedTags.includes(tag) ? "secondary" : "outline"}
-                              className="text-xs py-0.5 px-2 cursor-pointer hover:bg-accent"
-                              onClick={() => {
-                                if (selectedTags.includes(tag)) {
-                                  setSelectedTags(selectedTags.filter(t => t !== tag))
-                                } else {
-                                  setSelectedTags([...selectedTags, tag])
-                                }
-                              }}
-                            >
-                              {tag}
-                              {!allAvailableTags.includes(tag) && (
-                                <span className="ml-1 text-[10px] opacity-70">{t("addTorrentDialog.options.newTag")}</span>
-                              )}
-                            </Badge>
-                          ))}
-                      </div>
-                      {tagSearch &&
-                        [...selectedTags, ...allAvailableTags]
-                          .filter(tag => tagSearch === "" || tag.toLowerCase().includes(tagSearch.toLowerCase()))
-                          .length === 0 && (
-                        <p className="text-xs text-muted-foreground">{t("addTorrentDialog.options.noTagsMatch", { query: tagSearch })}</p>
-                      )}
+                  {selectableInstances.length > 0 ? (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-32 overflow-y-auto">
+                      {selectableInstances.map((instance) => {
+                        const checkboxId = `bulk-add-instance-${instance.id}`
+                        const checked = bulkSelectedInstanceIds.includes(instance.id)
+                        return (
+                          <label
+                            key={instance.id}
+                            htmlFor={checkboxId}
+                            className="flex items-center gap-2 rounded-md border bg-background/60 px-3 py-2 text-sm cursor-pointer hover:bg-accent"
+                          >
+                            <Checkbox
+                              id={checkboxId}
+                              checked={checked}
+                              onCheckedChange={(value) => handleBulkInstanceChange(instance.id, value === true)}
+                            />
+                            <span className="truncate">{instance.name}</span>
+                          </label>
+                        )
+                      })}
                     </div>
+                  ) : (
+                    <p className="text-sm text-muted-foreground">{t("noConnectedInstances")}</p>
                   )}
                 </div>
-              </TabsContent>
+              )}
 
-              <TabsContent value="advanced" className="space-y-4 mt-4">
+              {activeTab === "file" ? (
+                <form.Field
+                  name="torrentFiles"
+                  validators={{
+                    onChange: ({ value }) => {
+                      if ((!value || value.length === 0) && activeTab === "file") {
+                        return t("addTorrentDialog.validation.selectTorrentFile")
+                      }
+                      return undefined
+                    },
+                  }}
+                >
+                  {(field) => {
+                    const files = Array.isArray(field.state.value) ? field.state.value : []
+                    const hasFiles = files.length > 0
+                    return (
+                      <div className="space-y-2">
+                        <Label htmlFor="torrentFiles" className="sr-only">{t("addTorrentDialog.fileInput.label")}</Label>
+                        <div
+                          {...getRootProps({
+                            className: cn(
+                              "border border-dashed rounded-md cursor-pointer transition-colors",
+                              "data-[drag-active]:border-primary data-[drag-active]:bg-primary/5",
+                              "border-border hover:border-primary/40 hover:bg-accent/30",
+                              hasFiles ? "px-3 py-2.5" : "px-4 py-6"
+                            ),
+                          })}
+                          data-drag-active={isDragActive ? "" : undefined}
+                        >
+                          <input type="file" {...getInputProps({ id: "torrentFiles" })} />
+                          {hasFiles ? (
+                            <div className="flex items-center justify-center gap-2 text-sm text-muted-foreground">
+                              <Plus className="h-4 w-4" />
+                              {isDragActive ? t("addTorrentDialog.fileInput.dropActive") : t("addTorrentDialog.fileInput.addMore")}
+                            </div>
+                          ) : (
+                            <div className="flex flex-col items-center justify-center text-center gap-1.5">
+                              <Upload className="h-7 w-7 text-muted-foreground" />
+                              {isDragActive ? (
+                                <p className="text-sm font-medium">{t("addTorrentDialog.fileInput.dropActive")}</p>
+                              ) : (
+                                <>
+                                  <p className="text-sm font-medium sm:hidden">{t("addTorrentDialog.fileInput.choose")}</p>
+                                  <p className="text-sm font-medium hidden sm:block">{t("addTorrentDialog.fileInput.dragDrop")}</p>
+                                  <p className="text-xs text-muted-foreground hidden sm:block">{t("addTorrentDialog.fileInput.browse")}</p>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
 
-                {/* Automatic Torrent Management */}
-                {supportsQbittorrentOnlyOptions && <form.Field name="autoTMM">
-                  {(field) => (
-                    <div className="flex items-center space-x-2">
-                      <Switch
-                        id="autoTMM"
-                        checked={field.state.value}
-                        onCheckedChange={field.handleChange}
-                      />
-                      <Label htmlFor="autoTMM">{t("addTorrentDialog.options.autoTmm")}</Label>
-                    </div>
-                  )}
-                </form.Field>}
-
-                {/* Save Path - show based on TMM toggle */}
-                <form.Field name="autoTMM">
-                  {(autoTMMField) => (
-                    <>
-                      {!supportsQbittorrentOnlyOptions || !autoTMMField.state.value ? (
-                        <>
-                          <form.Field name="savePath">
-                            {(field) => (
-                              <div className="space-y-2">
-                                <Label htmlFor="savePath">{t("addTorrentDialog.options.savePath")}</Label>
-                                <Input
-                                  id="savePath"
-                                  ref={supportsPathAutocomplete ? savePathInputRef : undefined}
-                                  placeholder={preferenceDefaults.savePath || t("addTorrentDialog.options.savePathPlaceholder")}
-                                  autoComplete="off"
-                                  spellCheck={false}
-                                  value={field.state.value}
-                                  onBlur={field.handleBlur}
-                                  onKeyDown={supportsPathAutocomplete ? handleSaveKeyDown : undefined}
-                                  onChange={(e) => {
-                                    field.handleChange(e.target.value)
-                                    if (supportsPathAutocomplete) {
-                                      handleSaveInputChange(e.target.value)
-                                    }
-                                  }}
-                                />
-
-                                {supportsPathAutocomplete && showSaveSuggestions && saveSuggestions.length > 0 && (
-                                  <div className="relative">
-                                    <div ref={savePathListRef} className="absolute z-50 mt-1 left-0 right-0 rounded-md border bg-popover text-popover-foreground shadow-md">
-                                      <div className="max-h-55 overflow-y-auto py-1">
-                                        {saveSuggestions.map((entry, idx) => (
-                                          <button
-                                            key={entry}
-                                            type="button"
-                                            title={entry}
-                                            className={cn(
-                                              "w-full px-3 py-2 text-sm hover:bg-accent hover:text-accent-foreground",
-                                              saveHighlightedIndex === idx? "bg-accent text-accent-foreground": "hover:bg-accent/70"
-                                            )}
-                                            onMouseDown={(e) => e.preventDefault()}
-                                            onClick={() => handleSaveInputSelect(entry)}
-                                          >
-                                            <span className="block truncate text-left">{entry}</span>
-                                          </button>
-                                        ))}
-                                      </div>
+                        {hasFiles && (
+                          <div className="rounded-md border">
+                            <div className="flex items-center gap-2 border-b px-3 py-1.5 text-xs text-muted-foreground">
+                              <span>{t("addTorrentDialog.fileInput.selectedFiles", { count: files.length })}</span>
+                              {duplicateFileKeys.length > 0 && (
+                                <span className="flex items-center gap-1 font-medium text-warning">
+                                  <AlertCircle className="h-3 w-3" />
+                                  {t("addTorrentDialog.fileInput.duplicateFiles", { count: duplicateFileKeys.length })}
+                                </span>
+                              )}
+                            </div>
+                            <ul className="max-h-40 overflow-y-auto divide-y">
+                              {files.map((file, index) => {
+                                const fileKey = createFileKey(file)
+                                const duplicateInfo = duplicateFileEntries[fileKey]
+                                return (
+                                  <li
+                                    key={`${fileKey}-${index}`}
+                                    className={cn(
+                                      "flex items-center gap-2 pl-3 pr-1 py-1 text-sm",
+                                      duplicateInfo && "bg-warning/10"
+                                    )}
+                                  >
+                                    <FileText className="h-4 w-4 shrink-0 text-muted-foreground" />
+                                    <div className="min-w-0 flex-1">
+                                      <span className="block break-all">{file.name}</span>
+                                      {duplicateInfo?.matches.length ? renderDuplicateMatches(duplicateInfo.matches) : null}
                                     </div>
-                                  </div>
-                                )}
-
-                                <p className="text-xs text-muted-foreground">
-                                  {t("addTorrentDialog.options.manualSavePath")}
-                                </p>
-                              </div>
-                            )}
-                          </form.Field>
-
-                          {supportsTorrentTmpPath ? (
-                            <>
-                              <form.Field name="tempPathEnabled">
-                                {(field) => (
-                                  <div className="space-y-2">
-                                    <div className="flex items-center gap-2">
-                                      <Switch
-                                        id="tempPathEnabled"
-                                        checked={field.state.value}
-                                        onCheckedChange={field.handleChange}
-                                      />
-                                      <Label htmlFor="tempPathEnabled" className="text-sm font-medium">{t("addTorrentDialog.options.useTemporaryPath")}</Label>
-                                    </div>
-                                    <p className="text-xs text-muted-foreground">
-                                      {t("addTorrentDialog.options.useTemporaryPathDescription")}
-                                    </p>
-                                  </div>
-                                )}
-                              </form.Field>
-
-                              <form.Field name="tempPath">
-                                {(field) => (
-                                  <form.Subscribe selector={(state) => state.values.tempPathEnabled}>
-                                    {(tempPathEnabled) => {
-                                      return (
-                                        <div className="space-y-2 pl-4 border-l-2 border-primary border-opacity-50 data-[temp-path-enabled=true]:block hidden" data-temp-path-enabled={tempPathEnabled}>
-                                          <Label htmlFor="tempPath">{t("addTorrentDialog.options.tempPath")}</Label>
-                                          <Input
-                                            id="tempPath"
-                                            ref={supportsPathAutocomplete ? tempPathInputRef : undefined}
-                                            placeholder={preferenceDefaults.tempPath || t("addTorrentDialog.options.tempPathPlaceholder")}
-                                            autoComplete="off"
-                                            spellCheck={false}
-                                            value={field.state.value}
-                                            onBlur={field.handleBlur}
-                                            onKeyDown={supportsPathAutocomplete ? handleTempKeyDown : undefined}
-                                            onChange={(e) => {
-                                              field.handleChange(e.target.value)
-                                              if (supportsPathAutocomplete) {
-                                                handleTempInputChange(e.target.value)
-                                              }
-                                            }}
-                                          />
-
-                                          {supportsPathAutocomplete && showTempSuggestions && tempSuggestions.length > 0 && (
-                                            <div className="relative">
-                                              <div ref={tempPathListRef} className="absolute z-50 mt-1 left-0 right-0 rounded-md border bg-popover text-popover-foreground shadow-md">
-                                                <div className="max-h-55 overflow-y-auto py-1">
-                                                  {tempSuggestions.map((entry, idx) => (
-                                                    <button
-                                                      key={entry}
-                                                      type="button"
-                                                      title={entry}
-                                                      className={cn(
-                                                        "w-full px-3 py-2 text-sm hover:bg-accent hover:text-accent-foreground",
-                                                        tempHighlightedIndex === idx? "bg-accent text-accent-foreground": "hover:bg-accent/70"
-                                                      )}
-                                                      onMouseDown={(e) => e.preventDefault()}
-                                                      onClick={() => handleTempInputSelect(entry)}
-                                                    >
-                                                      <span className="block truncate text-left">{entry}</span>
-                                                    </button>
-                                                  ))}
-                                                </div>
-                                              </div>
-                                            </div>
-                                          )}
-
-                                          <p className="text-xs text-muted-foreground">
-                                            {t("addTorrentDialog.options.tempPathDescription")}
-                                          </p>
-                                        </div>
-                                      )
-                                    }}
-                                  </form.Subscribe>
-                                )}
-                              </form.Field>
-                            </>
-                          ) : null}
-                        </>
-                      ) : (
-                        <div className="space-y-2">
-                          <Label>{t("addTorrentDialog.options.savePath")}</Label>
-                          <div className="px-3 py-2 bg-muted rounded-md">
-                            <p className="text-sm text-muted-foreground">
-                              {t("addTorrentDialog.options.autoTmmSavePathDescription")}
-                            </p>
+                                    <Tooltip>
+                                      <TooltipTrigger asChild>
+                                        <Button
+                                          type="button"
+                                          variant="ghost"
+                                          size="icon"
+                                          onClick={() => handleRemoveFile(index)}
+                                          className="h-10 w-10 shrink-0 text-muted-foreground hover:bg-destructive/10 hover:text-destructive sm:h-8 sm:w-8"
+                                          aria-label={t("addTorrentDialog.fileInput.removeFile")}
+                                        >
+                                          <X className="h-4 w-4" />
+                                        </Button>
+                                      </TooltipTrigger>
+                                      <TooltipContent>{t("addTorrentDialog.fileInput.removeFile")}</TooltipContent>
+                                    </Tooltip>
+                                  </li>
+                                )
+                              })}
+                            </ul>
                           </div>
+                        )}
+                        {field.state.meta.isTouched && field.state.meta.errors[0] && (
+                          <p className="text-sm text-destructive">{field.state.meta.errors[0]}</p>
+                        )}
+                      </div>
+                    )
+                  }}
+                </form.Field>
+              ) : (
+                <form.Field
+                  name="urls"
+                  validators={{
+                    onChange: ({ value }) => {
+                      if (!value && activeTab === "url") {
+                        return t("addTorrentDialog.validation.enterUrl")
+                      }
+                      return undefined
+                    },
+                  }}
+                >
+                  {(field) => (
+                    <div className="space-y-2">
+                      <Label htmlFor="urls" className="sr-only">{t("addTorrentDialog.urlInput.label")}</Label>
+                      <Textarea
+                        id="urls"
+                        placeholder={t("addTorrentDialog.urlInput.placeholder")}
+                        rows={3}
+                        className="max-h-40 font-mono break-all md:text-xs"
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                        spellCheck={false}
+                        value={field.state.value}
+                        onBlur={field.handleBlur}
+                        onChange={(e) => {
+                          field.handleChange(e.target.value)
+                          checkForDuplicates(form.getFieldValue("torrentFiles"), e.target.value)
+                        }}
+                      />
+                      {duplicateUrlKeys.length > 0 && (
+                        <div className="rounded-md border border-warning/30 bg-warning/5 p-2 space-y-2 text-xs">
+                          {duplicateUrlKeys.map((urlKey) => {
+                            const duplicateInfo = duplicateUrlEntries[urlKey]
+                            if (!duplicateInfo) {
+                              return null
+                            }
+                            return (
+                              <div key={urlKey} className="text-warning space-y-1">
+                                <div className="font-medium truncate">{duplicateInfo.label}</div>
+                                {duplicateInfo.matches.length > 0 && renderDuplicateMatches(duplicateInfo.matches)}
+                              </div>
+                            )
+                          })}
                         </div>
                       )}
-                    </>
+                      {field.state.meta.isTouched && field.state.meta.errors[0] && (
+                        <p className="text-sm text-destructive">{field.state.meta.errors[0]}</p>
+                      )}
+                    </div>
                   )}
                 </form.Field>
+              )}
 
+              {showDuplicateCheckIndicator && (
+                <div className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                  {t("addTorrentDialog.duplicate.checking")}
+                </div>
+              )}
 
-                {/* Advanced Options */}
-                <div className="space-y-4">
-                  <Label className="text-sm font-medium">{t("addTorrentDialog.options.advancedOptions")}</Label>
-                  {/* Sequential Download & First/Last Piece Priority */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    {supportsQbittorrentOnlyOptions && <form.Field name="sequentialDownload">
-                      {(field) => (
-                        <div className="flex items-center space-x-2">
-                          <Switch
-                            id="sequentialDownload"
-                            checked={field.state.value}
-                            onCheckedChange={field.handleChange}
-                          />
-                          <Label htmlFor="sequentialDownload">{t("addTorrentDialog.options.sequentialDownload")}</Label>
-                          <span className="text-xs text-muted-foreground ml-2">
-                            {t("addTorrentDialog.options.sequentialDownloadDescription")}
-                          </span>
-                        </div>
-                      )}
-                    </form.Field>}
-
-                    {/* First/Last Piece Priority */}
-                    {supportsQbittorrentOnlyOptions && <form.Field name="firstLastPiecePrio">
-                      {(field) => (
-                        <div className="flex items-center space-x-2">
-                          <Switch
-                            id="firstLastPiecePrio"
-                            checked={field.state.value}
-                            onCheckedChange={field.handleChange}
-                          />
-                          <Label htmlFor="firstLastPiecePrio">{t("addTorrentDialog.options.firstLastPiecePriority")}</Label>
-                          <span className="text-xs text-muted-foreground ml-2">
-                            {t("addTorrentDialog.options.firstLastPiecePriorityDescription")}
-                          </span>
-                        </div>
-                      )}
-                    </form.Field>}
-
+              {duplicateSelectionCount > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-warning/30 bg-warning/5 px-3 py-2">
+                  <div className="flex min-w-0 flex-col gap-0.5 text-sm">
+                    <span className="flex items-center gap-2 font-medium text-warning">
+                      <AlertCircle className="h-4 w-4 shrink-0" />
+                      {t("addTorrentDialog.duplicate.selectionDetected", { count: duplicateSelectionCount })}
+                    </span>
+                    <span className="text-xs text-muted-foreground break-words">
+                      {duplicatePreviewNames.length > 0 ? (
+                        <>
+                          {t("addTorrentDialog.duplicate.existingTorrents", { names: duplicatePreviewNames.join(", ") })}
+                          {duplicatePreviewRemaining > 0 && ` ${t("addTorrentDialog.duplicate.more", { count: duplicatePreviewRemaining })}`}
+                        </>
+                      ) : t("addTorrentDialog.duplicate.highlightedBelow")}
+                    </span>
                   </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    className="text-warning border-warning/40 hover:bg-warning/10"
+                    onClick={handleRemoveDuplicateSelections}
+                  >
+                    {t("addTorrentDialog.duplicate.remove")}
+                  </Button>
+                </div>
+              )}
 
-                  {/* Speed Limits */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {!isBulkMode && activeTab === "file" && (
+                <form.Subscribe selector={(state) => [state.values.torrentFiles, state.values.urls] as const}>
+                  {([files, urls]) => {
+                    if (!files || !canOfferManualCrossSeed({ fileCount: files.length, urlText: urls ?? "" })) {
+                      return null
+                    }
+                    return (
+                      <div className="flex items-center justify-between gap-3 rounded-md border p-3">
+                        <div className="min-w-0">
+                          <p className="text-sm font-medium">{t("manualCrossSeed.addOptionTitle")}</p>
+                          <p className="text-xs text-muted-foreground">{t("manualCrossSeed.addOptionDescription")}</p>
+                        </div>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => setManualCrossSeedFile(files[0])}
+                        >
+                          {t("manualCrossSeed.addOptionButton")}
+                        </Button>
+                      </div>
+                    )
+                  }}
+                </form.Subscribe>
+              )}
+            </section>
+
+            <section className="space-y-4">
+              {supportsQbittorrentOnlyOptions && (
+                <form.Field name="category">
+                  {(field) => (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="category">{t("addTorrentDialog.options.category")}</Label>
+                      <CategoryPicker
+                        id="category"
+                        categories={categories}
+                        value={isBulkMode && field.state.value && !Object.values(categories ?? {}).some((c) => c.name === field.state.value) ? "" : field.state.value}
+                        onChange={field.handleChange}
+                      />
+                      {isBulkMode && selectedBulkInstances.length > 0 && !bulkMetadataReady && (
+                        <p className="text-xs text-muted-foreground">{t("loadingCommonCategories")}</p>
+                      )}
+                      {bulkMetadataLoadingMore && (
+                        <p className="text-xs text-muted-foreground flex items-center gap-1">
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                          {t("loadingMoreInstances", { loaded: loadedBulkMetadata.length, total: selectedBulkInstances.length })}
+                        </p>
+                      )}
+                      {isBulkMode && selectedBulkInstances.length > 0 && bulkMetadataReady && !bulkMetadataLoadingMore && Object.entries(categories || {}).length === 0 && (
+                        <p className="text-xs text-muted-foreground">{t("noCommonCategories")}</p>
+                      )}
+                      <form.Subscribe selector={(state) => state.values.autoTMM}>
+                        {(autoTMM) => {
+                          const target = resolveDestinationPath({
+                            autoTMM,
+                            savePath: "",
+                            category: field.state.value,
+                            categories,
+                            defaultSavePath: preferenceDefaults.savePath,
+                            parentCategoryPaths,
+                          })
+                          return autoTMM && target ? (
+                            <TruncatedText className="block text-xs text-muted-foreground">
+                              {t("addTorrentDialog.options.categorySavePath", { path: target })}
+                            </TruncatedText>
+                          ) : null
+                        }}
+                      </form.Subscribe>
+                    </div>
+                  )}
+                </form.Field>
+              )}
+
+              <form.Field name="tags">
+                {(field) => (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <Label>{t("addTorrentDialog.options.tags")}</Label>
+                      {field.state.value.length > 1 && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="xs"
+                          className="-my-1"
+                          onClick={() => field.handleChange([])}
+                        >
+                          {t("addTorrentDialog.options.clearAll")}
+                        </Button>
+                      )}
+                    </div>
+                    <TagPicker
+                      id="tags"
+                      availableTags={availableTags}
+                      value={field.state.value}
+                      onChange={field.handleChange}
+                    />
+                  </div>
+                )}
+              </form.Field>
+            </section>
+
+            <section className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              <form.Field name="startPaused">
+                {(field) => (
+                  <OptionSwitch
+                    id="startPaused"
+                    label={t("addTorrentDialog.options.startPaused")}
+                    checked={field.state.value}
+                    onCheckedChange={field.handleChange}
+                  />
+                )}
+              </form.Field>
+              {supportsQbittorrentOnlyOptions && (
+                <form.Field name="skipHashCheck">
+                  {(field) => (
+                    <OptionSwitch
+                      id="skipHashCheck"
+                      label={t("addTorrentDialog.options.skipHashCheck")}
+                      checked={field.state.value}
+                      onCheckedChange={field.handleChange}
+                    />
+                  )}
+                </form.Field>
+              )}
+            </section>
+
+            <Collapsible
+              ref={moreOptionsRef}
+              open={showMoreOptions}
+              onOpenChange={(next) => {
+                setShowMoreOptions(next)
+                if (next) {
+                  requestAnimationFrame(() => moreOptionsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }))
+                }
+              }}
+            >
+              <CollapsibleTrigger asChild>
+                <button
+                  type="button"
+                  className="flex w-full items-center gap-2 rounded-md border px-3 py-2.5 text-left text-sm transition-colors hover:bg-accent/40"
+                >
+                  <SlidersHorizontal className="h-4 w-4 shrink-0 text-muted-foreground" />
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="font-medium">{t("addTorrentDialog.options.moreOptions")}</span>
+                    <span className="truncate text-xs text-muted-foreground">{t("addTorrentDialog.options.moreOptionsHint")}</span>
+                  </span>
+                  <form.Subscribe selector={(state) => countChangedOptions(state.values, preferenceDefaults, supportsTorrentTmpPath, supportsQbittorrentOnlyOptions)}>
+                    {(changed) => changed > 0 && (
+                      <Badge variant="secondary" className="shrink-0">
+                        {t("addTorrentDialog.options.changedCount", { count: changed })}
+                      </Badge>
+                    )}
+                  </form.Subscribe>
+                  <ChevronDown className={cn("h-4 w-4 shrink-0 text-muted-foreground transition-transform", showMoreOptions && "rotate-180")} />
+                </button>
+              </CollapsibleTrigger>
+
+              <CollapsibleContent className="space-y-6 pt-5">
+                <OptionGroup title={t("addTorrentDialog.options.saveLocation")}>
+                  {supportsQbittorrentOnlyOptions && (
+                    <form.Field name="autoTMM">
+                      {(field) => (
+                        <OptionSwitch
+                          id="autoTMM"
+                          label={t("addTorrentDialog.options.autoTmm")}
+                          status={field.state.value ? t("addTorrentDialog.options.autoTmmStatus") : undefined}
+                          checked={field.state.value}
+                          onCheckedChange={field.handleChange}
+                        />
+                      )}
+                    </form.Field>
+                  )}
+
+                  <form.Subscribe selector={(state) => state.values.autoTMM}>
+                    {(autoTMM) => (!supportsQbittorrentOnlyOptions || !autoTMM) && (
+                      <>
+                        <form.Field name="savePath">
+                          {(field) => (
+                            <div className="space-y-1.5">
+                              <Label htmlFor="savePath">{t("addTorrentDialog.options.savePath")}</Label>
+                              <Input
+                                id="savePath"
+                                ref={supportsPathAutocomplete ? savePathInputRef : undefined}
+                                placeholder={preferenceDefaults.savePath || t("addTorrentDialog.options.savePathPlaceholder")}
+                                autoComplete="off"
+                                autoCapitalize="off"
+                                autoCorrect="off"
+                                spellCheck={false}
+                                value={field.state.value}
+                                onBlur={field.handleBlur}
+                                onKeyDown={supportsPathAutocomplete ? handleSaveKeyDown : undefined}
+                                onChange={(e) => {
+                                  field.handleChange(e.target.value)
+                                  if (supportsPathAutocomplete) {
+                                    handleSaveInputChange(e.target.value)
+                                  }
+                                }}
+                              />
+                              {supportsPathAutocomplete && showSaveSuggestions && (
+                                <PathSuggestions
+                                  listRef={savePathListRef}
+                                  suggestions={saveSuggestions}
+                                  highlightedIndex={saveHighlightedIndex}
+                                  onSelect={handleSaveInputSelect}
+                                />
+                              )}
+                            </div>
+                          )}
+                        </form.Field>
+
+                        {supportsTorrentTmpPath && (
+                          <>
+                            <form.Field name="tempPathEnabled">
+                              {(field) => (
+                                <OptionSwitch
+                                  id="tempPathEnabled"
+                                  label={t("addTorrentDialog.options.useTemporaryPath")}
+                                  help={t("addTorrentDialog.options.useTemporaryPathDescription")}
+                                  checked={field.state.value}
+                                  onCheckedChange={field.handleChange}
+                                />
+                              )}
+                            </form.Field>
+
+                            <form.Subscribe selector={(state) => state.values.tempPathEnabled}>
+                              {(tempPathEnabled) => tempPathEnabled && (
+                                <form.Field name="tempPath">
+                                  {(field) => (
+                                    <div className="space-y-1.5">
+                                      <Label htmlFor="tempPath">{t("addTorrentDialog.options.tempPath")}</Label>
+                                      <Input
+                                        id="tempPath"
+                                        ref={supportsPathAutocomplete ? tempPathInputRef : undefined}
+                                        placeholder={preferenceDefaults.tempPath || t("addTorrentDialog.options.tempPathPlaceholder")}
+                                        autoComplete="off"
+                                        autoCapitalize="off"
+                                        autoCorrect="off"
+                                        spellCheck={false}
+                                        value={field.state.value}
+                                        onBlur={field.handleBlur}
+                                        onKeyDown={supportsPathAutocomplete ? handleTempKeyDown : undefined}
+                                        onChange={(e) => {
+                                          field.handleChange(e.target.value)
+                                          if (supportsPathAutocomplete) {
+                                            handleTempInputChange(e.target.value)
+                                          }
+                                        }}
+                                      />
+                                      {supportsPathAutocomplete && showTempSuggestions && (
+                                        <PathSuggestions
+                                          listRef={tempPathListRef}
+                                          suggestions={tempSuggestions}
+                                          highlightedIndex={tempHighlightedIndex}
+                                          onSelect={handleTempInputSelect}
+                                        />
+                                      )}
+                                    </div>
+                                  )}
+                                </form.Field>
+                              )}
+                            </form.Subscribe>
+                          </>
+                        )}
+                      </>
+                    )}
+                  </form.Subscribe>
+
+                  {!isBulkMode && (
+                    <form.Subscribe selector={(state) => [state.values.autoTMM, state.values.savePath, state.values.category] as const}>
+                      {([autoTMM, savePath, category]) => (
+                        <DestinationFreeSpace
+                          instanceId={primaryInstanceId}
+                          path={resolveDestinationPath({
+                            autoTMM: supportsQbittorrentOnlyOptions && autoTMM,
+                            savePath,
+                            category: supportsQbittorrentOnlyOptions ? category : "",
+                            categories,
+                            defaultSavePath: preferenceDefaults.savePath,
+                            parentCategoryPaths,
+                          })}
+                        />
+                      )}
+                    </form.Subscribe>
+                  )}
+
+                  {supportsQbittorrentOnlyOptions && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <form.Field name="contentLayout">
+                        {(field) => (
+                          <div className="space-y-1.5">
+                            <Label htmlFor="contentLayout">{t("addTorrentDialog.options.contentLayout")}</Label>
+                            <Select value={field.state.value} onValueChange={field.handleChange}>
+                              <SelectTrigger id="contentLayout" className="w-full">
+                                <SelectValue placeholder={t("addTorrentDialog.options.useGlobalSetting")} />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="__global__">{t("addTorrentDialog.options.useGlobalSetting")}</SelectItem>
+                                <SelectItem value="Original">{t("addTorrentDialog.options.original")}</SelectItem>
+                                <SelectItem value="Subfolder">{t("addTorrentDialog.options.createSubfolder")}</SelectItem>
+                                <SelectItem value="NoSubfolder">{t("addTorrentDialog.options.noSubfolder")}</SelectItem>
+                              </SelectContent>
+                            </Select>
+                          </div>
+                        )}
+                      </form.Field>
+
+                      <form.Field name="rename">
+                        {(field) => (
+                          <div className="space-y-1.5">
+                            <Label htmlFor="rename">{t("addTorrentDialog.options.renameTorrent")}</Label>
+                            <Input
+                              id="rename"
+                              placeholder={t("addTorrentDialog.options.renamePlaceholder")}
+                              value={field.state.value}
+                              onChange={(e) => field.handleChange(e.target.value)}
+                            />
+                          </div>
+                        )}
+                      </form.Field>
+                    </div>
+                  )}
+                </OptionGroup>
+
+                {supportsQbittorrentOnlyOptions && (
+                  <OptionGroup title={t("addTorrentDialog.options.downloadBehavior")}>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <form.Field name="sequentialDownload">
+                        {(field) => (
+                          <OptionSwitch
+                            id="sequentialDownload"
+                            label={t("addTorrentDialog.options.sequentialDownload")}
+                            help={t("addTorrentDialog.options.sequentialDownloadDescription")}
+                            checked={field.state.value}
+                            onCheckedChange={field.handleChange}
+                          />
+                        )}
+                      </form.Field>
+                      <form.Field name="firstLastPiecePrio">
+                        {(field) => (
+                          <OptionSwitch
+                            id="firstLastPiecePrio"
+                            label={t("addTorrentDialog.options.firstLastPiecePriority")}
+                            help={t("addTorrentDialog.options.firstLastPiecePriorityDescription")}
+                            checked={field.state.value}
+                            onCheckedChange={field.handleChange}
+                          />
+                        )}
+                      </form.Field>
+                    </div>
+                  </OptionGroup>
+                )}
+
+                <OptionGroup title={t("addTorrentDialog.options.limits")}>
+                  <div className="grid grid-cols-2 gap-3">
                     <form.Field name="limitDownloadSpeed">
                       {(field) => (
-                        <div className="space-y-2">
-                          <Label htmlFor="limitDownloadSpeed">{t("addTorrentDialog.options.downloadLimit")}</Label>
-                          <Input
-                            id="limitDownloadSpeed"
-                            type="number"
-                            min="0"
-                            placeholder={t("addTorrentDialog.options.unlimitedPlaceholder")}
-                            value={field.state.value || ""}
-                            onChange={(e) => field.handleChange(parseInt(e.target.value) || 0)}
-                          />
-                        </div>
+                        <NumberOption
+                          id="limitDownloadSpeed"
+                          label={t("addTorrentDialog.options.downloadLimit")}
+                          placeholder={t("addTorrentDialog.options.unlimitedPlaceholder")}
+                          value={field.state.value}
+                          onChange={field.handleChange}
+                        />
                       )}
                     </form.Field>
-
                     <form.Field name="limitUploadSpeed">
                       {(field) => (
-                        <div className="space-y-2">
-                          <Label htmlFor="limitUploadSpeed">{t("addTorrentDialog.options.uploadLimit")}</Label>
-                          <Input
-                            id="limitUploadSpeed"
-                            type="number"
-                            min="0"
-                            placeholder={t("addTorrentDialog.options.unlimitedPlaceholder")}
-                            value={field.state.value || ""}
-                            onChange={(e) => field.handleChange(parseInt(e.target.value) || 0)}
-                          />
-                        </div>
+                        <NumberOption
+                          id="limitUploadSpeed"
+                          label={t("addTorrentDialog.options.uploadLimit")}
+                          placeholder={t("addTorrentDialog.options.unlimitedPlaceholder")}
+                          value={field.state.value}
+                          onChange={field.handleChange}
+                        />
                       )}
                     </form.Field>
-                  </div>
-
-                  {/* Seeding Limits */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <form.Field name="limitRatio">
                       {(field) => (
-                        <div className="space-y-2">
-                          <Label htmlFor="limitRatio">{t("addTorrentDialog.options.ratioLimit")}</Label>
-                          <Input
-                            id="limitRatio"
-                            type="number"
-                            min="0"
-                            step="0.1"
-                            placeholder={t("addTorrentDialog.options.useGlobalPlaceholder")}
-                            value={field.state.value || ""}
-                            onChange={(e) => field.handleChange(parseFloat(e.target.value) || 0)}
-                          />
-                        </div>
+                        <NumberOption
+                          id="limitRatio"
+                          decimal
+                          label={t("addTorrentDialog.options.ratioLimit")}
+                          placeholder={t("addTorrentDialog.options.useGlobalPlaceholder")}
+                          value={field.state.value}
+                          onChange={field.handleChange}
+                        />
                       )}
                     </form.Field>
-
-                    {supportsQbittorrentOnlyOptions && <form.Field name="limitSeedTime">
-                      {(field) => (
-                        <div className="space-y-2">
-                          <Label htmlFor="limitSeedTime">{t("addTorrentDialog.options.seedTimeLimit")}</Label>
-                          <Input
+                    {supportsQbittorrentOnlyOptions && (
+                      <form.Field name="limitSeedTime">
+                        {(field) => (
+                          <NumberOption
                             id="limitSeedTime"
-                            type="number"
-                            min="0"
+                            label={t("addTorrentDialog.options.seedTimeLimit")}
                             placeholder={t("addTorrentDialog.options.useGlobalPlaceholder")}
-                            value={field.state.value || ""}
-                            onChange={(e) => field.handleChange(parseInt(e.target.value) || 0)}
+                            value={field.state.value}
+                            onChange={field.handleChange}
                           />
-                        </div>
-                      )}
-                    </form.Field>}
+                        )}
+                      </form.Field>
+                    )}
                   </div>
+                </OptionGroup>
+              </CollapsibleContent>
+            </Collapsible>
 
-                  {/* Content Layout & Rename - available regardless of TMM */}
-                  {supportsQbittorrentOnlyOptions && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <form.Field name="contentLayout">
-                      {(field) => (
-                        <div className="space-y-2">
-                          <Label>{t("addTorrentDialog.options.contentLayout")}</Label>
-                          <Select
-                            value={field.state.value}
-                            onValueChange={field.handleChange}
-                          >
-                            <SelectTrigger id="contentLayout">
-                              <SelectValue placeholder={t("addTorrentDialog.options.useGlobalSetting")} />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="__global__">{t("addTorrentDialog.options.useGlobalSetting")}</SelectItem>
-                              <SelectItem value="Original">{t("addTorrentDialog.options.original")}</SelectItem>
-                              <SelectItem value="Subfolder">{t("addTorrentDialog.options.createSubfolder")}</SelectItem>
-                              <SelectItem value="NoSubfolder">{t("addTorrentDialog.options.noSubfolder")}</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      )}
-                    </form.Field>
-
-                    {/* Rename Torrent */}
-                    <form.Field name="rename">
-                      {(field) => (
-                        <div className="space-y-2">
-                          <Label htmlFor="rename">{t("addTorrentDialog.options.renameTorrent")}</Label>
-                          <Input
-                            id="rename"
-                            placeholder={t("addTorrentDialog.options.renamePlaceholder")}
-                            value={field.state.value}
-                            onChange={(e) => field.handleChange(e.target.value)}
-                          />
-                        </div>
-                      )}
-                    </form.Field>
-                  </div>}
-                </div>
-              </TabsContent>
-            </Tabs>
-
-            {/* Auto-applied Settings Info - Compact */}
             {addTorrentPreferences.autoAddTrackers || addTorrentPreferences.excludedFileNamesEnabled ? (
-              <div className="bg-muted rounded-md p-3 text-xs text-muted-foreground">
-                <p className="font-medium mb-1">{t("addTorrentDialog.options.autoAppliedTitle")}</p>
-                <div className="space-y-0.5">
-                  {addTorrentPreferences.autoAddTrackers && (
-                    <div>{t("addTorrentDialog.options.autoAddTrackers")}</div>
-                  )}
-                  {addTorrentPreferences.excludedFileNamesEnabled && addTorrentPreferences.excludedFileNames && (
-                    <div>{t("addTorrentDialog.options.fileExclusions", { value: addTorrentPreferences.excludedFileNames })}</div>
-                  )}
-                </div>
+              <div className="rounded-md bg-muted px-3 py-2 text-xs text-muted-foreground">
+                <p className="font-medium mb-0.5">{t("addTorrentDialog.options.autoAppliedTitle")}</p>
+                {addTorrentPreferences.autoAddTrackers && (
+                  <div>{t("addTorrentDialog.options.autoAddTrackers")}</div>
+                )}
+                {addTorrentPreferences.excludedFileNamesEnabled && addTorrentPreferences.excludedFileNames && (
+                  <div className="break-words">{t("addTorrentDialog.options.fileExclusions", { value: addTorrentPreferences.excludedFileNames })}</div>
+                )}
               </div>
             ) : null}
-
           </form>
         </div>
 
-        {/* Fixed footer with submit buttons */}
-        <div className="flex-shrink-0 px-6 py-3 border-t bg-background">
-          <div className="flex flex-col sm:flex-row gap-3 sm:gap-2">
+        <div className="flex-shrink-0 px-5 sm:px-6 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] border-t bg-background">
+          <div className="flex gap-2 sm:justify-end">
+            <Button
+              type="button"
+              variant="outline"
+              className="h-11 sm:h-10 px-5"
+              onClick={() => setOpen(false)}
+            >
+              {t("addTorrentDialog.footer.cancel")}
+            </Button>
             <form.Subscribe
               selector={(state) => ({
                 canSubmit: state.canSubmit,
                 isSubmitting: state.isSubmitting,
                 torrentFiles: state.values.torrentFiles,
+                urls: state.values.urls,
               })}
             >
-              {({ canSubmit, isSubmitting, torrentFiles }) => {
-                const hasSelectedFiles = Array.isArray(torrentFiles) && torrentFiles.length > 0
-                const requiresFileSelection = activeTab === "file" && !hasSelectedFiles
+              {({ canSubmit, isSubmitting, torrentFiles, urls }) => {
+                const count = activeTab === "file" ? (Array.isArray(torrentFiles) ? torrentFiles.length : 0) : urls.split("\n").filter(u => u.trim()).length
+                const isPending = isSubmitting || mutation.isPending
                 const requiresInstanceSelection = isBulkMode && selectedBulkInstances.length === 0
-                const isDisabled = !canSubmit || isSubmitting || mutation.isPending || requiresFileSelection || requiresInstanceSelection
+                const isDisabled = !canSubmit || isPending || count === 0 || requiresInstanceSelection
                 return (
                   <Button
-                    type="submit"
+                    type="button"
                     disabled={isDisabled}
-                    className="w-full sm:flex-1 h-11 sm:h-10 order-1 sm:order-2"
+                    className="h-11 sm:h-10 flex-1 sm:flex-none sm:min-w-36"
                     onClick={() => form.handleSubmit()}
                   >
-                    {isSubmitting || mutation.isPending ? t("addTorrentDialog.footer.adding") : isBulkMode ? t("bulkAddTorrent") : t("addTorrentDialog.footer.add")}
+                    {isPending && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {isPending
+                      ? batchProgress && batchProgress.total > 1
+                        ? t("addTorrentDialog.footer.addingBatch", batchProgress)
+                        : t("addTorrentDialog.footer.adding")
+                      : isBulkMode
+                        ? t("bulkAddTorrent")
+                        : count > 1
+                          ? t("addTorrentDialog.footer.addCount", { count })
+                          : t("addTorrentDialog.footer.add")}
                   </Button>
                 )
               }}
             </form.Subscribe>
-            <Button
-              type="button"
-              variant="outline"
-              className="w-full sm:w-auto px-6 sm:px-4 h-11 sm:h-10 order-2 sm:order-1"
-              onClick={() => setOpen(false)}
-            >
-              {t("addTorrentDialog.footer.cancel")}
-            </Button>
           </div>
         </div>
       </DialogContent>
     </Dialog>
   )
+}
+
+function OptionGroup({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="space-y-3">
+      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{title}</h3>
+      {children}
+    </div>
+  )
+}
+
+function OptionSwitch({ id, label, help, status, checked, onCheckedChange }: {
+  id: string
+  label: string
+  help?: string
+  status?: string
+  checked: boolean
+  onCheckedChange: (checked: boolean) => void
+}) {
+  return (
+    <div
+      className="flex cursor-pointer items-center justify-between gap-3 rounded-md border px-3 py-2.5"
+      onClick={(e) => {
+        const target = e.target as HTMLElement
+        if (e.currentTarget.contains(target) && !target.closest("button, label, input")) onCheckedChange(!checked)
+      }}
+    >
+      <div className="min-w-0 space-y-0.5">
+        <div className="flex items-center gap-1.5">
+          <Label htmlFor={id} className="cursor-pointer leading-snug">{label}</Label>
+          {help && <FieldHelp>{help}</FieldHelp>}
+        </div>
+        {status && <p className="text-xs text-muted-foreground">{status}</p>}
+      </div>
+      <Switch id={id} checked={checked} onCheckedChange={onCheckedChange} />
+    </div>
+  )
+}
+
+function NumberOption({ id, label, placeholder, value, onChange, decimal = false }: {
+  id: string
+  label: string
+  placeholder: string
+  value: number
+  onChange: (value: number) => void
+  decimal?: boolean
+}) {
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id} className="text-xs sm:text-sm">{label}</Label>
+      <Input
+        id={id}
+        type="number"
+        min="0"
+        step={decimal ? "0.1" : undefined}
+        inputMode={decimal ? "decimal" : "numeric"}
+        placeholder={placeholder}
+        value={value || ""}
+        onChange={(e) => onChange((decimal ? parseFloat(e.target.value) : parseInt(e.target.value)) || 0)}
+      />
+    </div>
+  )
+}
+
+function PathSuggestions({ listRef, suggestions, highlightedIndex, onSelect }: {
+  listRef: React.Ref<HTMLDivElement>
+  suggestions: string[]
+  highlightedIndex: number
+  onSelect: (entry: string) => void
+}) {
+  if (suggestions.length === 0) return null
+  return (
+    <div className="relative">
+      <div ref={listRef} className="absolute z-50 mt-1 left-0 right-0 rounded-md border bg-popover text-popover-foreground shadow-md">
+        <div className="max-h-55 overflow-y-auto py-1">
+          {suggestions.map((entry, idx) => (
+            <button
+              key={entry}
+              type="button"
+              className={cn(
+                "w-full px-3 py-2 text-sm hover:bg-accent hover:text-accent-foreground",
+                highlightedIndex === idx ? "bg-accent text-accent-foreground" : "hover:bg-accent/70"
+              )}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => onSelect(entry)}
+            >
+              <TruncatedText className="block text-left" openOnTap={false}>{entry}</TruncatedText>
+            </button>
+          ))}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function countChangedOptions(
+  values: FormData,
+  defaults: { autoTMM: boolean; savePath: string; contentLayout: string; tempPathEnabled: boolean; tempPath: string },
+  supportsTempPath: boolean,
+  supportsQbittorrentOnlyOptions: boolean
+): number {
+  const manual = !supportsQbittorrentOnlyOptions || !values.autoTMM
+  return [
+    supportsQbittorrentOnlyOptions && values.autoTMM !== defaults.autoTMM,
+    manual && values.savePath !== defaults.savePath,
+    supportsQbittorrentOnlyOptions && manual && supportsTempPath && (values.tempPathEnabled !== defaults.tempPathEnabled || (values.tempPathEnabled && values.tempPath !== defaults.tempPath)),
+    supportsQbittorrentOnlyOptions && values.contentLayout !== defaults.contentLayout && !(values.contentLayout === "__global__" && defaults.contentLayout === ""),
+    supportsQbittorrentOnlyOptions && values.rename !== "",
+    supportsQbittorrentOnlyOptions && values.sequentialDownload,
+    supportsQbittorrentOnlyOptions && values.firstLastPiecePrio,
+    values.limitDownloadSpeed > 0,
+    values.limitUploadSpeed > 0,
+    values.limitRatio > 0,
+    supportsQbittorrentOnlyOptions && values.limitSeedTime > 0,
+  ].filter(Boolean).length
 }

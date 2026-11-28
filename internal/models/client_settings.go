@@ -9,9 +9,6 @@ import (
 	"github.com/autobrr/qui/internal/dbinterface"
 )
 
-// ClientSettingsStore persists frontend settings as an opaque, per-user
-// key-value map. Values are raw strings the backend never parses; the frontend
-// owns the encoding of every key.
 type ClientSettingsStore struct {
 	db dbinterface.Querier
 }
@@ -20,8 +17,6 @@ func NewClientSettingsStore(db dbinterface.Querier) *ClientSettingsStore {
 	return &ClientSettingsStore{db: db}
 }
 
-// GetAll returns every setting stored for one user. An empty map means nothing
-// is stored for that user.
 func (s *ClientSettingsStore) GetAll(ctx context.Context, userID int) (map[string]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM client_settings WHERE user_id = ?`, userID)
 	if err != nil {
@@ -40,8 +35,6 @@ func (s *ClientSettingsStore) GetAll(ctx context.Context, userID int) (map[strin
 	return settings, rows.Err()
 }
 
-// SetMany upserts a user's settings atomically, leaving keys not in the map
-// untouched.
 func (s *ClientSettingsStore) SetMany(ctx context.Context, userID int, settings map[string]string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

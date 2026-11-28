@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -44,7 +45,6 @@ func TestServerCompression(t *testing.T) {
 	deps.Config.Config.AuthDisabled = true
 	deps.Config.Config.IAcknowledgeThisIsABadIdea = true
 	deps.Config.Config.AuthDisabledAllowedCIDRs = []string{"127.0.0.1/32"}
-	// Bodies must exceed the compressor's 1 KiB MinSize, or gzip never applies.
 	fileData := bytes.Repeat([]byte("sample file content\n"), 200)
 	require.NoError(t, os.WriteFile(filepath.Join(configDir, "qui.log"), fileData, 0o600))
 	for day := 11; day <= 30; day++ {
@@ -144,6 +144,24 @@ func TestServerCompression(t *testing.T) {
 				})
 			}
 
+			t.Run("zstd window", func(t *testing.T) {
+				path := apiPrefix + "/openapi.json"
+				plain := httptest.NewRecorder()
+				router.ServeHTTP(plain, compressionRequest(t, path, "identity"))
+				require.Equal(t, http.StatusOK, plain.Code)
+				require.GreaterOrEqual(t, plain.Body.Len(), 128<<10)
+				res := httptest.NewRecorder()
+				router.ServeHTTP(res, compressionRequest(t, path, "zstd"))
+				require.Equal(t, http.StatusOK, res.Code)
+				require.Equal(t, "zstd", res.Header().Get("Content-Encoding"))
+				decoder, err := zstd.NewReader(res.Body, zstd.WithDecoderMaxWindow(1<<20))
+				require.NoError(t, err)
+				defer decoder.Close()
+				body, err := io.ReadAll(decoder)
+				require.NoError(t, err)
+				require.Equal(t, plain.Body.Bytes(), body)
+			})
+
 			t.Run("small JSON", func(t *testing.T) {
 				res := httptest.NewRecorder()
 				router.ServeHTTP(res, compressionRequest(t, apiPrefix+"/auth/me", "gzip"))
@@ -152,7 +170,6 @@ func TestServerCompression(t *testing.T) {
 				require.Empty(t, res.Header().Get("Content-Encoding"))
 			})
 
-			// Neighbors of the uncompressed routes, plus top-level routes that must register on `compressed`.
 			for _, path := range []string{apiPrefix + "/instances/7/torrents/sample/files", apiPrefix + "/instances/7/torrents/sample/files/3/mediainfo", apiPrefix + "/instances/7/rss/items", "/health", baseURL} {
 				t.Run("compressed "+path, func(t *testing.T) {
 					data := `{"sample":"` + strings.Repeat("content ", 200) + `"}`
@@ -194,7 +211,6 @@ func compressionRequest(t *testing.T, path, encoding string) *http.Request {
 	return req
 }
 
-// Wrap testHandler with the middleware registered for the route that matches path.
 func withRouteRegisteredMiddleware(t *testing.T, router *chi.Mux, path string, testHandler http.Handler) http.Handler {
 	t.Helper()
 	routeContext := chi.NewRouteContext()

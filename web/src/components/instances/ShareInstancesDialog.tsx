@@ -3,23 +3,14 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { Editor } from "@/components/kit/Editor"
 import { MultiSelect, type Option } from "@/components/ui/multi-select"
-import { Button } from "@/components/ui/button"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle
-} from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { useAuth } from "@/hooks/useAuth"
 import { useInstances } from "@/hooks/useInstances"
 import { api } from "@/lib/api"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
-import { Loader2 } from "lucide-react"
 import { useMemo, useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
@@ -87,67 +78,57 @@ export function ShareInstancesDialog({ open, onOpenChange }: ShareInstancesDialo
   }
 
   return (
-    <Dialog open={open} onOpenChange={handleOpenChange}>
-      <DialogContent className="sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>{t("sharing.batchTitle")}</DialogTitle>
-          <DialogDescription>{t("sharing.batchDescription")}</DialogDescription>
-        </DialogHeader>
-        <div className="space-y-4">
-          <div className="space-y-2">
-            <Label htmlFor="share-instance-owner">{t("sharing.instanceOwner")}</Label>
-            <Select
-              value={selectedOwnerId}
-              onValueChange={handleOwnerChange}
-              disabled={user?.role !== "admin" || usersQuery.isLoading}
-            >
-              <SelectTrigger id="share-instance-owner">
-                <SelectValue placeholder={t("sharing.selectUser")} />
-              </SelectTrigger>
-              <SelectContent>
-                {ownerOptions.map((account) => (
-                  <SelectItem key={account.value} value={account.value}>{account.label}</SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-          </div>
-          <div className="space-y-2">
-            <Label>{t("sharing.selectInstances")}</Label>
-            <MultiSelect
-              options={instanceOptions}
-              selected={instanceIds}
-              onChange={setInstanceIds}
-              placeholder={t("sharing.selectInstances")}
-              disabled={instanceOptions.length === 0}
-              title={t("sharing.selectInstances")}
-            />
-          </div>
-          <div className="space-y-2">
-            <Label>{t("sharing.selectUsers")}</Label>
-            <MultiSelect
-              options={recipientOptions}
-              selected={userIds}
-              onChange={setUserIds}
-              placeholder={t("sharing.selectUsers")}
-              disabled={recipientOptions.length === 0}
-              title={t("sharing.selectUsers")}
-            />
-          </div>
-        </div>
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => handleOpenChange(false)}>
-            {t("sharing.cancel")}
-          </Button>
-          <Button
-            type="button"
-            onClick={() => shareMutation.mutate()}
-            disabled={shareMutation.isPending || instanceIds.length === 0 || userIds.length === 0}
+    <Editor
+      open={open}
+      onOpenChange={handleOpenChange}
+      title={t("sharing.batchTitle")}
+      description={t("sharing.batchDescription")}
+      submitLabel={t("sharing.share")}
+      onSubmit={() => shareMutation.mutate()}
+      pending={shareMutation.isPending}
+      submitDisabled={instanceIds.length === 0 || userIds.length === 0}
+    >
+      <div className="space-y-4">
+        <div className="space-y-2">
+          <Label htmlFor="share-instance-owner">{t("sharing.instanceOwner")}</Label>
+          <Select
+            value={selectedOwnerId}
+            onValueChange={handleOwnerChange}
+            disabled={user?.role !== "admin" || usersQuery.isLoading}
           >
-            {shareMutation.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-            {t("sharing.share")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+            <SelectTrigger id="share-instance-owner">
+              <SelectValue placeholder={t("sharing.selectUser")} />
+            </SelectTrigger>
+            <SelectContent>
+              {ownerOptions.map((account) => (
+                <SelectItem key={account.value} value={account.value}>{account.label}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        <div className="space-y-2">
+          <Label>{t("sharing.selectInstances")}</Label>
+          <MultiSelect
+            options={instanceOptions}
+            selected={instanceIds}
+            onChange={setInstanceIds}
+            placeholder={t("sharing.selectInstances")}
+            disabled={instanceOptions.length === 0}
+            title={t("sharing.selectInstances")}
+          />
+        </div>
+        <div className="space-y-2">
+          <Label>{t("sharing.selectUsers")}</Label>
+          <MultiSelect
+            options={recipientOptions}
+            selected={userIds}
+            onChange={setUserIds}
+            placeholder={t("sharing.selectUsers")}
+            disabled={recipientOptions.length === 0}
+            title={t("sharing.selectUsers")}
+          />
+        </div>
+      </div>
+    </Editor>
   )
 }

@@ -17,6 +17,8 @@ import (
 	qbt "github.com/autobrr/go-qbittorrent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
 )
 
 // fakeTransmissionDaemon is a minimal Transmission RPC implementation backed
@@ -361,14 +363,23 @@ func TestBridgeMaindataSync(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, client.LoginCtx(ctx))
 
-	sm := client.NewSyncManager(qbt.DefaultSyncOptions())
+	sm := syncowner.New(client, qbt.DefaultSyncOptions())
 	require.NoError(t, sm.Sync(ctx))
 
-	data := sm.GetDataUnchecked()
-	require.NotNil(t, data)
-	require.Len(t, data.Torrents, 2)
+	torrentsByHash := func(snap *qbt.SyncSnapshot) map[string]qbt.Torrent {
+		out := make(map[string]qbt.Torrent, len(snap.Torrents()))
+		for _, tr := range snap.Torrents() {
+			out[tr.Hash] = *tr
+		}
+		return out
+	}
 
-	first, ok := data.Torrents["aa00000000000000000000000000000000000001"]
+	data := sm.SnapshotUnchecked()
+	require.NotNil(t, data)
+	torrents := torrentsByHash(data)
+	require.Len(t, torrents, 2)
+
+	first, ok := torrents["aa00000000000000000000000000000000000001"]
 	require.True(t, ok)
 	assert.Equal(t, "first", first.Name)
 	assert.Equal(t, "downloading", string(first.State))
@@ -376,18 +387,18 @@ func TestBridgeMaindataSync(t *testing.T) {
 	assert.Equal(t, "tv", first.Tags)
 	assert.Equal(t, int64(1024), first.DlSpeed)
 
-	second := data.Torrents["bb00000000000000000000000000000000000002"]
+	second := torrents["bb00000000000000000000000000000000000002"]
 	assert.Equal(t, "uploading", string(second.State))
 	assert.Empty(t, second.Category)
 	assert.Equal(t, int64(100), second.Completed)
 	assert.Equal(t, int64(1700000200), second.CompletionOn)
 
-	assert.Empty(t, data.Categories)
-	assert.Contains(t, data.Tags, "tv")
-	assert.Contains(t, data.Tags, "movies")
-	assert.Contains(t, data.Trackers, "tracker.example.com")
+	assert.Empty(t, sm.GetCategoriesUnchecked())
+	assert.Contains(t, sm.GetTagsUnchecked(), "tv")
+	assert.Contains(t, sm.GetTagsUnchecked(), "movies")
+	assert.Contains(t, sm.GetTrackersUnchecked(), "tracker.example.com")
 
-	state := data.ServerState
+	state := sm.GetServerStateUnchecked()
 	assert.Equal(t, int64(9000), state.AlltimeDl)
 	assert.Equal(t, int64(1024+512), state.DlInfoSpeed+state.UpInfoSpeed)
 	assert.Equal(t, int64(123456789), state.FreeSpaceOnDisk)
@@ -404,13 +415,13 @@ func TestBridgeMaindataSync(t *testing.T) {
 	daemon.mu.Unlock()
 
 	require.NoError(t, sm.Sync(ctx))
-	data = sm.GetDataUnchecked()
-	require.Len(t, data.Torrents, 3)
+	torrents = torrentsByHash(sm.SnapshotUnchecked())
+	require.Len(t, torrents, 3)
 
-	first, ok = data.Torrents["aa00000000000000000000000000000000000001"]
+	first, ok = torrents["aa00000000000000000000000000000000000001"]
 	require.True(t, ok)
 	assert.Equal(t, "stoppedDL", string(first.State))
-	assert.Contains(t, data.Torrents, "cc00000000000000000000000000000000000003")
+	assert.Contains(t, torrents, "cc00000000000000000000000000000000000003")
 }
 
 func TestBridgeTorrentActions(t *testing.T) {
@@ -420,7 +431,7 @@ func TestBridgeTorrentActions(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, client.LoginCtx(ctx))
 
-	sm := client.NewSyncManager(qbt.DefaultSyncOptions())
+	sm := syncowner.New(client, qbt.DefaultSyncOptions())
 	require.NoError(t, sm.Sync(ctx))
 
 	hash := "aa00000000000000000000000000000000000001"

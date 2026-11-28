@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { TooltipProvider } from "@/components/ui/tooltip"
 import { api } from "@/lib/api"
 import type { AppPreferences, InstanceResponse, PreferenceField } from "@/types"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
@@ -28,12 +29,7 @@ vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => k
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), warning: vi.fn(), error: vi.fn() } }))
 
 beforeEach(() => {
-  // The tabs indicator measures itself through ResizeObserver, which jsdom lacks.
-  vi.stubGlobal("ResizeObserver", class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  })
+  Element.prototype.scrollIntoView = vi.fn()
 })
 
 afterEach(() => {
@@ -54,17 +50,17 @@ const preferences = {
 
 const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567"
 
-// Mounts the dialog with no metadata yet, the way the /add magnet handler route does.
 function renderColdDialog() {
   vi.mocked(api.checkTorrentDuplicates).mockResolvedValue({ duplicates: [] })
   vi.mocked(api.addTorrent).mockResolvedValue({ added: 1, failed: 0, message: "" })
-  // The test resolves the preferences itself.
   vi.mocked(api.getInstancePreferenceView).mockReturnValue(new Promise(() => {}))
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   const dialog = (dropPayload: AddTorrentDropPayload | null) => (
     <QueryClientProvider client={client}>
-      <AddTorrentDialog instanceId={1} instances={[{ id: 1, clientType: "qbittorrent" } as InstanceResponse]} open onOpenChange={() => {}} dropPayload={dropPayload} />
+      <TooltipProvider>
+        <AddTorrentDialog instanceId={1} instances={[{ id: 1, clientType: "qbittorrent" } as InstanceResponse]} open onOpenChange={() => {}} dropPayload={dropPayload} />
+      </TooltipProvider>
     </QueryClientProvider>
   )
 
@@ -75,8 +71,8 @@ function renderColdDialog() {
       client.setQueryData(["instance-preferences", 1], resolved)
       ui.rerender(dialog(null))
     },
-    openAdvancedTab() {
-      fireEvent.mouseDown(ui.getByRole("tab", { name: "addTorrentDialog.tabs.advanced" }))
+    openMoreOptions() {
+      fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.moreOptions/ }))
     },
   }
 }
@@ -85,7 +81,7 @@ it("seeds the option defaults from preferences that resolve after a cold mount",
   const ui = renderColdDialog()
 
   ui.resolvePreferences(preferences)
-  ui.openAdvancedTab()
+  ui.openMoreOptions()
 
   await waitFor(() => expect(ui.getByLabelText("addTorrentDialog.options.autoTmm").getAttribute("aria-checked")).toBe("false"))
   expect((ui.getByLabelText("addTorrentDialog.options.savePath") as HTMLInputElement).value).toBe("/data/complete")
@@ -99,16 +95,14 @@ it("seeds the option defaults from preferences that resolve after a cold mount",
     autoTMM: false,
     savePath: "/data/complete",
     contentLayout: "Subfolder",
-    // The late seed must leave the magnet the route injected alone.
     urls: [magnet],
   })
 })
 
 it("keeps a change made before preferences resolve", async () => {
   const ui = renderColdDialog()
-  ui.openAdvancedTab()
+  ui.openMoreOptions()
 
-  // Cold mount falls back to autoTMM on; the user turns it off before preferences land.
   const toggle = await waitFor(() => ui.getByLabelText("addTorrentDialog.options.autoTmm"))
   expect(toggle.getAttribute("aria-checked")).toBe("true")
   fireEvent.click(toggle)
@@ -127,22 +121,22 @@ it("applies the defaults that the fetch on open returns, after a dropped magnet"
   let resolveView: (fields: PreferenceField[]) => void = () => {}
   vi.mocked(api.getInstancePreferenceView).mockReturnValue(new Promise(resolve => { resolveView = resolve }) as never)
 
-  // Another screen filled the cache before a default changed in qBittorrent.
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   client.setQueryData(["instance-preferences", 1], preferences)
   const dialog = (open: boolean, dropPayload: AddTorrentDropPayload | null) => (
     <QueryClientProvider client={client}>
-      <AddTorrentDialog instanceId={1} open={open} onOpenChange={() => {}} dropPayload={dropPayload} />
+      <TooltipProvider>
+        <AddTorrentDialog instanceId={1} open={open} onOpenChange={() => {}} dropPayload={dropPayload} />
+      </TooltipProvider>
     </QueryClientProvider>
   )
 
   const ui = render(dialog(false, null))
-  // The dropped magnet touches the form before the fetch answers.
   ui.rerender(dialog(true, { type: "url", urls: [magnet] }))
   await waitFor(() => expect(api.getInstancePreferenceView).toHaveBeenCalled())
   resolveView([{ key: "auto_tmm_enabled", value: false }, { key: "save_path", value: "/data/changed" }] as PreferenceField[])
   ui.rerender(dialog(true, null))
-  fireEvent.mouseDown(ui.getByRole("tab", { name: "addTorrentDialog.tabs.advanced" }))
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.moreOptions/ }))
 
   await waitFor(() => expect((ui.getByLabelText("addTorrentDialog.options.savePath") as HTMLInputElement).value).toBe("/data/changed"))
 })
@@ -163,7 +157,9 @@ it("loads bulk metadata and preference defaults independently while remembering 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
   const ui = render(
     <QueryClientProvider client={client}>
-      <AddTorrentDialog instanceId={0} mode="bulk" instances={instances} open onOpenChange={() => {}} dropPayload={{ type: "url", urls: [magnet] }} />
+      <TooltipProvider>
+        <AddTorrentDialog instanceId={0} mode="bulk" instances={instances} open onOpenChange={() => {}} dropPayload={{ type: "url", urls: [magnet] }} />
+      </TooltipProvider>
     </QueryClientProvider>
   )
 
@@ -172,9 +168,171 @@ it("loads bulk metadata and preference defaults independently while remembering 
   expect(ui.getByLabelText("Instance 2").getAttribute("aria-checked")).toBe("true")
   expect(api.getCategories).toHaveBeenCalledWith(2)
   expect(api.getCategories).not.toHaveBeenCalledWith(1)
-  fireEvent.mouseDown(ui.getByRole("tab", { name: "addTorrentDialog.tabs.advanced" }))
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.moreOptions/ }))
   await waitFor(() => expect((ui.getByLabelText("addTorrentDialog.options.savePath") as HTMLInputElement).value).toBe("/data/bulk"))
   fireEvent.click(ui.getByRole("button", { name: "bulkAddTorrent" }))
   await waitFor(() => expect(api.addTorrent).toHaveBeenCalledTimes(1))
   expect(vi.mocked(api.addTorrent).mock.calls[0]).toEqual([2, expect.objectContaining({ savePath: "/data/bulk", urls: [magnet] })])
+})
+
+it("sends the category and tags picked in the pickers, a new tag included", async () => {
+  metadataResult.data = {
+    categories: { "tv/x265": { name: "tv/x265", savePath: "/data/tv" } } as never,
+    tags: ["batch-2", "batch-10"],
+  }
+  const ui = renderColdDialog()
+
+  const categoryTrigger = ui.getByRole("combobox", { name: "addTorrentDialog.options.category" })
+  fireEvent.click(categoryTrigger)
+  fireEvent.click(await waitFor(() => ui.getByRole("option", { name: /tv\/x265/ })))
+  await waitFor(() => expect(document.activeElement).toBe(categoryTrigger))
+
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.addTags/ }))
+  const options = await waitFor(() => ui.getAllByRole("option"))
+  expect(options.map(option => option.textContent)).toEqual(["batch-2", "batch-10"])
+  fireEvent.click(options[1])
+  fireEvent.change(ui.getByPlaceholderText("addTorrentDialog.options.tagsPlaceholder"), { target: { value: "fresh" } })
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.options.createTag" }))
+
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.footer.add" }))
+  await waitFor(() => expect(api.addTorrent).toHaveBeenCalled())
+  expect(vi.mocked(api.addTorrent).mock.calls[0][1]).toMatchObject({
+    category: "tv/x265",
+    tags: ["batch-10", "fresh"],
+    urls: [magnet],
+  })
+})
+
+it("picks the matching tag on Enter and adds typed names and comma lists", async () => {
+  metadataResult.data = { categories: {}, tags: ["autobrr", "radarr", "sonarr"] }
+  const ui = renderColdDialog()
+
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.addTags/ }))
+  const search = await waitFor(() => ui.getByPlaceholderText("addTorrentDialog.options.tagsPlaceholder"))
+  fireEvent.change(search, { target: { value: "aut" } })
+  await waitFor(() => expect(ui.getByRole("option", { name: "autobrr" }).getAttribute("aria-selected")).toBe("true"))
+  fireEvent.keyDown(search, { key: "Enter" })
+  fireEvent.change(search, { target: { value: "radarr, sonarr ,sonarr" } })
+  fireEvent.keyDown(search, { key: "Enter" })
+  fireEvent.change(search, { target: { value: "fresh" } })
+  fireEvent.keyDown(search, { key: "Enter" })
+  fireEvent.change(search, { target: { value: "auto" } })
+  await waitFor(() => expect(ui.getByRole("option", { name: /^autobrr/ }).getAttribute("aria-selected")).toBe("true"))
+  fireEvent.keyDown(search, { key: "Enter" })
+
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.footer.add" }))
+  await waitFor(() => expect(api.addTorrent).toHaveBeenCalled())
+  expect(vi.mocked(api.addTorrent).mock.calls[0][1]).toMatchObject({ tags: ["autobrr", "radarr", "sonarr", "fresh"] })
+})
+
+it("presses a focused button on Enter instead of the highlighted tag", async () => {
+  metadataResult.data = { categories: {}, tags: ["rule-1"] }
+  const ui = renderColdDialog()
+
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.addTags/ }))
+  const search = await waitFor(() => ui.getByPlaceholderText("addTorrentDialog.options.tagsPlaceholder"))
+  fireEvent.change(search, { target: { value: "rule" } })
+  await waitFor(() => expect(ui.getByRole("option", { name: /rule-1/ }).getAttribute("aria-selected")).toBe("true"))
+  const createButton = ui.getByRole("button", { name: "addTorrentDialog.options.createTag" })
+  createButton.focus()
+  fireEvent.keyDown(createButton, { key: "Enter" })
+  fireEvent.click(createButton)
+
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.footer.add" }))
+  await waitFor(() => expect(api.addTorrent).toHaveBeenCalled())
+  expect(vi.mocked(api.addTorrent).mock.calls[0][1]).toMatchObject({ tags: ["rule"] })
+})
+
+it("adds the tag picked with the arrow keys and Enter", async () => {
+  metadataResult.data = { categories: {}, tags: ["autobrr", "radarr"] }
+  const ui = renderColdDialog()
+
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.addTags/ }))
+  const search = await waitFor(() => ui.getByPlaceholderText("addTorrentDialog.options.tagsPlaceholder"))
+  fireEvent.keyDown(search, { key: "ArrowDown" })
+  await waitFor(() => expect(ui.getByRole("option", { name: "radarr" }).getAttribute("aria-selected")).toBe("true"))
+  fireEvent.keyDown(search, { key: "Enter" })
+  expect(ui.getByRole("option", { name: /^radarr\s*addTorrentDialog\.options\.selectedState$/ })).toBeTruthy()
+
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.footer.add" }))
+  await waitFor(() => expect(api.addTorrent).toHaveBeenCalled())
+  expect(vi.mocked(api.addTorrent).mock.calls[0][1]).toMatchObject({ tags: ["radarr"] })
+})
+
+it("ignores Return on an empty tag search and matches every word of a category search", async () => {
+  metadataResult.data = {
+    categories: { "movies/x265": { name: "movies/x265", savePath: "" }, "tv/x265": { name: "tv/x265", savePath: "" } } as never,
+    tags: ["autobrr"],
+  }
+  const ui = renderColdDialog()
+
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.addTags/ }))
+  const search = await waitFor(() => ui.getByPlaceholderText("addTorrentDialog.options.tagsPlaceholder"))
+  fireEvent.keyDown(search, { key: "Enter" })
+  fireEvent.keyDown(search, { key: "Escape" })
+
+  const categoryTrigger = ui.getByRole("combobox", { name: "addTorrentDialog.options.category" })
+  await waitFor(() => expect(document.activeElement).not.toBe(search))
+  fireEvent.click(categoryTrigger)
+  fireEvent.change(await waitFor(() => ui.getByPlaceholderText("addTorrentDialog.options.searchCategories")), { target: { value: "tv x265" } })
+  const options = ui.getAllByRole("option")
+  expect(options).toHaveLength(1)
+  expect(options[0].textContent).toMatch(/^tv\/x265/)
+  fireEvent.click(ui.getByRole("option", { name: /tv\/x265/ }))
+
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.footer.add" }))
+  await waitFor(() => expect(api.addTorrent).toHaveBeenCalled())
+  const sent = vi.mocked(api.addTorrent).mock.calls[0][1]
+  expect(sent.tags).toBeUndefined()
+  expect(sent.category).toBe("tv/x265")
+})
+
+it("leaves Return alone while an input method composes text", async () => {
+  metadataResult.data = { categories: {}, tags: ["autobrr"] }
+  const ui = renderColdDialog()
+
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.addTags/ }))
+  const search = await waitFor(() => ui.getByPlaceholderText("addTorrentDialog.options.tagsPlaceholder"))
+  fireEvent.change(search, { target: { value: "にほん" } })
+  fireEvent.keyDown(search, { key: "Enter", isComposing: true })
+
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.footer.add" }))
+  await waitFor(() => expect(api.addTorrent).toHaveBeenCalled())
+  expect(vi.mocked(api.addTorrent).mock.calls[0][1].tags).toBeUndefined()
+})
+
+it("keeps a tag picked with the arrow keys when Return is pressed again", async () => {
+  metadataResult.data = { categories: {}, tags: ["autobrr"] }
+  const ui = renderColdDialog()
+
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.addTags/ }))
+  const search = await waitFor(() => ui.getByPlaceholderText("addTorrentDialog.options.tagsPlaceholder"))
+  fireEvent.change(search, { target: { value: "auto" } })
+  fireEvent.keyDown(search, { key: "ArrowDown" })
+  fireEvent.keyDown(search, { key: "Enter" })
+  fireEvent.keyDown(search, { key: "Enter" })
+
+  fireEvent.click(ui.getByRole("button", { name: "addTorrentDialog.footer.add" }))
+  await waitFor(() => expect(api.addTorrent).toHaveBeenCalled())
+  expect(vi.mocked(api.addTorrent).mock.calls[0][1]).toMatchObject({ tags: ["autobrr"] })
+})
+
+it("starts with More options closed on each open", async () => {
+  vi.mocked(api.getInstancePreferenceView).mockReturnValue(new Promise(() => {}))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })
+  const dialog = (open: boolean) => (
+    <QueryClientProvider client={client}>
+      <TooltipProvider>
+        <AddTorrentDialog instanceId={1} open={open} onOpenChange={() => {}} />
+      </TooltipProvider>
+    </QueryClientProvider>
+  )
+
+  const ui = render(dialog(true))
+  fireEvent.click(ui.getByRole("button", { name: /addTorrentDialog\.options\.moreOptions/ }))
+  await waitFor(() => ui.getByLabelText("addTorrentDialog.options.autoTmm"))
+  ui.rerender(dialog(false))
+  ui.rerender(dialog(true))
+
+  expect(ui.queryByLabelText("addTorrentDialog.options.autoTmm")).toBeNull()
 })

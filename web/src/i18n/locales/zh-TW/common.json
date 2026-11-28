@@ -1,18 +1,12 @@
 {
-  "userMenu": {
-    "title": "切換使用者",
-    "description": "輸入帳號憑據。",
-    "addUser": "新增使用者",
-    "username": "使用者名稱",
-    "password": "密碼",
-    "switch": "切換使用者",
-    "switchFailed": "切換使用者失敗"
-  },
   "nav": {
     "dashboard": "儀表板",
+    "statistics": "統計",
     "search": "搜尋",
     "crossSeed": "輔種",
     "automations": "自動化",
+    "transfers": "傳輸",
+    "transfersQueued_other": "{{count}} 項正在執行或等待",
     "backups": "備份",
     "rss": "RSS",
     "settings": "設定",
@@ -36,8 +30,12 @@
     "rssRunning": "輔種 RSS 執行中",
     "rssEnabled": "輔種 RSS 已啟用",
     "scanRunning": "掃描執行中",
-    "showSidebar": "顯示側邊欄",
+    "collapseToIcons": "收合為圖示",
+    "expandSidebar": "展開側邊欄",
     "hideSidebar": "隱藏側邊欄",
+    "showSidebar": "顯示側邊欄",
+    "keepOpen": "固定側邊欄",
+    "menu": "選單",
     "customize": "自訂側邊欄",
     "customizeTitle": "自訂側邊欄",
     "moveUp": "上移",
@@ -46,17 +44,11 @@
     "showItem": "顯示{{item}}"
   },
   "header": {
-    "forceRefresh": "強制重新整理",
-    "forceRefreshSuccess": "種子清單已重新整理",
-    "forceRefreshError": "無法重新整理種子清單，請檢查實例連線後重試。",
     "currentInstance": "目前實例：{{name}}。點選切換實例。",
     "connected": "已連線",
     "disconnected": "已斷開",
-    "noActiveInstances": "沒有活動的實例",
     "showFilters": "顯示篩選器",
     "hideFilters": "隱藏篩選器",
-    "showColumnFilters": "顯示欄位篩選",
-    "hideColumnFilters": "隱藏欄位篩選",
     "addTorrent": "新增種子",
     "createTorrent": "建立種子",
     "torrentCreationTasks": "種子建立任務",
@@ -71,6 +63,8 @@
     "smartSearchTitle": "智慧搜尋功能：",
     "smartSearchGlob": "Glob 模式：",
     "smartSearchGlobExamples": "*.mkv, *1080p*, *S[0-9][0-9]E[0-9][0-9]*",
+    "smartSearchExclude": "隱藏符合項目：",
+    "smartSearchExcludeExamples": "-x265, -*.mkv",
     "smartSearchFuzzy": "模糊匹配：",
     "smartSearchFuzzyExample": "\"breaking bad\" 可匹配 \"Breaking.Bad\"",
     "smartSearchDots": "自動處理點號、底線和方括號",
@@ -78,14 +72,15 @@
     "smartSearchEnter": "按Enter 鍵立即搜尋",
     "smartSearchAuto": "暫停輸入 500 毫秒後自動搜尋",
     "smartSearchShortcut": "按 {{shortcutKey}} 跳至搜尋框",
+    "smartSearchPalette": "按 {{shortcutKey}} 開啟指令面板",
     "torrentCreationTasksTitle": "種子建立任務",
-    "updateAvailable": "有可用更新",
-    "updateVersion": "版本 {{version}}",
-    "rssRunning": "輔種 RSS 執行中",
-    "rssEnabled": "輔種 RSS 已啟用",
-    "scanRunning": "掃描執行中",
     "allScope": "全部",
-    "unified": "統一檢視"
+    "unified": "統一檢視",
+    "forceRefresh": "強制重新整理",
+    "forceRefreshSuccess": "種子清單已重新整理",
+    "forceRefreshError": "無法重新整理種子清單，請檢查實例連線後重試。",
+    "showColumnFilters": "顯示欄位篩選",
+    "hideColumnFilters": "隱藏欄位篩選"
   },
   "titleBar": {
     "speeds": "下載：{{download}} 上傳：{{upload}}"
@@ -96,15 +91,39 @@
     "expandScope": "展開統一檢視",
     "allActive": "全部活動 ({{count}})"
   },
-  "expand": "展開",
-  "collapse": "摺疊",
+  "commandPalette": {
+    "title": "指令面板",
+    "placeholder": "搜尋頁面、設定和種子...",
+    "placeholderIn": "在 {{name}} 中搜尋...",
+    "groups": {
+      "pages": "頁面",
+      "actions": "操作"
+    },
+    "current": "目前",
+    "statisticsNote": "實例的上傳與下載歷史",
+    "searchTorrentsFor": "搜尋種子「{{query}}」",
+    "torrentMatches_other": "{{count}} 個種子符合",
+    "noTorrentMatches": "沒有符合的種子",
+    "searching": "正在搜尋...",
+    "searchFailed": "種子搜尋失敗",
+    "listFiltersApply": "已套用清單篩選器",
+    "noMatchIn": "{{name}} 中沒有符合的項目",
+    "moreOf": "{{name}} 的更多選項",
+    "hints": {
+      "navigate": "導覽",
+      "open": "開啟",
+      "more": "更多",
+      "searchTorrents": "搜尋種子",
+      "back": "返回"
+    }
+  },
   "mobileNav": {
     "dashboard": "儀表板",
+    "statistics": "統計",
     "clients": "用戶端",
     "settings": "設定",
     "qbittorrentClients": "qBittorrent 用戶端",
     "instances": "實例",
-    "noActiveInstances": "沒有活動的實例",
     "loading": "載入中...",
     "noActiveClients": "沒有活動的用戶端",
     "updateAvailable": "有可用更新",
@@ -128,6 +147,9 @@
     "select": "選擇",
     "copyValue": "複製 {{label}}"
   },
+  "featureNotice": {
+    "gotIt": "知道了"
+  },
   "placeholders": {
     "search": "搜尋...",
     "selectItems": "選擇項目..."
@@ -142,7 +164,9 @@
     "httpStatus": "HTTP 錯誤！狀態：{{status}}",
     "httpStatusHtml": "HTTP 錯誤！狀態：{{status}}（伺服器傳回了 HTML 錯誤頁面）",
     "ssoHtmlResponse": "API 傳回了 HTML 回應而非 JSON。如果您位於 SSO 代理（Cloudflare Access、Pangolin 等）之後，請嘗試重新整理頁面或在新分頁中重新開啟該 URL。",
-    "torrentFileDownloadFailed": "下載種子檔案失敗：{{status}}"
+    "torrentFileDownloadFailed": "下載種子檔案失敗：{{status}}",
+    "altSpeedToggle": "變更備用速度限制失敗：{{message}}",
+    "altSpeedToggleHidden": "變更備用速度限制失敗。隱身模式隱藏了原因。"
   },
   "status": {
     "disabled": "已停用",
@@ -151,6 +175,7 @@
     "updating": "更新中",
     "error": "錯誤",
     "unknown": "未知",
+    "unavailable": "無法取得",
     "trackerError": "Tracker 錯誤",
     "unreachable": "無法連線"
   },
@@ -183,6 +208,105 @@
     "updateAvailable": "有可用更新",
     "versionAvailable": "版本 {{version}} 現已可用",
     "dismiss": "關閉"
+  },
+  "systemNotice": {
+    "needsAttention": "需要處理",
+    "since": "自 {{time}} 起，{{age}}",
+    "causeLabel": "原因",
+    "actionFallback": "前往修復",
+    "kinds": {
+      "recording_stopped": {
+        "short": "記錄已停止",
+        "title": "記錄已停止",
+        "effect": "qui 無法寫入傳輸歷史。它會在下次寫入時重試。",
+        "fix": "請確認磁碟有可用空間，且 qui 可以寫入資料庫檔案。",
+        "menuFix": "為資料庫釋放磁碟空間"
+      },
+      "shrink_failed": {
+        "short": "壓縮失敗",
+        "title": "壓縮失敗",
+        "effect": "qui 無法縮小資料庫檔案。資料庫沒有變更，qui 照常執行。",
+        "fix": "詳情請查看 qui 日誌。",
+        "menuFix": "查看 qui 日誌",
+        "reasons": {
+          "disk_full": {
+            "fix": "磁碟可用空間不足。壓縮最多需要資料庫檔案大小的兩倍空間。請釋放磁碟空間後重試。",
+            "menuFix": "釋放空間後重試"
+          },
+          "locked": {
+            "fix": "另一個程式佔用了資料庫檔案。請關閉該程式（例如備份工具或資料庫檢視器）後重試。",
+            "menuFix": "關閉其他程式後重試"
+          }
+        }
+      },
+      "low_disk": {
+        "short": "磁碟空間不足",
+        "title": "磁碟空間不足",
+        "effect": "qui 資料庫所在磁碟的可用空間很少。磁碟寫滿後，qui 的每次寫入都會失敗。",
+        "fix": "請釋放磁碟空間，或在統計設定中縮短「保留每日詳情」，或刪除較早的歷史。",
+        "menuFix": "為資料庫釋放磁碟空間",
+        "action": "開啟統計設定"
+      },
+      "redacted_key_rejected": {
+        "short": "Redacted 金鑰遭拒",
+        "title": "Redacted 拒絕了 API 金鑰",
+        "effect": "Redacted 拒絕了上一次搜尋。qui 會在下一次搜尋時再次查詢。",
+        "fix": "如果金鑰有誤，請在您的 Redacted 個人檔案設定中建立具有 Torrents 權限的 API 金鑰，然後將其貼到 qui 的 Gazelle (OPS/RED) 設定中。如果 Redacted 封鎖了 qui 的 IP，新金鑰也無濟於事：請聯絡 Redacted 的管理團隊。",
+        "menuFix": "在設定中貼上新金鑰",
+        "action": "開啟 Gazelle (OPS/RED) 設定"
+      },
+      "orpheus_key_rejected": {
+        "short": "Orpheus 金鑰遭拒",
+        "title": "Orpheus 拒絕了 API 金鑰",
+        "effect": "Orpheus 拒絕了上一次搜尋。qui 會在下一次搜尋時再次查詢。",
+        "fix": "如果金鑰有誤，請在您的 Orpheus 個人檔案設定中建立具有 Torrents 權限的 API 金鑰，然後將其貼到 qui 的 Gazelle (OPS/RED) 設定中。如果 Orpheus 封鎖了 qui 的 IP，新金鑰也無濟於事：請聯絡 Orpheus 的管理團隊。",
+        "menuFix": "在設定中貼上新金鑰",
+        "action": "開啟 Gazelle (OPS/RED) 設定"
+      },
+      "library_scan_schedule_blocked": {
+        "short": "做種庫掃描排程受阻",
+        "title": "做種庫掃描排程無法執行",
+        "effect": "qui 無法啟動做種庫掃描的排程執行。它會每小時重試一次。",
+        "fix": "請檢查做種庫掃描設定。qui 會每小時重試一次。",
+        "menuFix": "檢查做種庫掃描設定",
+        "action": "開啟做種庫掃描設定",
+        "reasons": {
+          "torznab_pick_no_indexer": {
+            "fix": "做種庫掃描設定只選擇了 Torznab 索引器，且沒有已啟用的 Torznab 索引器。請啟用一個 Torznab 索引器，或在做種庫掃描設定中選擇其他站點。qui 會每小時重試一次。",
+            "menuFix": "啟用一個 Torznab 索引器"
+          },
+          "gazelle_pick_no_key": {
+            "fix": "做種庫掃描設定只選擇了 RED 或 OPS，且所選站點都沒有 API 金鑰。請在 Gazelle (OPS/RED) 設定中新增金鑰，或在做種庫掃描設定中選擇其他站點。qui 會每小時重試一次。",
+            "menuFix": "新增 RED 或 OPS 金鑰"
+          },
+          "no_indexer": {
+            "fix": "沒有已啟用的索引器。請啟用一個 Torznab 索引器，或在 Gazelle (OPS/RED) 設定中新增 RED 或 OPS 金鑰。qui 會每小時重試一次。",
+            "menuFix": "啟用一個索引器"
+          },
+          "instance_missing": {
+            "fix": "已儲存的做種庫掃描設定中的實例不存在。請在做種庫掃描設定中選擇一個實例，然後儲存。qui 會每小時重試一次。",
+            "menuFix": "選擇一個實例，然後儲存"
+          }
+        }
+      }
+    },
+    "actions": {
+      "tryAgain": "重試",
+      "dismiss": "忽略",
+      "openLog": "開啟日誌"
+    },
+    "unknown": {
+      "short": "系統通知",
+      "title": "系統通知",
+      "effect": "qui 發現了一個需要你處理的故障。",
+      "fix": "詳情請查看 qui 日誌。",
+      "menuFix": "查看 qui 日誌"
+    }
+  },
+  "databaseShrink": {
+    "done": "資料庫檔案已從 {{before}} 壓縮至 {{after}}",
+    "nextStart": "壓縮將在 qui 下次啟動時執行",
+    "failed": "無法要求壓縮"
   },
   "pwaUpdate": {
     "reload": "重新載入",
@@ -254,6 +378,26 @@
     "valueWithUnit": "{{value}} {{unit}}"
   },
   "labels": {
-    "path": "路徑"
-  }
+    "path": "路徑",
+    "beta": "測試版"
+  },
+  "kit": {
+    "loadFailed": "此區塊載入失敗。",
+    "retry": "重試",
+    "edit": "編輯",
+    "moreActions": "更多操作",
+    "enabled": "已啟用",
+    "clearSelection": "清除選取"
+  },
+  "userMenu": {
+    "title": "切換使用者",
+    "description": "輸入帳號憑據。",
+    "addUser": "新增使用者",
+    "username": "使用者名稱",
+    "password": "密碼",
+    "switch": "切換使用者",
+    "switchFailed": "切換使用者失敗"
+  },
+  "expand": "展開",
+  "collapse": "摺疊"
 }

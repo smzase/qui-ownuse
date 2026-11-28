@@ -272,10 +272,9 @@ func TestGetEncryptionKey(t *testing.T) {
 
 func TestSessionSecretRejectsEmpty(t *testing.T) {
 	tests := []struct {
-		name    string
-		content string
-		wantErr bool
-		// wantGenerated asserts the default 64-character hex secret survived.
+		name          string
+		content       string
+		wantErr       bool
 		wantGenerated bool
 	}{
 		{
@@ -321,9 +320,6 @@ func TestSessionSecretRejectsEmpty(t *testing.T) {
 		})
 	}
 
-	// An empty QUI__SESSION_SECRET reads as unset, because viper's AllowEmptyEnv
-	// is off, so the file value or the generated default still applies. Empty
-	// therefore never becomes the key from this source either.
 	t.Run("empty_env_var_reads_as_unset", func(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte("sessionSecret = \"from-the-file-abcdefghijklmnop\"\n"), 0o600))
@@ -335,10 +331,6 @@ func TestSessionSecretRejectsEmpty(t *testing.T) {
 	})
 }
 
-// TestSessionSecretFileRejectsEmptyFile covers the _FILE source.
-// bindOrReadFromFile refuses an empty file with log.Fatal, so this needs a
-// subprocess. The child builds its own paths: passing an env-derived path into
-// New puts production code on gosec's G703 taint path.
 func TestSessionSecretFileRejectsEmptyFile(t *testing.T) {
 	if os.Getenv("QUI_TEST_EMPTY_SECRET_FILE") == "1" {
 		dir := t.TempDir()
@@ -359,11 +351,6 @@ func TestSessionSecretFileRejectsEmptyFile(t *testing.T) {
 	assert.Contains(t, string(output), "file is empty")
 }
 
-// TestGetEncryptionKeyGoldenVector freezes the hash, the nil salt and the info
-// string together. A row sealed under a different derivation still carries the
-// qui2 prefix, so the rewrite pass skips it and the legacy key does not apply.
-// Every stored credential then becomes permanently unreadable, with no warning.
-// Changing this constant means changing that contract, not fixing a test.
 func TestGetEncryptionKeyGoldenVector(t *testing.T) {
 	cfg := &AppConfig{Config: &domain.Config{SessionSecret: "qui-golden-vector-session-secret"}}
 
@@ -533,13 +520,11 @@ func TestNewLoadsConfigFromFileOrDirectory(t *testing.T) {
 
 func TestNewWithConfigDirWritesDefaultWhenMissing(t *testing.T) {
 	tests := []struct {
-		name string
-		// prepare returns the --config-dir value and the config file New should end up using.
-		prepare     func(t *testing.T, tmpDir string) (inputPath, configPath string)
-		wantErr     string
-		wantPort    int
-		wantCreated bool
-		// needsPermissionDenial skips where file modes are not enforced: Windows, or running as root.
+		name                  string
+		prepare               func(t *testing.T, tmpDir string) (inputPath, configPath string)
+		wantErr               string
+		wantPort              int
+		wantCreated           bool
 		needsPermissionDenial bool
 	}{
 		{
@@ -757,7 +742,7 @@ func TestApplyDynamicChangesRejectsInvalidAuthDisabledReload(t *testing.T) {
 			AuthDisabled:               true,
 			IAcknowledgeThisIsABadIdea: true,
 			AuthDisabledAllowedCIDRs:   []string{"127.0.0.1/32"},
-			OIDCEnabled:                true, // invalid with auth-disabled
+			OIDCEnabled:                true,
 		},
 		version:    "test",
 		logManager: NewLogManager("test"),
@@ -869,7 +854,7 @@ func TestApplyDynamicChangesRejectsInvalidAuthDisabledReloadAlsoRestoresCORS(t *
 			LogLevel:                   "warn",
 			AuthDisabled:               true,
 			IAcknowledgeThisIsABadIdea: true,
-			AuthDisabledAllowedCIDRs:   nil, // invalid when auth is disabled
+			AuthDisabledAllowedCIDRs:   nil,
 			CORSAllowedOrigins:         []string{"https://*.example.com"},
 		},
 		version:    "test",
@@ -989,4 +974,128 @@ func TestBaseURLNormalization(t *testing.T) {
 
 		assert.Equal(t, want, cfg.Config.BaseURL, "input %q", input)
 	}
+}
+
+func TestNewWithoutConfigDirOnlyLoadsConfigToml(t *testing.T) {
+	tests := []struct {
+		name        string
+		workFiles   map[string]string
+		workDirs    []string
+		defaultFile string
+		wantErr     string
+		wantPort    int
+		wantInWork  bool
+	}{
+		{name: "ini_in_working_dir", workFiles: map[string]string{"config.ini": "[general]\nkey=value with spaces\n"}, wantPort: 7476},
+		{
+			name:        "ini_does_not_shadow_default_toml",
+			workFiles:   map[string]string{"config.ini": "[general]\nport=1\n"},
+			defaultFile: testConfigContent,
+			wantPort:    8080,
+		},
+		{
+			name:        "toml_in_working_dir_wins",
+			workFiles:   map[string]string{"config.toml": "port = 9090\n"},
+			defaultFile: testConfigContent,
+			wantPort:    9090,
+			wantInWork:  true,
+		},
+		{
+			name:        "directory_named_config_toml_in_working_dir_is_skipped",
+			workDirs:    []string{"config.toml"},
+			defaultFile: testConfigContent,
+			wantPort:    8080,
+		},
+		{
+			name:      "malformed_toml_in_working_dir",
+			workFiles: map[string]string{"config.toml": "port = = 1\n"},
+			wantErr:   "failed to read config",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			xdgDir := t.TempDir()
+			defaultDir := filepath.Join(xdgDir, "qui")
+			t.Setenv("XDG_CONFIG_HOME", xdgDir)
+			t.Setenv(envPrefix+"PORT", "")
+			t.Chdir(workDir)
+
+			for name, content := range tt.workFiles {
+				require.NoError(t, os.WriteFile(filepath.Join(workDir, name), []byte(content), 0o600))
+			}
+			for _, name := range tt.workDirs {
+				require.NoError(t, os.Mkdir(filepath.Join(workDir, name), 0o700))
+			}
+			if tt.defaultFile != "" {
+				require.NoError(t, os.MkdirAll(defaultDir, 0o700))
+				require.NoError(t, os.WriteFile(filepath.Join(defaultDir, "config.toml"), []byte(tt.defaultFile), 0o600))
+			}
+
+			cfg, err := New("")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				var parseErr viper.ConfigParseError
+				require.ErrorAs(t, err, &parseErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantPort, cfg.Config.Port)
+
+			wantFile := filepath.Join(defaultDir, "config.toml")
+			if tt.wantInWork {
+				wantFile = filepath.Join(workDir, "config.toml")
+			}
+			assert.Equal(t, wantFile, cfg.viper.ConfigFileUsed())
+			_, statErr := os.Stat(filepath.Join(defaultDir, "config.toml"))
+			require.NoError(t, statErr)
+		})
+	}
+}
+
+func TestReloadChangesOnlyTheNextPublishedConfig(t *testing.T) {
+	previousLevel := zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		zerolog.SetGlobalLevel(previousLevel)
+	})
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(testConfigContent+"externalProgramAllowList = [\"/old\"]\n"), 0o600))
+
+	cfg := &AppConfig{viper: viper.New(), Config: &domain.Config{}, version: "test", logManager: NewLogManager("test")}
+	require.NoError(t, cfg.load(path))
+	require.NoError(t, cfg.viper.Unmarshal(cfg.Config))
+	cfg.hydrateConfigFromViper()
+	cfg.PublishConfig()
+	inFlight := cfg.Config.Live()
+
+	require.NoError(t, os.WriteFile(path, []byte(testConfigContent+"externalProgramAllowList = [\"/new\"]\n"), 0o600))
+	cfg.reload()
+
+	assert.Equal(t, []string{"/old"}, inFlight.ExternalProgramAllowList, "a request in flight keeps the config it read")
+	assert.Equal(t, []string{"/new"}, cfg.Config.Live().ExternalProgramAllowList, "the next request reads the reloaded config")
+}
+
+func TestReloadKeepsExperimentalFeatures(t *testing.T) {
+	previousLevel := zerolog.GlobalLevel()
+	t.Cleanup(func() {
+		zerolog.SetGlobalLevel(previousLevel)
+	})
+
+	path := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte(testConfigContent+"experimentalFeatures = [\"testAlpha\"]\n"), 0o600))
+
+	cfg := &AppConfig{viper: viper.New(), Config: &domain.Config{}, version: "test", logManager: NewLogManager("test")}
+	require.NoError(t, cfg.load(path))
+	require.NoError(t, cfg.viper.Unmarshal(cfg.Config))
+	cfg.hydrateConfigFromViper()
+	cfg.Config.ExperimentalFeatures = cfg.getNormalizedStringSlice("experimentalFeatures")
+	cfg.PublishConfig()
+
+	require.NoError(t, os.WriteFile(path, []byte(testConfigContent+"experimentalFeatures = [\"testBravo\"]\n"), 0o600))
+	cfg.reload()
+
+	assert.Equal(t, []string{"testAlpha"}, cfg.Config.ExperimentalFeatures)
+	assert.Equal(t, []string{"testAlpha"}, cfg.Config.Live().ExperimentalFeatures)
 }

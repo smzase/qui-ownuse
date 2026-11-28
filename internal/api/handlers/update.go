@@ -51,7 +51,7 @@ func (h *UpdateHandler) UploadBinary(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	r.Body = http.MaxBytesReader(w, r.Body, update.MaxUploadedBinarySize)
-	if err := r.ParseMultipartForm(uploadedBinaryFormMemory); err != nil { //nolint:gosec // G120: the request body is bounded by http.MaxBytesReader before parsing; memory is bounded and the rest spools to disk
+	if err := r.ParseMultipartForm(uploadedBinaryFormMemory); err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			RespondError(w, http.StatusRequestEntityTooLarge, "Uploaded binary exceeds the size limit")
 			return
@@ -91,5 +91,5 @@ func (h *UpdateHandler) UploadBinary(w http.ResponseWriter, r *http.Request) {
 	}
 	restarting = true
 	// The serve loop waits for this response before replacing the process.
-	RespondJSON(w, http.StatusAccepted, UploadUpdateResponse{Restarting: true})
+	RespondJSON(w, r, http.StatusAccepted, UploadUpdateResponse{Restarting: true})
 }

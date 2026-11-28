@@ -5,9 +5,7 @@ package collector
 
 import (
 	"context"
-	"maps"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -15,6 +13,7 @@ import (
 
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/trackergroup"
 )
 
 type TorrentCollector struct {
@@ -176,7 +175,6 @@ func (c *TorrentCollector) Collect(ch chan<- prometheus.Metric) {
 		return
 	}
 
-	// Load tracker customizations once for resolving display names
 	var trackerCustomizations []*models.TrackerCustomization
 	if c.trackerCustomizationStore != nil {
 		var err error
@@ -185,6 +183,8 @@ func (c *TorrentCollector) Collect(ch chan<- prometheus.Metric) {
 			log.Warn().Err(err).Msg("Failed to load tracker customizations for metrics")
 		}
 	}
+
+	mapper := trackergroup.New(trackerCustomizations)
 
 	instances := c.clientPool.GetAllInstances(ctx)
 
@@ -234,9 +234,7 @@ func (c *TorrentCollector) Collect(ch chan<- prometheus.Metric) {
 			continue
 		}
 
-		// Use GetTorrentsWithFilters with no filters to get all torrents, counts and global stats
-		// This uses the same data source as the UI for consistency
-		response, err := c.syncManager.GetTorrentsWithFilters(ctx, instance.ID, 100000, 0, "", "", "", qbittorrent.FilterOptions{})
+		response, err := c.syncManager.ListTorrents(ctx, qbittorrent.TorrentListView{InstanceID: instance.ID, NoRows: true, SidebarCounts: true, WithHelperTorrents: true})
 		if err != nil {
 			log.Warn().
 				Err(err).
@@ -248,129 +246,12 @@ func (c *TorrentCollector) Collect(ch chan<- prometheus.Metric) {
 		}
 
 		if response != nil && response.Counts != nil && response.Counts.Status != nil {
-			counts := response.Counts
-			if downloading, ok := counts.Status["downloading"]; ok {
-				ch <- prometheus.MustNewConstMetric(
-					c.torrentsDownloadingDesc,
-					prometheus.GaugeValue,
-					float64(downloading),
-					instanceIDStr,
-					instanceName,
-				)
-			}
-
-			if seeding, ok := counts.Status["seeding"]; ok {
-				ch <- prometheus.MustNewConstMetric(
-					c.torrentsSeedingDesc,
-					prometheus.GaugeValue,
-					float64(seeding),
-					instanceIDStr,
-					instanceName,
-				)
-			}
-
-			if paused, ok := counts.Status["paused"]; ok {
-				ch <- prometheus.MustNewConstMetric(
-					c.torrentsPausedDesc,
-					prometheus.GaugeValue,
-					float64(paused),
-					instanceIDStr,
-					instanceName,
-				)
-			}
-
-			if errored, ok := counts.Status["errored"]; ok {
-				ch <- prometheus.MustNewConstMetric(
-					c.torrentsErrorDesc,
-					prometheus.GaugeValue,
-					float64(errored),
-					instanceIDStr,
-					instanceName,
-				)
-			}
-
-			if checking, ok := counts.Status["checking"]; ok {
-				ch <- prometheus.MustNewConstMetric(
-					c.torrentsCheckingDesc,
-					prometheus.GaugeValue,
-					float64(checking),
-					instanceIDStr,
-					instanceName,
-				)
-			}
-
-			if counts.TrackerTransfers != nil {
-				trackerStats := groupTrackerTransfersForMetrics(counts.TrackerTransfers, trackerCustomizations)
-				for trackerName, stats := range trackerStats {
-					if strings.TrimSpace(trackerName) == "" {
-						continue
-					}
-					ch <- prometheus.MustNewConstMetric(
-						c.trackerTorrentsDesc,
-						prometheus.GaugeValue,
-						float64(stats.Count),
-						instanceIDStr,
-						instanceName,
-						trackerName,
-					)
-					ch <- prometheus.MustNewConstMetric(
-						c.trackerUploadedDesc,
-						prometheus.GaugeValue,
-						float64(stats.Uploaded),
-						instanceIDStr,
-						instanceName,
-						trackerName,
-					)
-					ch <- prometheus.MustNewConstMetric(
-						c.trackerDownloadedDesc,
-						prometheus.GaugeValue,
-						float64(stats.Downloaded),
-						instanceIDStr,
-						instanceName,
-						trackerName,
-					)
-					ch <- prometheus.MustNewConstMetric(
-						c.trackerTotalSizeDesc,
-						prometheus.GaugeValue,
-						float64(stats.TotalSize),
-						instanceIDStr,
-						instanceName,
-						trackerName,
-					)
-				}
-			}
+			c.collectStatusCounts(ch, response.Counts.Status, instanceIDStr, instanceName)
+			c.collectTrackerGroups(ctx, ch, instance.ID, mapper, instanceIDStr, instanceName)
 		}
 
 		if response != nil && response.ServerState != nil {
-			stats := response.ServerState
-			ch <- prometheus.MustNewConstMetric(
-				c.sessionDownload,
-				prometheus.CounterValue,
-				float64(stats.DlInfoData),
-				instanceIDStr,
-				instanceName,
-			)
-			ch <- prometheus.MustNewConstMetric(
-				c.sessionUpload,
-				prometheus.CounterValue,
-				float64(stats.UpInfoData),
-				instanceIDStr,
-				instanceName,
-			)
-			ch <- prometheus.MustNewConstMetric(
-				c.allTimeDownload,
-				prometheus.CounterValue,
-				float64(stats.AlltimeDl),
-				instanceIDStr,
-				instanceName,
-			)
-			ch <- prometheus.MustNewConstMetric(
-				c.allTimeUpload,
-				prometheus.CounterValue,
-				float64(stats.AlltimeUl),
-				instanceIDStr,
-				instanceName,
-			)
+			c.collectServerState(ch, response, instanceIDStr, instanceName)
 		}
 
 		log.Debug().
@@ -380,112 +261,145 @@ func (c *TorrentCollector) Collect(ch chan<- prometheus.Metric) {
 	}
 }
 
-func groupTrackerTransfersForMetrics(transfers map[string]qbittorrent.TrackerTransferStats, customizations []*models.TrackerCustomization) map[string]qbittorrent.TrackerTransferStats {
-	domainToCustomization := make(map[string]*models.TrackerCustomization)
-	for _, custom := range customizations {
-		for _, domain := range custom.Domains {
-			domain = strings.ToLower(strings.TrimSpace(domain))
-			if domain == "" {
-				continue
-			}
-			domainToCustomization[domain] = custom
-		}
+func (c *TorrentCollector) collectStatusCounts(ch chan<- prometheus.Metric, status map[string]int, instanceIDStr, instanceName string) {
+	if downloading, ok := status["downloading"]; ok {
+		ch <- prometheus.MustNewConstMetric(
+			c.torrentsDownloadingDesc,
+			prometheus.GaugeValue,
+			float64(downloading),
+			instanceIDStr,
+			instanceName,
+		)
 	}
 
-	displayNameFor := func(custom *models.TrackerCustomization, domain string) string {
-		if custom == nil {
-			return strings.TrimSpace(domain)
-		}
-		if name := strings.TrimSpace(custom.DisplayName); name != "" {
-			return name
-		}
-		return strings.TrimSpace(domain)
+	if seeding, ok := status["seeding"]; ok {
+		ch <- prometheus.MustNewConstMetric(
+			c.torrentsSeedingDesc,
+			prometheus.GaugeValue,
+			float64(seeding),
+			instanceIDStr,
+			instanceName,
+		)
 	}
 
-	isPrimaryDomain := func(custom *models.TrackerCustomization, domain string) bool {
-		if custom == nil || len(custom.Domains) == 0 {
-			return false
-		}
-		return strings.EqualFold(custom.Domains[0], domain)
+	if paused, ok := status["paused"]; ok {
+		ch <- prometheus.MustNewConstMetric(
+			c.torrentsPausedDesc,
+			prometheus.GaugeValue,
+			float64(paused),
+			instanceIDStr,
+			instanceName,
+		)
 	}
 
-	isIncludedInStats := func(custom *models.TrackerCustomization, domain string) bool {
-		if custom == nil {
-			return false
-		}
-		for _, d := range custom.IncludedInStats {
-			if strings.EqualFold(d, domain) {
-				return true
-			}
-		}
-		return false
+	if errored, ok := status["errored"]; ok {
+		ch <- prometheus.MustNewConstMetric(
+			c.torrentsErrorDesc,
+			prometheus.GaugeValue,
+			float64(errored),
+			instanceIDStr,
+			instanceName,
+		)
 	}
 
-	// Mirrors tracker breakdown grouping rules in the dashboard (3-pass approach).
-	processed := make(map[string]qbittorrent.TrackerTransferStats)
-
-	// Pass 1: primary domains and standalone domains.
-	for domain, stats := range transfers {
-		trimmedDomain := strings.TrimSpace(domain)
-		if trimmedDomain == "" {
-			continue
-		}
-		custom := domainToCustomization[strings.ToLower(trimmedDomain)]
-		if custom == nil {
-			processed[trimmedDomain] = stats
-			continue
-		}
-		if isPrimaryDomain(custom, trimmedDomain) {
-			processed[displayNameFor(custom, trimmedDomain)] = stats
-		}
+	if checking, ok := status["checking"]; ok {
+		ch <- prometheus.MustNewConstMetric(
+			c.torrentsCheckingDesc,
+			prometheus.GaugeValue,
+			float64(checking),
+			instanceIDStr,
+			instanceName,
+		)
 	}
+}
 
-	// Pass 2: explicitly included secondary domains contribute to the group.
-	for domain, stats := range transfers {
-		trimmedDomain := strings.TrimSpace(domain)
-		if trimmedDomain == "" {
-			continue
-		}
-		custom := domainToCustomization[strings.ToLower(trimmedDomain)]
-		if custom == nil {
-			continue
-		}
-		if isPrimaryDomain(custom, trimmedDomain) || !isIncludedInStats(custom, trimmedDomain) {
-			continue
-		}
-
-		name := displayNameFor(custom, trimmedDomain)
-		existing := processed[name]
-		existing.Uploaded += stats.Uploaded
-		existing.Downloaded += stats.Downloaded
-		existing.TotalSize += stats.TotalSize
-		existing.Count += stats.Count
-		processed[name] = existing
+func (c *TorrentCollector) collectTrackerGroups(ctx context.Context, ch chan<- prometheus.Metric, instanceID int, mapper *trackergroup.Mapper, instanceIDStr, instanceName string) {
+	groups, groupsErr := c.syncManager.TrackerGroups(ctx, instanceID, mapper)
+	if groupsErr != nil {
+		log.Warn().
+			Err(groupsErr).
+			Int("instanceID", instanceID).
+			Str("instanceName", instanceName).
+			Msg("Failed to group torrents by tracker for metrics")
+		c.reportError(ch, instanceIDStr, instanceName, "tracker_groups")
 	}
-
-	// Pass 3: ensure merged groups remain visible even if primary/included domains have no torrents.
-	fallbackByDisplayName := make(map[string]qbittorrent.TrackerTransferStats)
-	for domain, stats := range transfers {
-		trimmedDomain := strings.TrimSpace(domain)
-		if trimmedDomain == "" {
-			continue
-		}
-		custom := domainToCustomization[strings.ToLower(trimmedDomain)]
-		if custom == nil {
-			continue
-		}
-		name := displayNameFor(custom, trimmedDomain)
-		if _, exists := processed[name]; exists {
-			continue
-		}
-
-		existing, ok := fallbackByDisplayName[name]
-		if !ok || stats.Count > existing.Count || (stats.Count == existing.Count && stats.Uploaded > existing.Uploaded) {
-			fallbackByDisplayName[name] = stats
-		}
+	for trackerName, stats := range mergeByName(groups) {
+		ch <- prometheus.MustNewConstMetric(
+			c.trackerTorrentsDesc,
+			prometheus.GaugeValue,
+			float64(stats.Count),
+			instanceIDStr,
+			instanceName,
+			trackerName,
+		)
+		ch <- prometheus.MustNewConstMetric(
+			c.trackerUploadedDesc,
+			prometheus.GaugeValue,
+			float64(stats.Uploaded),
+			instanceIDStr,
+			instanceName,
+			trackerName,
+		)
+		ch <- prometheus.MustNewConstMetric(
+			c.trackerDownloadedDesc,
+			prometheus.GaugeValue,
+			float64(stats.Downloaded),
+			instanceIDStr,
+			instanceName,
+			trackerName,
+		)
+		ch <- prometheus.MustNewConstMetric(
+			c.trackerTotalSizeDesc,
+			prometheus.GaugeValue,
+			float64(stats.TotalSize),
+			instanceIDStr,
+			instanceName,
+			trackerName,
+		)
 	}
+}
 
-	maps.Copy(processed, fallbackByDisplayName)
+func (c *TorrentCollector) collectServerState(ch chan<- prometheus.Metric, response *qbittorrent.TorrentResponse, instanceIDStr, instanceName string) {
+	stats := response.ServerState
+	ch <- prometheus.MustNewConstMetric(
+		c.sessionDownload,
+		prometheus.CounterValue,
+		float64(stats.DlInfoData),
+		instanceIDStr,
+		instanceName,
+	)
+	ch <- prometheus.MustNewConstMetric(
+		c.sessionUpload,
+		prometheus.CounterValue,
+		float64(stats.UpInfoData),
+		instanceIDStr,
+		instanceName,
+	)
+	ch <- prometheus.MustNewConstMetric(
+		c.allTimeDownload,
+		prometheus.CounterValue,
+		float64(stats.AlltimeDl),
+		instanceIDStr,
+		instanceName,
+	)
+	ch <- prometheus.MustNewConstMetric(
+		c.allTimeUpload,
+		prometheus.CounterValue,
+		float64(stats.AlltimeUl),
+		instanceIDStr,
+		instanceName,
+	)
+}
 
-	return processed
+func mergeByName(groups map[trackergroup.Group]qbittorrent.TrackerTransferStats) map[string]qbittorrent.TrackerTransferStats {
+	byName := make(map[string]qbittorrent.TrackerTransferStats, len(groups))
+	for group, stats := range groups {
+		total := byName[group.Name]
+		total.Count += stats.Count
+		total.Uploaded += stats.Uploaded
+		total.Downloaded += stats.Downloaded
+		total.TotalSize += stats.TotalSize
+		byName[group.Name] = total
+	}
+	return byName
 }

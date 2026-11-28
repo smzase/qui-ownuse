@@ -11,11 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"image"
-
-	// Registered for their side effect: image.Decode needs the gif and jpeg
-	// decoders to read icons that are not png.
-	_ "image/gif"
-	_ "image/jpeg"
+	"image/gif"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"maps"
@@ -32,8 +29,7 @@ import (
 	"time"
 
 	"code.dny.dev/ssrf"
-	// Same again for .ico, which browsers still serve as a favicon.
-	_ "github.com/mat/besticon/v3/ico"
+	"github.com/mat/besticon/v3/ico"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/image/draw"
 	"golang.org/x/net/html"
@@ -50,36 +46,32 @@ import (
 const (
 	iconDirName            = "tracker-icons"
 	failuresFileName       = "fetch-failures.json"
-	maxHTMLBytes     int64 = 2 << 20 // 2 MiB
-	maxIconBytes     int64 = 1 << 20 // 1 MiB
+	maxHTMLBytes     int64 = 2 << 20
+	maxIconBytes     int64 = 1 << 20
 
 	fetchTimeout   = 15 * time.Second
 	requestTimeout = 5 * time.Second
 
-	// Consecutive failures double the wait between attempts, starting at
-	// baseFailureCooldown and capped at maxFailureCooldown.
 	baseFailureCooldown = 30 * time.Minute
 	maxFailureCooldown  = 24 * time.Hour
 )
 
 var (
-	// ErrIconNotFound is returned when no icon could be fetched for a tracker.
-	ErrIconNotFound = errors.New("tracker icon not found")
-	// ErrInvalidTrackerHost is returned when the requested tracker host is invalid.
+	ErrIconNotFound       = errors.New("tracker icon not found")
 	ErrInvalidTrackerHost = errors.New("invalid tracker host")
-	// ErrFetchingDisabled is returned when tracker icon fetching is disabled by configuration.
-	ErrFetchingDisabled = errors.New("tracker icon fetching is disabled")
+	ErrFetchingDisabled   = errors.New("tracker icon fetching is disabled")
 
 	globalService *Service
 	globalMu      sync.RWMutex
 	fetchEnabled  atomic.Bool
 )
 
+var _ = []func(io.Reader) (image.Image, error){gif.Decode, jpeg.Decode, ico.Decode}
+
 func init() {
 	fetchEnabled.Store(true)
 }
 
-// Service handles fetching and caching tracker icons on disk.
 type Service struct {
 	iconDir string
 	client  *http.Client
@@ -93,31 +85,11 @@ type Service struct {
 	activityPublisher activity.Publisher
 }
 
-// failureState is the per-host fetch failure record. It is persisted to
-// failuresFileName so a restart does not re-probe every known-dead host.
 type failureState struct {
 	Attempts    int       `json:"attempts"`
 	LastFailure time.Time `json:"lastFailure"`
 }
 
-// Flow overview:
-//   * tracker syncs call QueueFetch when they encounter a host; the helper skips
-//     work if a PNG already exists on disk or the host is still in cooldown.
-//   * GetIcon handles the actual fetch pipeline with singleflight so only one
-//     goroutine ever attempts a download for a given host at a time.
-//   * fetchAndStoreIcon probes a bounded set of candidate URLs, deduplicates
-//     them, attempts each icon once, and stops after the first success. Images
-//     are decoded (falling back to ICO when needed), resized, and written
-//     atomically.
-//   * ListIcons simply streams whatever PNGs already live on disk; the frontend
-//     polls that endpoint but never triggers new fetch attempts.
-//   * Example: encountering "cdn.trackers.example.org" produces host
-//     candidates `["cdn.trackers.example.org", "trackers.example.org",
-//     "example.org"]`. For each we probe `https://…/` and `http://…/`, scrape
-//     any `<link rel="icon">` references, append `/favicon.ico`, and stop at
-//     the first icon that decodes successfully.
-
-// NewService creates a new tracker icon service rooted in the provided data directory.
 func NewService(dataDir, userAgent string) (*Service, error) {
 	if strings.TrimSpace(dataDir) == "" {
 		return nil, errors.New("data directory must be provided")
@@ -152,10 +124,6 @@ func NewService(dataDir, userAgent string) (*Service, error) {
 	return svc, nil
 }
 
-// publicOnly refuses the addresses that IANA reserves for special use. Trackers
-// serve their sites on any port, so it allows every port. It allows NAT64, so
-// IPv6-only hosts with DNS64 can still reach IPv4 trackers, and checkNAT64
-// checks the IPv4 address inside a NAT64 address.
 var publicOnly = ssrf.New(
 	ssrf.WithAnyPort(),
 	ssrf.WithAllowedV6Prefixes(ssrf.IPv6NAT64Prefix),
@@ -165,17 +133,6 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-// newPublicOnlyTransport returns a transport that connects only to public
-// addresses. The torrent author chooses the tracker host, and the tracker page
-// chooses the icon URLs and redirects, so without this check a torrent could
-// make qui send requests into the local network.
-//
-// A request that goes through HTTP_PROXY or HTTPS_PROXY uses a transport that
-// dials only the proxy, which the operator configured and which is often on
-// the local network. The proxy connects to the target, so qui first resolves
-// the target host and refuses a private address. A DNS server that gives qui
-// and the proxy different answers can still get past this check. Every other
-// request uses the checked dialer, also when it targets the proxy address.
 func newPublicOnlyTransport() http.RoundTripper {
 	proxyFunc := httpproxy.FromEnvironment().ProxyFunc()
 
@@ -201,12 +158,7 @@ func newPublicOnlyTransport() http.RoundTripper {
 	})
 }
 
-// checkPublicHost resolves host and refuses it if any of its addresses is not
-// public. A host that does not resolve is refused too.
 func checkPublicHost(ctx context.Context, host string) error {
-	// net/http sends the ASCII form of a Unicode host name, and the Go resolver
-	// refuses a Unicode name. Like net/http, keep the host as it is when the
-	// conversion fails, for example for an IPv6 literal.
 	if ascii, err := idna.Lookup.ToASCII(host); err == nil {
 		host = ascii
 	}
@@ -215,8 +167,6 @@ func checkPublicHost(ctx context.Context, host string) error {
 		return err
 	}
 	for _, ip := range ips {
-		// LookupNetIP returns an IPv4 literal or hosts-file entry as
-		// ::ffff:a.b.c.d, and the guard refuses every IPv4-mapped address.
 		ip = ip.Unmap()
 		if err := publicOnly.SafeAddr(ip); err != nil {
 			return err
@@ -228,7 +178,6 @@ func checkPublicHost(ctx context.Context, host string) error {
 	return nil
 }
 
-// safeDial is the dialer Control function for direct requests.
 func safeDial(network, address string, c syscall.RawConn) error {
 	if err := publicOnly.Safe(network, address, c); err != nil {
 		return err
@@ -236,9 +185,6 @@ func safeDial(network, address string, c syscall.RawConn) error {
 	return checkNAT64(netip.MustParseAddrPort(address).Addr())
 }
 
-// checkNAT64 refuses a NAT64 address that carries an IPv4 address that is not
-// public. The NAT64 gateway connects to that IPv4 address, and not every
-// gateway refuses a private one.
 func checkNAT64(ip netip.Addr) error {
 	if !ssrf.IPv6NAT64Prefix.Contains(ip) {
 		return nil
@@ -247,8 +193,6 @@ func checkNAT64(ip netip.Addr) error {
 	return publicOnly.SafeAddr(netip.AddrFrom4([4]byte(b[12:])))
 }
 
-// SetActivityPublisher wires the qui server-event hub so newly cached tracker
-// icons are pushed to connected clients instead of polled. Safe to call once at startup.
 func (s *Service) SetActivityPublisher(publisher activity.Publisher) {
 	if s == nil || publisher == nil {
 		return
@@ -284,27 +228,22 @@ func QueueFetch(host, trackerURL string) {
 		return
 	}
 
-	// Check if already cached
 	path := svc.iconPath(sanitized)
 	if _, err := os.Stat(path); err == nil {
 		return
 	}
 
-	// Check cooldown
 	if !svc.canAttempt(sanitized) {
 		return
 	}
 
-	// Queue background fetch
 	go func(h string, tracker string) {
 		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
 		defer cancel()
-		// Errors are ignored here; GetIcon tracks them internally for cooldown.
 		_, _ = svc.GetIcon(ctx, h, tracker)
 	}(sanitized, trackerURL)
 }
 
-// ListIcons returns all cached tracker icons as base64-encoded data URLs.
 func (s *Service) ListIcons(ctx context.Context) (map[string]string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -331,7 +270,6 @@ func (s *Service) ListIcons(ctx context.Context) (map[string]string, error) {
 			continue
 		}
 
-		// Extract tracker host from filename (strip extension, normalise casing).
 		host := sanitizeHost(strings.TrimSuffix(name, ext))
 		if host == "" {
 			continue
@@ -347,8 +285,6 @@ func (s *Service) ListIcons(ctx context.Context) (map[string]string, error) {
 		dataURL := "data:image/png;base64," + encoded
 		icons[host] = dataURL
 
-		// Mirror common www/bare hostname variants so icons resolve regardless of
-		// which variant the torrent client reports.
 		var alias string
 		if bare, ok := strings.CutPrefix(host, "www."); ok && bare != "" {
 			alias = bare
@@ -363,7 +299,6 @@ func (s *Service) ListIcons(ctx context.Context) (map[string]string, error) {
 	return icons, nil
 }
 
-// GetIcon ensures an icon is available for the host (fetching if necessary) and returns the file path.
 func (s *Service) GetIcon(ctx context.Context, host, trackerURL string) (string, error) {
 	sanitized := sanitizeHost(host)
 	if sanitized == "" {
@@ -425,13 +360,11 @@ func (s *Service) GetIcon(ctx context.Context, host, trackerURL string) (string,
 	}
 }
 
-// iconPath returns the on-disk path for the tracker icon.
 func (s *Service) iconPath(host string) string {
 	filename := safeFilename(host) + ".png"
 	return filepath.Join(s.iconDir, filename)
 }
 
-// fetchAndStoreIcon attempts to download, normalise, and cache the icon for the given host.
 func (s *Service) fetchAndStoreIcon(ctx context.Context, host, trackerURL string) error {
 	ctx, cancel := ensureContext(ctx)
 	defer cancel()
@@ -476,8 +409,6 @@ func (s *Service) fetchAndStoreIcon(ctx context.Context, host, trackerURL string
 				}
 			}
 
-			// Common fallbacks for sites that don't advertise <link rel="icon"> or
-			// don't serve /favicon.ico.
 			for _, fallbackPath := range []string{"/favicon.ico", "/favicon.png", "/apple-touch-icon.png"} {
 				fallback := baseURL.ResolveReference(&url.URL{Path: fallbackPath}).String()
 				if _, ok := attempted[fallback]; ok {
@@ -496,7 +427,6 @@ func (s *Service) fetchAndStoreIcon(ctx context.Context, host, trackerURL string
 
 			data, contentType, err := s.fetchIconBytes(ctx, iconURL)
 			if err != nil {
-				// Prefer retaining more specific errors over generic timeouts.
 				if lastErr == nil || !errors.Is(err, context.DeadlineExceeded) {
 					lastErr = err
 				}
@@ -514,8 +444,6 @@ func (s *Service) fetchAndStoreIcon(ctx context.Context, host, trackerURL string
 				return err
 			}
 
-			// Signal connected clients that a new tracker icon was cached so they
-			// refetch the icon set instead of polling. Global event, no ids.
 			if s.activityPublisher != nil {
 				s.activityPublisher.Publish(activity.Event{Kind: activity.KindTrackerIcons})
 			}
@@ -629,7 +557,6 @@ func (s *Service) fetchIconBytes(ctx context.Context, iconURL string) ([]byte, s
 }
 
 func (s *Service) writePNG(img image.Image, path string) error {
-	// Encode in memory first - fails fast without any disk I/O
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		return fmt.Errorf("encode png: %w", err)
@@ -637,8 +564,6 @@ func (s *Service) writePNG(img image.Image, path string) error {
 	return s.writeFileAtomic(path, buf.Bytes())
 }
 
-// writeFileAtomic writes data to a temp file in the icon directory and renames
-// it over path, so readers never see a partial file.
 func (s *Service) writeFileAtomic(path string, data []byte) error {
 	tmpFile, err := os.CreateTemp(s.iconDir, "tracker-icon-*.tmp")
 	if err != nil {
@@ -664,10 +589,6 @@ func (s *Service) buildBaseCandidates(host, trackerURL string) []*url.URL {
 		return nil
 	}
 
-	// Avoid probing http:// unless the announce URL is explicitly http://.
-	// In some environments outbound port 80 is blocked/blackholed, which causes
-	// repeated context deadline exceeded errors and prevents successful https
-	// candidates from being attempted.
 	allowHTTP := false
 	if trackerURL != "" {
 		if u, err := url.Parse(trackerURL); err == nil && strings.EqualFold(u.Scheme, "http") {
@@ -724,15 +645,11 @@ func (s *Service) buildBaseCandidates(host, trackerURL string) []*url.URL {
 	return urls
 }
 
-// isHostNotFound reports whether err is a DNS lookup that found no such host.
-// NXDOMAIN on a root page ends the candidate walk; icon URLs found on a live
-// page are exempt.
 func isHostNotFound(err error) bool {
 	dnsErr, ok := errors.AsType[*net.DNSError](err)
 	return ok && dnsErr.IsNotFound
 }
 
-// failureCooldown returns how long a host waits after its n-th consecutive failure.
 func failureCooldown(attempts int) time.Duration {
 	d := baseFailureCooldown
 	for range max(attempts-1, 0) {
@@ -783,7 +700,6 @@ func (s *Service) failuresPath() string {
 	return filepath.Join(s.iconDir, failuresFileName)
 }
 
-// loadFailures runs from NewService before the service escapes, so no lock.
 func (s *Service) loadFailures() error {
 	data, err := os.ReadFile(s.failuresPath())
 	if errors.Is(err, os.ErrNotExist) {
@@ -793,8 +709,6 @@ func (s *Service) loadFailures() error {
 		return err
 	}
 
-	// Decode into a local map so a corrupt or null file leaves s.failures a
-	// usable empty map.
 	var failures map[string]failureState
 	if err := json.Unmarshal(data, &failures); err != nil {
 		return err
@@ -803,7 +717,6 @@ func (s *Service) loadFailures() error {
 	return nil
 }
 
-// saveFailuresLocked writes the failure map to disk. Caller holds failureMu.
 func (s *Service) saveFailuresLocked() {
 	data, err := json.Marshal(s.failures)
 	if err == nil {
@@ -821,7 +734,6 @@ func sanitizeHost(host string) string {
 		return ""
 	}
 
-	// url.Parse treats values without a scheme as paths; prefix with // to coerce host parsing.
 	parsed, err := url.Parse(host)
 	if err != nil || parsed.Host == "" {
 		parsed, err = url.Parse("//" + host)
@@ -842,7 +754,6 @@ func sanitizeHost(host string) string {
 	return hostname
 }
 
-// safeFilename normalises a host into a filesystem-friendly base name.
 func safeFilename(host string) string {
 	sanitized := sanitizeHost(host)
 	if sanitized == "" {
@@ -895,7 +806,6 @@ func generateHostCandidates(host string) []string {
 
 	addWithWWW := func(candidate string) {
 		add(candidate)
-		// Also try the www alias for base domains (e.g. example.org -> www.example.org).
 		if !strings.HasPrefix(candidate, "www.") && strings.Count(candidate, ".") == 1 {
 			add("www." + candidate)
 		}
@@ -997,8 +907,6 @@ func decodeImage(data []byte, contentType, originalURL string) (image.Image, err
 
 	reader := bytes.NewReader(data)
 
-	// Check dimensions before expensive decode to avoid decompression bombs
-	// If validation succeeds here we can skip re-checking the same dimensions later.
 	cfg, _, err := image.DecodeConfig(reader)
 	if err != nil {
 		return nil, err
@@ -1008,7 +916,6 @@ func decodeImage(data []byte, contentType, originalURL string) (image.Image, err
 		return nil, err
 	}
 
-	// Reset reader for full decode
 	if _, err := reader.Seek(0, io.SeekStart); err != nil {
 		return nil, fmt.Errorf("failed to reset reader: %w", err)
 	}

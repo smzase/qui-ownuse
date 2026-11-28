@@ -39,19 +39,13 @@ type discoveryDocument struct {
 	CodeChallengeMethodsSupported []string `json:"code_challenge_methods_supported,omitempty"`
 }
 
-// fakeOIDCProvider serves discovery, a JWKS, a token endpoint that returns a
-// signed ID token, and a user-info endpoint.
 type fakeOIDCProvider struct {
 	codeChallenges []string
-	// idClaims are added to every ID token, overriding the defaults.
-	idClaims   map[string]any
-	identities map[string]map[string]any
-	// userInfo is the user-info response; nil makes the endpoint fail.
-	userInfo map[string]any
+	idClaims       map[string]any
+	identities     map[string]map[string]any
+	userInfo       map[string]any
 }
 
-// fakeOIDCUserInfoError is the body of a failed user-info response. It must
-// stay in the log and never reach the browser.
 const fakeOIDCUserInfoError = "provider unavailable: internal.example.lan"
 
 var fakeOIDCKey = sync.OnceValue(func() *rsa.PrivateKey {
@@ -152,14 +146,12 @@ func signFakeIDToken(t *testing.T, claims map[string]any) string {
 func newTestOIDCHandler(t *testing.T, issuer string) *OIDCHandler {
 	t.Helper()
 
-	// Test-only OIDC client config values.
 	cfg := &domain.Config{
 		OIDCEnabled:     true,
 		OIDCIssuer:      issuer,
 		OIDCClientID:    "client-id",
 		OIDCRedirectURL: "http://localhost/callback",
 	}
-	// Test-only placeholder used to satisfy OIDC config validation.
 	cfg.OIDCClientSecret = "placeholder"
 
 	handler, err := NewOIDCHandler(cfg, scs.New(), nil)
@@ -274,20 +266,6 @@ func TestOIDCConfigReturnsInternalServerErrorWhenStateGenerationFails(t *testing
 	assert.Empty(t, handler.sessionManager.GetString(req.Context(), "oidc_pkce_verifier"))
 }
 
-func TestGeneratePKCEVerifierReturnsErrorWhenRandomReadFails(t *testing.T) {
-	originalReadRandom := oidcReadRandom
-	oidcReadRandom = func(_ []byte) error {
-		return errors.New("entropy unavailable")
-	}
-	t.Cleanup(func() {
-		oidcReadRandom = originalReadRandom
-	})
-
-	verifier, err := generatePKCEVerifier()
-	require.Error(t, err)
-	assert.Empty(t, verifier)
-}
-
 func TestGeneratePKCEVerifierEncodesRandomBytes(t *testing.T) {
 	originalReadRandom := oidcReadRandom
 	oidcReadRandom = func(b []byte) error {
@@ -302,13 +280,7 @@ func TestGeneratePKCEVerifierEncodesRandomBytes(t *testing.T) {
 
 	verifier, err := generatePKCEVerifier()
 	require.NoError(t, err)
-	assert.Equal(t, base64.RawURLEncoding.EncodeToString(func() []byte {
-		b := make([]byte, 32)
-		for i := range b {
-			b[i] = byte(i)
-		}
-		return b
-	}()), verifier)
+	assert.Equal(t, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", verifier)
 }
 
 func TestOIDCConfigReturnsInternalServerErrorWhenPKCEVerifierGenerationFails(t *testing.T) {

@@ -50,10 +50,10 @@ func TestRefreshTorrentsReplacesIncompleteBaseline(t *testing.T) {
 	manager := NewSyncManager(pool, nil)
 	client, err := pool.GetClient(t.Context(), instance.ID)
 	require.NoError(t, err)
-	original := client.GetSyncManager()
+	original := client.SyncOwner()
 	repaired.Store(true)
 	require.NoError(t, original.Sync(t.Context()))
-	row, ok := original.GetTorrent("a")
+	row, ok := original.SnapshotUnchecked().Torrent("a")
 	require.True(t, ok)
 	require.Empty(t, row.Name, "ordinary incremental sync must reproduce the stale row")
 	require.EqualValues(t, 1, fullReads.Load())
@@ -61,10 +61,14 @@ func TestRefreshTorrentsReplacesIncompleteBaseline(t *testing.T) {
 	require.NoError(t, manager.RefreshTorrents(t.Context(), instance.ID))
 	client, err = pool.GetClientOffline(t.Context(), instance.ID)
 	require.NoError(t, err)
-	require.NotSame(t, original, client.GetSyncManager())
+	require.NotSame(t, original, client.SyncOwner())
 	require.EqualValues(t, 2, fullReads.Load())
-	rows := client.GetSyncManager().GetTorrentsUnchecked(qbt.TorrentFilterOptions{})
-	require.ElementsMatch(t, []qbt.Torrent{{Hash: "a", Name: "Complete fixture"}, {Hash: "b", Name: "New fixture"}}, rows)
+	rows := client.SyncOwner().SnapshotUnchecked().Torrents()
+	got := make([]qbt.Torrent, len(rows))
+	for i, t := range rows {
+		got[i] = *t
+	}
+	require.ElementsMatch(t, []qbt.Torrent{{Hash: "a", Name: "Complete fixture"}, {Hash: "b", Name: "New fixture"}}, got)
 }
 
 func TestRefreshTorrentsTransmission(t *testing.T) {
@@ -103,7 +107,7 @@ func TestRefreshTorrentsTransmission(t *testing.T) {
 	after, err := pool.GetClientOffline(t.Context(), instance.ID)
 	require.NoError(t, err)
 	require.NotSame(t, before, after)
-	rows := after.GetSyncManager().GetTorrentsUnchecked(qbt.TorrentFilterOptions{})
+	rows := after.SyncOwner().SnapshotUnchecked().Torrents()
 	require.Len(t, rows, 1)
 	require.Equal(t, "After refresh", rows[0].Name)
 }

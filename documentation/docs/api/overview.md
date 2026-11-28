@@ -13,7 +13,7 @@ qui serves interactive API documentation with Swagger UI at `/api/docs`. You can
 
 ## API keys
 
-API keys give programmatic access to the qui API without session cookies. Create and manage them in Settings → API Keys.
+API keys give programmatic access to the qui API without session cookies. Create and manage them in Settings → API keys. Each key holds a list of Permissions and an optional Instance limit. See [API key permissions](./permissions.md).
 
 Each key belongs to the user who creates it. Its area permissions (read, run, or write) and optional instance limit further restrict that user's access. A key never grants access to an instance or operation that its owner cannot use. Standard users manage only their own keys; administrators can manage all keys. Existing keys retain their owner and receive all area permissions on upgrade.
 
@@ -44,4 +44,4 @@ In a delta, omitted counts and preferences retain their previous values. Explici
 
 - qui shows an API key only once, at creation. Save it in a safe place.
 - You can revoke each key on its own. Other keys remain active.
-- A Browser-only route accepts only a signed-in browser and returns `403 API key not allowed; use the web UI` to a key. When authentication is disabled, qui ignores API keys and these routes accept the request. The Browser-only routes include API key management, client proxy API key management, account management and switching, instance sharing, system update and restart, binary upload, the SSH credential and host-key routes of an instance, change password, logout, and external program create, update, and delete.
+- A key can reach only the routes that its [Permissions](./permissions.md) allow. A Browser-only route refuses every key and returns `403 API key not allowed; use the web UI`. When authentication is disabled, qui ignores API keys, so Permissions, Instance limits, and this refusal do not apply. The Browser-only routes include API key management, client proxy API key management, account management and switching, instance sharing, system update and restart, binary upload, the SSH credential and host-key routes of an instance, change password, logout, and external program create, update, and delete.

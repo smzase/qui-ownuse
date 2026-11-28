@@ -174,8 +174,6 @@ func ValidateNotifiarrAPIKey(ctx context.Context, rawURL string) error {
 	return nil
 }
 
-// BuildNotifiarrTestPayload formats a synthetic event for the manual payload generator.
-// It uses no stores or network services and returns nil for events with no title or message.
 func BuildNotifiarrTestPayload(event Event) (json.RawMessage, error) {
 	var s Service
 	ctx := context.Background()
@@ -386,8 +384,6 @@ func (s *Service) buildNotifiarrAPIData(ctx context.Context, event Event, title,
 		return o
 	}()
 
-	// Prefer a single stable shape for templates: always emit error_messages (a list).
-	// error_message intentionally omitted; use error_messages only.
 	errors := normalizeErrorMessages(event.ErrorMessages)
 	if msg := strings.TrimSpace(event.ErrorMessage); msg != "" {
 		if len(errors) == 0 {

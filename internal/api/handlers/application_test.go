@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/autobrr/qui/internal/buildinfo"
 	"github.com/autobrr/qui/internal/config"
 	"github.com/autobrr/qui/internal/domain"
+	"github.com/autobrr/qui/internal/experimental"
 )
 
 func TestApplicationHandler_GetInfo(t *testing.T) {
@@ -32,6 +35,7 @@ func TestApplicationHandler_GetInfo(t *testing.T) {
 	appCfg.Config.OIDCEnabled = true
 	appCfg.Config.OIDCDisableBuiltInLogin = true
 	appCfg.Config.OIDCIssuer = "https://id.example.com/realms/main"
+	appCfg.PublishConfig()
 
 	origVersion := buildinfo.Version
 	origCommit := buildinfo.Commit
@@ -47,7 +51,10 @@ func TestApplicationHandler_GetInfo(t *testing.T) {
 	buildinfo.Date = "2026-03-02T10:00:00Z"
 
 	startedAt := time.Now().Add(-42 * time.Second).UTC()
-	handler := NewApplicationHandler(appCfg, startedAt)
+	handler := NewApplicationHandler(appCfg, experimental.NewWithKnown(
+		[]experimental.Feature{"testAlpha", "testBravo"},
+		[]string{"testBravo", "nothing"},
+	), startedAt)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/application/info", nil)
 	rec := httptest.NewRecorder()
@@ -73,14 +80,44 @@ func TestApplicationHandler_GetInfo(t *testing.T) {
 	require.Equal(t, appCfg.GetDatabasePath(), resp.Database.Target)
 	require.Positive(t, resp.UptimeSeconds)
 	require.Equal(t, startedAt.Format(time.RFC3339), resp.StartedAt)
+	require.Equal(t, []string{"testBravo"}, resp.ExperimentalFeatures)
+}
+
+func TestApplicationHandler_GetInfoListsNoExperimentalFeatureAsEmptyList(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, config.WriteDefaultConfig(configPath))
+	appCfg, err := config.New(configPath, "test-version")
+	require.NoError(t, err)
+	handler := NewApplicationHandler(appCfg, experimental.NewWithKnown([]experimental.Feature{"testAlpha"}, nil), time.Now())
+
+	rec := httptest.NewRecorder()
+	handler.GetInfo(rec, httptest.NewRequest(http.MethodGet, "/api/application/info", nil))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Contains(t, rec.Body.String(), `"experimentalFeatures":[]`)
 }
 
 func TestPostgresTarget_DSNRemovesCredentials(t *testing.T) {
-	target := postgresTarget(&domain.Config{
-		DatabaseDSN: "postgres://db.example.com:5432/qui_prod?sslmode=require",
-	})
+	for _, kv := range os.Environ() {
+		if name, _, _ := strings.Cut(kv, "="); strings.HasPrefix(name, "PG") {
+			t.Setenv(name, "")
+		}
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("APPDATA", t.TempDir())
 
-	require.Equal(t, "db.example.com:5432/qui_prod", target)
+	for _, tc := range []struct {
+		name, dsn, want string
+	}{
+		{name: "URL", dsn: "postgres://db.example.com:5432/qui_prod?sslmode=require", want: "db.example.com:5432/qui_prod"},
+		{name: "URL with a login and no port", dsn: "postgres://qui:hunter2@db.example.com/qui_prod", want: "db.example.com:5432/qui_prod"},
+		{name: "key/value", dsn: "host=db.example.com port=6432 user=qui password=hunter2 dbname=qui_prod", want: "db.example.com:6432/qui_prod"},
+		{name: "IPv6 host", dsn: "host=::1 user=qui password=hunter2 dbname=qui_prod", want: "[::1]:5432/qui_prod"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, postgresTarget(&domain.Config{DatabaseDSN: tc.dsn}))
+		})
+	}
 }
 
 func TestAuthMode(t *testing.T) {

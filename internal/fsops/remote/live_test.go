@@ -26,9 +26,6 @@ import (
 	"github.com/autobrr/qui/pkg/hardlinktree"
 )
 
-// liveCreds is fakeCreds for a real host: the key comes from a file and the
-// pin is learned on first contact, since nothing in qui reaches these methods
-// until #2942 and a hand-run test is the only route to a seedbox.
 type liveCreds struct {
 	key  string
 	pin  []byte
@@ -51,11 +48,6 @@ func (c liveCreds) GetHostKeyPin(*models.Instance) ([]byte, error) {
 	return c.pin, nil
 }
 
-// TestLive_WriteOperations is the field test for #2725. It runs only with
-// QUI_SFTP_LIVE_HOST (host or host:port), QUI_SFTP_LIVE_USER and
-// QUI_SFTP_LIVE_KEY (private key file) set, works in a fresh child of
-// QUI_SFTP_LIVE_DIR (default qui-fsops-live-test, relative to the sftp home)
-// and removes that child.
 func TestLive_WriteOperations(t *testing.T) {
 	hostPort, user, keyFile := os.Getenv("QUI_SFTP_LIVE_HOST"), os.Getenv("QUI_SFTP_LIVE_USER"), os.Getenv("QUI_SFTP_LIVE_KEY")
 	if hostPort == "" || user == "" || keyFile == "" {
@@ -86,8 +78,6 @@ func TestLive_WriteOperations(t *testing.T) {
 	require.NoError(t, err)
 
 	base := cmp.Or(os.Getenv("QUI_SFTP_LIVE_DIR"), "qui-fsops-live-test")
-	// A fresh child, so the recursive cleanup never reaches what base held
-	// before; a run that dies mid-way leaves its own child behind.
 	root := path.Join(base, "run-"+rand.Text())
 	t.Cleanup(func() {
 		require.NoError(t, b.Remove(context.WithoutCancel(ctx), root, fsops.RemoveOptions{Recursive: true}))
@@ -143,8 +133,6 @@ func TestLive_WriteOperations(t *testing.T) {
 			require.ErrorIs(t, err, fs.ErrNotExist)
 		})
 		step("hardlinktree forced failure", func() {
-			// The second target is pre-created, so the first link must be
-			// rolled back and the stranger left alone.
 			require.NoError(t, b.MkdirAll(ctx, path.Dir(plan.Files[1].TargetPath), fsutil.ContentDirMode))
 			writeRemote(plan.Files[1].TargetPath)
 			_, err := b.HardlinkTree(ctx, plan)
@@ -162,8 +150,6 @@ func TestLive_WriteOperations(t *testing.T) {
 		writeRemote(path.Join(keep, "precious"))
 		writeRemote(path.Join(orphan, "a", "f1"))
 		writeRemote(path.Join(orphan, "f2"))
-		// An absolute target: a relative one resolves from the link's own
-		// directory and would dangle.
 		target, err := client.RealPath(keep)
 		require.NoError(t, err)
 		require.NoError(t, client.Symlink(target, path.Join(orphan, "a", "linkdir")))

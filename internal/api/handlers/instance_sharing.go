@@ -44,7 +44,7 @@ func (h *InstancesHandler) ListInstanceShares(w http.ResponseWriter, r *http.Req
 		RespondError(w, http.StatusInternalServerError, "Failed to list shares")
 		return
 	}
-	RespondJSON(w, http.StatusOK, shares)
+	RespondJSON(w, r, http.StatusOK, shares)
 }
 func (h *InstancesHandler) ShareInstance(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
@@ -90,7 +90,7 @@ func (h *InstancesHandler) ShareInstance(w http.ResponseWriter, r *http.Request)
 		RespondError(w, http.StatusBadRequest, "Failed to share instance")
 		return
 	}
-	RespondJSON(w, http.StatusOK, map[string]string{"message": "Instance shared"})
+	RespondJSON(w, r, http.StatusOK, map[string]string{"message": "Instance shared"})
 }
 
 func (h *InstancesHandler) ShareInstances(w http.ResponseWriter, r *http.Request) {
@@ -158,7 +158,7 @@ func (h *InstancesHandler) ShareInstances(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, map[string]string{"message": "Instances shared"})
+	RespondJSON(w, r, http.StatusOK, map[string]string{"message": "Instances shared"})
 }
 func (h *InstancesHandler) UnshareInstance(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(chi.URLParam(r, "instanceID"))
@@ -184,5 +184,5 @@ func (h *InstancesHandler) UnshareInstance(w http.ResponseWriter, r *http.Reques
 		RespondError(w, http.StatusInternalServerError, "Failed to remove share")
 		return
 	}
-	RespondJSON(w, http.StatusOK, map[string]string{"message": "Instance share removed"})
+	RespondJSON(w, r, http.StatusOK, map[string]string{"message": "Instance share removed"})
 }

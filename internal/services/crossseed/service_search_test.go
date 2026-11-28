@@ -18,6 +18,8 @@ import (
 	"github.com/autobrr/go-torrent/bencode"
 	"github.com/stretchr/testify/require"
 
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/stringutils"
 
 	"github.com/autobrr/qui/internal/models"
@@ -64,7 +66,7 @@ func (s *failingEnabledIndexerStore) Get(_ context.Context, id int) (*models.Tor
 			return indexer, nil
 		}
 	}
-	return nil, nil
+	return nil, models.ErrTorznabIndexerNotFound
 }
 
 func (s *failingEnabledIndexerStore) List(context.Context) ([]*models.TorznabIndexer, error) {
@@ -147,9 +149,6 @@ func TestLookupARRExternalIDsSkipsTypedNilARRService(t *testing.T) {
 }
 
 func TestLookupARRExternalIDsNoInstancesIsNotDegraded(t *testing.T) {
-	// A (nil, nil) lookup result means no enabled ARR instance covers the
-	// content type — installs without ARR must not see a degradation banner
-	// on every search.
 	spy := &spyARRLookupService{}
 	svc := &Service{arrService: spy}
 
@@ -187,10 +186,19 @@ func TestLookupARRExternalIDsMapsContentType(t *testing.T) {
 		contentType     string
 		wantContentType arr.ContentType
 		lookupErr       error
+		incomplete      bool
 		wantResult      bool
 		wantCalled      bool
 		wantDegraded    string
 	}{
+		{
+			name:            "a partial answer is not degraded",
+			contentType:     "movie",
+			wantContentType: arr.ContentTypeMovie,
+			incomplete:      true,
+			wantResult:      true,
+			wantCalled:      true,
+		},
 		{
 			name:            "movie maps to Radarr",
 			contentType:     "movie",
@@ -239,6 +247,7 @@ func TestLookupARRExternalIDsMapsContentType(t *testing.T) {
 				result: &arr.ExternalIDsResult{
 					IDs:         ids,
 					ContentType: tt.wantContentType,
+					Incomplete:  tt.incomplete,
 					Source:      "parse",
 				},
 				err: tt.lookupErr,
@@ -303,7 +312,6 @@ func TestGazelleTorznabIndexers_DoesNotMatchGenericRedName(t *testing.T) {
 func TestBuildGazelleClientSet_LoadsSettingsOnce(t *testing.T) {
 	ctx := context.Background()
 
-	// Store is required for buildGazelleClientSet, but keys can be missing for this test.
 	db := testdb.NewMigratedSQLite(t, "crossseed-gazelle-client-cache")
 
 	key := make([]byte, 32)
@@ -440,8 +448,7 @@ func TestRefreshSearchQueue_TorznabDisabledCountsAllSources(t *testing.T) {
 	state := &searchRunState{
 		run: run,
 		opts: SearchRunOptions{
-			InstanceID:     instance.ID,
-			DisableTorznab: true,
+			InstanceID: instance.ID,
 		},
 		gazelleClients: &gazelleClientSet{byHost: map[string]*gazellemusic.Client{"redacted.sh": nil}},
 	}
@@ -469,7 +476,6 @@ func TestRefreshSearchQueue_TorznabDisabledSkipsAlreadyCrossSeeded(t *testing.T)
 	instance, err := instanceStore.Create(ctx, models.ClientTypeQbittorrent, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
 	require.NoError(t, err)
 
-	// Minimal torrent bytes; "source" flag hashing is based on info dict.
 	torrentDict := map[string]any{
 		"announce": "https://flacsfor.me/abc/announce",
 		"info": map[string]any{
@@ -480,8 +486,7 @@ func TestRefreshSearchQueue_TorznabDisabledSkipsAlreadyCrossSeeded(t *testing.T)
 	torrentBytes, err := bencode.Marshal(torrentDict)
 	require.NoError(t, err)
 
-	// The seeded OPS copy is an Apollo-era upload, so it carries the APL flag.
-	hashes, err := gazellemusic.KnownTrackers["orpheus.network"].TargetHashes(torrentBytes)
+	hashes, err := mustGazelleSite(t, "orpheus.network").TargetHashes(torrentBytes)
 	require.NoError(t, err)
 	require.Len(t, hashes, 2)
 	expectedTargetHash := hashes[1]
@@ -509,7 +514,7 @@ func TestRefreshSearchQueue_TorznabDisabledSkipsAlreadyCrossSeeded(t *testing.T)
 				},
 			},
 			exportedTorrent:    torrentBytes,
-			expectedTargetHash: expectedTargetHash,
+			expectedTargetHash: expectedTargetHash.String(),
 		},
 	}
 
@@ -526,13 +531,10 @@ func TestRefreshSearchQueue_TorznabDisabledSkipsAlreadyCrossSeeded(t *testing.T)
 	})
 	require.NoError(t, err)
 
-	// Without a client for the target the Gazelle leg is never due, and the
-	// skip would come from that rather than from the seeded hash.
 	state := &searchRunState{
 		run: run,
 		opts: SearchRunOptions{
-			InstanceID:     instance.ID,
-			DisableTorznab: true,
+			InstanceID: instance.ID,
 		},
 		gazelleClients: &gazelleClientSet{byHost: map[string]*gazellemusic.Client{"orpheus.network": nil}},
 	}
@@ -602,8 +604,6 @@ func TestStartSearchRun_AllowsGazelleOnlyWhenTorznabUnavailable(t *testing.T) {
 	instance, err := instanceStore.Create(ctx, models.ClientTypeQbittorrent, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
 	require.NoError(t, err)
 
-	// Seeded Torrent Search should be able to start even with no Torznab indexers configured,
-	// as long as Gazelle matching is enabled.
 	_, err = store.UpsertSettings(ctx, &models.CrossSeedAutomationSettings{
 		GazelleEnabled: true,
 		RedactedAPIKey: "red-key",
@@ -638,7 +638,7 @@ func TestStartSearchRun_AllowsGazelleOnlyWhenTorznabUnavailable(t *testing.T) {
 	require.Equal(t, models.CrossSeedSearchRunStatusSuccess, loaded.Status)
 }
 
-func TestStartSearchRun_DisableTorznabRequiresGazelle(t *testing.T) {
+func TestStartSearchRun_RedOpsPickRequiresAnAPIKey(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, "crossseed-start-disable-torznab")
 
@@ -663,14 +663,15 @@ func TestStartSearchRun_DisableTorznabRequiresGazelle(t *testing.T) {
 	}
 
 	_, err = svc.StartSearchRun(ctx, SearchRunOptions{
-		InstanceID:     instance.ID,
-		DisableTorznab: true,
+		InstanceID: instance.ID,
+		SitePick:   models.SitePick{GazelleSites: []string{"redacted.sh"}},
 	})
-	require.Error(t, err)
 	require.ErrorIs(t, err, ErrInvalidRequest)
+	require.ErrorIs(t, err, errGazellePickNoKey)
+	require.Equal(t, scheduleBlockedGazellePickNoKey, scheduleBlockedReason(err))
 }
 
-func TestStartSearchRun_DisableTorznabRequiresDecryptableGazelleKey(t *testing.T) {
+func TestStartSearchRun_RedOpsPickRequiresDecryptableGazelleKey(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, "crossseed-start-disable-torznab-decryptable")
 	key := make([]byte, 32)
@@ -702,14 +703,14 @@ func TestStartSearchRun_DisableTorznabRequiresDecryptableGazelleKey(t *testing.T
 		stringNormalizer: stringutils.NewDefaultNormalizer(),
 	}
 	_, err = svc.StartSearchRun(ctx, SearchRunOptions{
-		InstanceID:     instance.ID,
-		DisableTorznab: true,
+		InstanceID: instance.ID,
+		SitePick:   models.SitePick{GazelleSites: []string{"redacted.sh"}},
 	})
-	require.Error(t, err)
 	require.ErrorIs(t, err, ErrInvalidRequest)
+	require.ErrorIs(t, err, errGazellePickNoKey)
 }
 
-func TestStartSearchRun_DisableTorznabSkipsJackettProbe(t *testing.T) {
+func TestStartSearchRun_RedOpsPickSkipsJackettProbe(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, "crossseed-start-disable-torznab-jackett-probe")
 
@@ -741,8 +742,8 @@ func TestStartSearchRun_DisableTorznabSkipsJackettProbe(t *testing.T) {
 	}
 
 	run, err := svc.StartSearchRun(ctx, SearchRunOptions{
-		InstanceID:     instance.ID,
-		DisableTorznab: true,
+		InstanceID: instance.ID,
+		SitePick:   models.SitePick{GazelleSites: []string{"redacted.sh"}},
 	})
 	require.NoError(t, err)
 	require.NotNil(t, run)
@@ -846,7 +847,7 @@ func TestStartSearchRun_JackettProbeFailureRequiresGazelle(t *testing.T) {
 	require.ErrorContains(t, err, "failed to load enabled torznab indexers")
 }
 
-func TestStartSearchRun_DisableTorznabUsesGazelleRunIntervalFloor(t *testing.T) {
+func TestStartSearchRun_RedOpsPickKeepsATenSecondInterval(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, "crossseed-start-disable-torznab-interval")
 
@@ -878,25 +879,35 @@ func TestStartSearchRun_DisableTorznabUsesGazelleRunIntervalFloor(t *testing.T) 
 
 	run, err := svc.StartSearchRun(ctx, SearchRunOptions{
 		InstanceID:      instance.ID,
-		DisableTorznab:  true,
-		IntervalSeconds: 0,
+		SitePick:        models.SitePick{GazelleSites: []string{"redacted.sh"}},
+		IntervalSeconds: 10,
 	})
 	require.NoError(t, err)
 	require.NotNil(t, run)
-	require.Equal(t, minSearchIntervalSecondsGazelleOnly, run.IntervalSeconds)
+	require.Equal(t, 10, run.IntervalSeconds)
 
 	require.Eventually(t, func() bool {
-		loaded, loadErr := store.GetSearchRun(ctx, run.ID)
-		if loadErr != nil || loaded == nil {
-			return false
-		}
-		return loaded.Status != models.CrossSeedSearchRunStatusRunning
-	}, 3*time.Second, 25*time.Millisecond)
+		svc.searchMu.RLock()
+		defer svc.searchMu.RUnlock()
+		return svc.searchCancel == nil
+	}, 3*time.Second, 25*time.Millisecond, "the first run releases its slot")
 
 	loaded, err := store.GetSearchRun(ctx, run.ID)
 	require.NoError(t, err)
 	require.NotNil(t, loaded)
-	require.Equal(t, minSearchIntervalSecondsGazelleOnly, loaded.IntervalSeconds)
+	require.Equal(t, 10, loaded.IntervalSeconds)
+
+	below, err := svc.StartSearchRun(ctx, SearchRunOptions{
+		InstanceID:      instance.ID,
+		SitePick:        models.SitePick{GazelleSites: []string{"redacted.sh"}},
+		IntervalSeconds: 1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, minSearchIntervalSecondsGazelleOnly, below.IntervalSeconds, "the run loop waits at least the RED/OPS floor")
+	require.Eventually(t, func() bool {
+		loaded, loadErr := store.GetSearchRun(ctx, below.ID)
+		return loadErr == nil && loaded != nil && loaded.Status != models.CrossSeedSearchRunStatusRunning
+	}, 3*time.Second, 25*time.Millisecond)
 }
 
 func TestStartSearchRun_TorznabKeepsConservativeIntervalFloor(t *testing.T) {
@@ -948,27 +959,6 @@ func TestStartSearchRun_TorznabKeepsConservativeIntervalFloor(t *testing.T) {
 	require.Equal(t, minSearchIntervalSecondsTorznab, loaded.IntervalSeconds)
 }
 
-func TestSearchRunLoopInterval(t *testing.T) {
-	t.Parallel()
-
-	require.Equal(
-		t,
-		time.Duration(minSearchIntervalSecondsTorznab+60)*time.Second,
-		searchRunLoopInterval(SearchRunOptions{
-			IntervalSeconds: minSearchIntervalSecondsTorznab + 60,
-			DisableTorznab:  false,
-		}),
-	)
-	require.Equal(
-		t,
-		time.Duration(minSearchIntervalSecondsGazelleOnly)*time.Second,
-		searchRunLoopInterval(SearchRunOptions{
-			IntervalSeconds: 1,
-			DisableTorznab:  true,
-		}),
-	)
-}
-
 func TestGetSearchRunStatus_ReportsEffectiveInterval(t *testing.T) {
 	t.Parallel()
 
@@ -980,7 +970,6 @@ func TestGetSearchRunStatus_ReportsEffectiveInterval(t *testing.T) {
 			},
 			opts: SearchRunOptions{
 				IntervalSeconds: minSearchIntervalSecondsTorznab + 30,
-				DisableTorznab:  true,
 			},
 		},
 	}
@@ -996,10 +985,10 @@ type queueTestSyncManager struct {
 	torrents []qbt.Torrent
 }
 
-func (f *queueTestSyncManager) GetTorrents(_ context.Context, _ int, _ qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
+func (f *queueTestSyncManager) GetTorrentRefs(_ context.Context, _ int, _ internalqb.TorrentRefFilter) ([]*qbt.Torrent, error) {
 	copied := make([]qbt.Torrent, len(f.torrents))
 	copy(copied, f.torrents)
-	return copied, nil
+	return testTorrentRefs(copied), nil
 }
 
 func (f *queueTestSyncManager) GetTorrentFilesBatch(_ context.Context, _ int, _ []string) (map[string]qbt.TorrentFiles, error) {
@@ -1010,7 +999,7 @@ func (*queueTestSyncManager) ExportTorrent(context.Context, int, string) ([]byte
 	return nil, "", "", errors.New("not implemented")
 }
 
-func (*queueTestSyncManager) HasTorrentByAnyHash(context.Context, int, []string) (*qbt.Torrent, bool, error) {
+func (*queueTestSyncManager) HasTorrentByAnyHash(context.Context, int, []infohash.Hash) (*qbt.Torrent, bool, error) {
 	return nil, false, nil
 }
 
@@ -1047,7 +1036,7 @@ func (*queueTestSyncManager) ExtractDomainFromURL(raw string) string {
 	return strings.ToLower(host)
 }
 
-func (*queueTestSyncManager) GetQBittorrentSyncManager(context.Context, int) (*qbt.SyncManager, error) {
+func (*queueTestSyncManager) GetSyncOwner(context.Context, int) (*syncowner.Owner, error) {
 	return nil, nil
 }
 
@@ -1078,12 +1067,13 @@ type gazelleSkipHashSyncManager struct {
 	expectedTargetHash     string
 	cachedInstanceTorrents []internalqb.CrossInstanceTorrentView
 	cachedInstanceCalls    int
+	exportCalls            int
 }
 
-func (g *gazelleSkipHashSyncManager) GetTorrents(_ context.Context, _ int, _ qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
+func (g *gazelleSkipHashSyncManager) GetTorrentRefs(_ context.Context, _ int, _ internalqb.TorrentRefFilter) ([]*qbt.Torrent, error) {
 	copied := make([]qbt.Torrent, len(g.torrents))
 	copy(copied, g.torrents)
-	return copied, nil
+	return testTorrentRefs(copied), nil
 }
 
 func (g *gazelleSkipHashSyncManager) GetTorrentFilesBatch(_ context.Context, _ int, hashes []string) (map[string]qbt.TorrentFiles, error) {
@@ -1098,12 +1088,13 @@ func (g *gazelleSkipHashSyncManager) GetTorrentFilesBatch(_ context.Context, _ i
 }
 
 func (g *gazelleSkipHashSyncManager) ExportTorrent(context.Context, int, string) ([]byte, string, string, error) {
+	g.exportCalls++
 	return g.exportedTorrent, "", "", nil
 }
 
-func (g *gazelleSkipHashSyncManager) HasTorrentByAnyHash(_ context.Context, _ int, hashes []string) (*qbt.Torrent, bool, error) {
+func (g *gazelleSkipHashSyncManager) HasTorrentByAnyHash(_ context.Context, _ int, hashes []infohash.Hash) (*qbt.Torrent, bool, error) {
 	for _, h := range hashes {
-		if strings.EqualFold(strings.TrimSpace(h), strings.TrimSpace(g.expectedTargetHash)) {
+		if h.Is(g.expectedTargetHash) {
 			return &qbt.Torrent{Hash: g.expectedTargetHash, Name: "already-there"}, true, nil
 		}
 	}
@@ -1146,7 +1137,7 @@ func (*gazelleSkipHashSyncManager) ExtractDomainFromURL(raw string) string {
 	return strings.ToLower(host)
 }
 
-func (*gazelleSkipHashSyncManager) GetQBittorrentSyncManager(context.Context, int) (*qbt.SyncManager, error) {
+func (*gazelleSkipHashSyncManager) GetSyncOwner(context.Context, int) (*syncowner.Owner, error) {
 	return nil, nil
 }
 
@@ -1204,13 +1195,13 @@ func TestSearchTorrentMatches_GazelleSourceWithoutBackendsReturnsError(t *testin
 		},
 	}
 
-	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, sourceHash, TorrentSearchOptions{})
+	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, mustParseHash(t, sourceHash), TorrentSearchOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Empty(t, resp.Results)
 }
 
-func TestSearchTorrentMatches_DisableTorznabWithoutGazelleReturnsError(t *testing.T) {
+func TestSearchTorrentMatches_RedOpsPickWithoutGazelleReturnsError(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, "crossseed-gazelle-disable-torznab-no-gazelle")
 
@@ -1244,10 +1235,9 @@ func TestSearchTorrentMatches_DisableTorznabWithoutGazelleReturnsError(t *testin
 		},
 	}
 
-	_, err = svc.SearchTorrentMatches(ctx, instance.ID, sourceHash, TorrentSearchOptions{DisableTorznab: true})
-	require.Error(t, err)
+	_, err = svc.SearchTorrentMatches(ctx, instance.ID, mustParseHash(t, sourceHash), TorrentSearchOptions{SitePick: models.SitePick{GazelleSites: []string{"orpheus.network", "redacted.sh"}}})
 	require.ErrorIs(t, err, ErrInvalidRequest)
-	require.Contains(t, err.Error(), "gazelle")
+	require.ErrorIs(t, err, errGazellePickNoKey)
 }
 func TestSearchTorrentMatches_GazelleConfiguredWithoutTargetLookupReturnsNoBackendErrors(t *testing.T) {
 	ctx := context.Background()
@@ -1265,8 +1255,6 @@ func TestSearchTorrentMatches_GazelleConfiguredWithoutTargetLookupReturnsNoBacke
 	instance, err := instanceStore.Create(ctx, models.ClientTypeQbittorrent, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
 	require.NoError(t, err)
 
-	// Only RED key configured: RED-sourced torrents need OPS as the target, so Gazelle
-	// is globally configured but not usable for this source.
 	_, err = store.UpsertSettings(ctx, &models.CrossSeedAutomationSettings{
 		GazelleEnabled: true,
 		RedactedAPIKey: "red-key",
@@ -1299,18 +1287,17 @@ func TestSearchTorrentMatches_GazelleConfiguredWithoutTargetLookupReturnsNoBacke
 		},
 	}
 
-	// A key for another RED/OPS site makes a missing target key a skip, not an error.
-	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, sourceHash, TorrentSearchOptions{DisableTorznab: true})
+	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, mustParseHash(t, sourceHash), TorrentSearchOptions{SitePick: models.SitePick{GazelleSites: []string{"orpheus.network", "redacted.sh"}}})
 	require.NoError(t, err)
 	require.Empty(t, resp.Results)
 
-	resp, err = svc.SearchTorrentMatches(ctx, instance.ID, sourceHash, TorrentSearchOptions{})
+	resp, err = svc.SearchTorrentMatches(ctx, instance.ID, mustParseHash(t, sourceHash), TorrentSearchOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Empty(t, resp.Results)
 }
 
-func TestSearchTorrentMatches_GazelleTargetHashSkipReturnsNoBackendWithoutTorznab(t *testing.T) {
+func TestSearchTorrentMatches_GazelleTargetHashSkipReturnsNoBackendForARedOpsPick(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, "crossseed-gazelle-skip-hash")
 
@@ -1325,7 +1312,6 @@ func TestSearchTorrentMatches_GazelleTargetHashSkipReturnsNoBackendWithoutTorzna
 	instance, err := instanceStore.Create(ctx, models.ClientTypeQbittorrent, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
 	require.NoError(t, err)
 
-	// Enable Gazelle and set OPS key (needed when source is RED and target is OPS).
 	_, err = store.UpsertSettings(ctx, &models.CrossSeedAutomationSettings{
 		GazelleEnabled: true,
 		OrpheusAPIKey:  "ops-key",
@@ -1333,7 +1319,6 @@ func TestSearchTorrentMatches_GazelleTargetHashSkipReturnsNoBackendWithoutTorzna
 	})
 	require.NoError(t, err)
 
-	// Minimal torrent bytes; "source" flag hashing is based on info dict.
 	torrentDict := map[string]any{
 		"announce": "https://flacsfor.me/abc/announce",
 		"info": map[string]any{
@@ -1352,7 +1337,6 @@ func TestSearchTorrentMatches_GazelleTargetHashSkipReturnsNoBackendWithoutTorzna
 	sourceHash := "223759985c562a644428312c8cd3585d04686847"
 	sourceHashNorm := strings.ToLower(sourceHash)
 
-	// Stub keeps a broken skip from reaching the live tracker.
 	stubGazelleMatchLookup(t)
 
 	svc := &Service{
@@ -1380,14 +1364,12 @@ func TestSearchTorrentMatches_GazelleTargetHashSkipReturnsNoBackendWithoutTorzna
 		},
 	}
 
-	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, sourceHash, TorrentSearchOptions{})
+	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, mustParseHash(t, sourceHash), TorrentSearchOptions{})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Empty(t, resp.Results)
 }
 
-// The per-torrent search has the same skip: a seeded copy under any of the
-// target's hashes means no remote lookup.
 func TestSearchGazelleMatches_SkipsWhenLegacyTargetHashExistsLocally(t *testing.T) {
 	sourceHash := "223759985c562a644428312c8cd3585d04686847"
 	sourceTorrent := &qbt.Torrent{
@@ -1408,7 +1390,7 @@ func TestSearchGazelleMatches_SkipsWhenLegacyTargetHashExistsLocally(t *testing.
 		},
 	})
 	require.NoError(t, err)
-	hashes, err := gazellemusic.KnownTrackers["orpheus.network"].TargetHashes(torrentBytes)
+	hashes, err := mustGazelleSite(t, "orpheus.network").TargetHashes(torrentBytes)
 	require.NoError(t, err)
 	require.Len(t, hashes, 2)
 	aplHash := hashes[1]
@@ -1433,19 +1415,17 @@ func TestSearchGazelleMatches_SkipsWhenLegacyTargetHashExistsLocally(t *testing.
 			torrents:           []qbt.Torrent{*sourceTorrent},
 			filesByHash:        map[string]qbt.TorrentFiles{strings.ToLower(sourceHash): sourceFiles},
 			exportedTorrent:    torrentBytes,
-			expectedTargetHash: aplHash,
+			expectedTargetHash: aplHash.String(),
 		},
 	}
 
-	outcome := svc.searchGazelleMatches(t.Context(), 1, sourceTorrent, sourceFiles, []string{"orpheus.network"}, clients)
-	require.Empty(t, outcome.results)
-	require.True(t, outcome.lookupCompleted, "nothing to look up counts as done, so the cooldown is stamped")
-	require.False(t, outcome.remoteRequestsMade)
-	require.Equal(t, 0, callCount, "an APL-flagged OPS copy already seeded must skip the remote lookup")
+	lookups, cooldownDue := lookupGazelleCooldownForTest(t, svc, sourceTorrent, sourceFiles, clients)
+	require.Equal(t, GazelleReasonAlreadySeeded, gazelleLookupOf(t, lookups, "orpheus.network").Reason, "an APL-flagged OPS copy already seeded must skip the remote lookup")
+	require.True(t, cooldownDue, "nothing to look up counts as done, so the cooldown is stamped")
+	require.False(t, gazelleRequestsSent(lookups))
+	require.Equal(t, 0, callCount)
 }
 
-// A lookup that failed made a remote request (so the run still paces) but did
-// not complete (so the torrent's Gazelle cooldown is not stamped).
 func TestSearchGazelleMatches_FailedLookupDoesNotComplete(t *testing.T) {
 	stubGazelleMatchLookupError(t, errors.New("API error: rate limit exceeded"))
 	sourceHash := "223759985c562a644428312c8cd3585d04686847"
@@ -1471,14 +1451,15 @@ func TestSearchGazelleMatches_FailedLookupDoesNotComplete(t *testing.T) {
 		},
 	}
 
-	outcome := svc.searchGazelleMatches(t.Context(), 1, sourceTorrent, sourceFiles, []string{"orpheus.network"}, clients)
-	require.Empty(t, outcome.results)
-	require.True(t, outcome.remoteRequestsMade)
-	require.False(t, outcome.lookupCompleted)
+	lookups, cooldownDue := lookupGazelleCooldownForTest(t, svc, sourceTorrent, sourceFiles, clients)
+	ops := gazelleLookupOf(t, lookups, "orpheus.network")
+	require.Equal(t, GazelleFailed, ops.Status)
+	require.Equal(t, GazelleReasonError, ops.Reason)
+	require.Contains(t, ops.Detail, "rate limit exceeded")
+	require.True(t, gazelleRequestsSent(lookups), "the run still paces after a failed request")
+	require.False(t, cooldownDue)
 }
 
-// A non-OPS/RED source with both keys looks up both sites. One site
-// answering does not make the torrent done while the other site failed.
 func TestSearchGazelleMatches_OneFailedTargetIsNotCompleted(t *testing.T) {
 	sourceTorrent := &qbt.Torrent{
 		Hash: "223759985c562a644428312c8cd3585d04686847",
@@ -1505,15 +1486,22 @@ func TestSearchGazelleMatches_OneFailedTargetIsNotCompleted(t *testing.T) {
 		findGazelleMatch = prevFindMatch
 	})
 
-	svc := &Service{}
+	svc := &Service{
+		releaseCache:     NewReleaseCache(),
+		stringNormalizer: stringutils.NewDefaultNormalizer(),
+		syncManager: &gazelleSkipHashSyncManager{
+			torrents:    []qbt.Torrent{*sourceTorrent},
+			filesByHash: map[string]qbt.TorrentFiles{strings.ToLower(sourceTorrent.Hash): sourceFiles},
+		},
+	}
 
-	outcome := svc.searchGazelleMatches(t.Context(), 1, sourceTorrent, sourceFiles, []string{"redacted.sh", "orpheus.network"}, clients)
-	require.True(t, outcome.remoteRequestsMade)
-	require.False(t, outcome.lookupCompleted, "the failed site must keep the torrent eligible")
+	lookups, cooldownDue := lookupGazelleCooldownForTest(t, svc, sourceTorrent, sourceFiles, clients)
+	require.Equal(t, GazelleNoMatch, gazelleLookupOf(t, lookups, "redacted.sh").Status)
+	require.Equal(t, GazelleFailed, gazelleLookupOf(t, lookups, "orpheus.network").Status)
+	require.False(t, cooldownDue, "the failed site must keep the torrent eligible")
 }
 
 func TestSearchGazelleMatches_SkipsWhenTargetTrackerContentExistsLocally(t *testing.T) {
-	ctx := context.Background()
 	sourceHash := "223759985c562a644428312c8cd3585d04686847"
 	sourceHashNorm := strings.ToLower(sourceHash)
 	sourceTorrent := &qbt.Torrent{
@@ -1534,7 +1522,6 @@ func TestSearchGazelleMatches_SkipsWhenTargetTrackerContentExistsLocally(t *test
 		Tracker:  "https://orpheus.network/announce",
 	}
 
-	// Minimal torrent bytes for hash extraction path.
 	torrentDict := map[string]any{
 		"announce": "https://flacsfor.me/abc/announce",
 		"info": map[string]any{
@@ -1565,7 +1552,7 @@ func TestSearchGazelleMatches_SkipsWhenTargetTrackerContentExistsLocally(t *test
 			torrents: []qbt.Torrent{*sourceTorrent},
 			filesByHash: map[string]qbt.TorrentFiles{
 				sourceHashNorm: sourceFiles,
-				normalizeHash(cachedCandidate.Hash): {
+				cachedCandidate.Hash: {
 					{Name: "Durante - LMK (2024 WF)/01 - Durante - Track.flac", Size: 123},
 				},
 			},
@@ -1582,13 +1569,88 @@ func TestSearchGazelleMatches_SkipsWhenTargetTrackerContentExistsLocally(t *test
 		},
 	}
 
-	outcome := svc.searchGazelleMatches(ctx, 1, sourceTorrent, sourceFiles, []string{"orpheus.network"}, clients)
-	require.True(t, outcome.lookupCompleted, "nothing to look up counts as done, so the cooldown is stamped")
-	require.Empty(t, outcome.results, "should skip Gazelle search when target tracker content exists locally")
-	require.Equal(t, 0, callCount, "should skip remote Gazelle lookup for matching local content")
+	lookups, cooldownDue := lookupGazelleCooldownForTest(t, svc, sourceTorrent, sourceFiles, clients)
+	require.Equal(t, GazelleReasonAlreadySeeded, gazelleLookupOf(t, lookups, "orpheus.network").Reason, "should skip Gazelle search when target tracker content exists locally")
+	require.True(t, cooldownDue, "nothing to look up counts as done, so the cooldown is stamped")
+	require.Equal(t, 0, callCount)
 }
 
-func TestSearchTorrentMatches_DisableTorznabAllowsGazellePrefilterOnlySkip(t *testing.T) {
+func TestSearchGazelleMatches_AsksSiteWhenLocalContentHoldsPartOfSource(t *testing.T) {
+	const album = "Lumen Harbor - Quiet Tides (2024) [FLAC]"
+	sourceTorrent := &qbt.Torrent{
+		Hash:     "223759985c562a644428312c8cd3585d04686847",
+		Name:     album,
+		Progress: 1.0,
+		Size:     900,
+		Tracker:  "https://flacsfor.me/abc/announce",
+	}
+	sourceFiles := qbt.TorrentFiles{
+		{Name: album + "/01 - Lumen Harbor - Low Light.flac", Size: 200},
+		{Name: album + "/02 - Lumen Harbor - Quiet Tides.flac", Size: 500},
+		{Name: album + "/03 - Lumen Harbor - Undertow.flac", Size: 200},
+	}
+	for _, track := range []struct {
+		name string
+		file int
+	}{
+		{name: "a track that is not the largest", file: 0},
+		{name: "the largest track", file: 1},
+	} {
+		t.Run(track.name, func(t *testing.T) {
+			assertGazelleAsksSiteForPartialCopy(t, sourceTorrent, sourceFiles, sourceFiles[track.file])
+		})
+	}
+}
+
+func assertGazelleAsksSiteForPartialCopy(t *testing.T, sourceTorrent *qbt.Torrent, sourceFiles qbt.TorrentFiles, partialFile qbt.TorrentFile) {
+	t.Helper()
+	partialCopy := qbt.Torrent{
+		Hash:     "c1f58f7e5c7f6f45c8f5d6f6a6c4fbb4d4f2b1a9",
+		Name:     sourceTorrent.Name,
+		Progress: 1.0,
+		Size:     partialFile.Size,
+		Tracker:  "https://orpheus.network/announce",
+	}
+	torrentBytes, err := bencode.Marshal(map[string]any{
+		"announce": sourceTorrent.Tracker,
+		"info":     map[string]any{"length": sourceTorrent.Size, "name": sourceTorrent.Name},
+	})
+	require.NoError(t, err)
+	clients, err := gazelleClientsForTest()
+	require.NoError(t, err)
+
+	callCount := 0
+	prevFindMatch := findGazelleMatch
+	findGazelleMatch = func(context.Context, *gazellemusic.Client, []byte, map[string]int64, int64) (*gazellemusic.Match, error) {
+		callCount++
+		return nil, nil
+	}
+	t.Cleanup(func() { findGazelleMatch = prevFindMatch })
+
+	svc := &Service{
+		releaseCache:     NewReleaseCache(),
+		stringNormalizer: stringutils.NewDefaultNormalizer(),
+		syncManager: &gazelleSkipHashSyncManager{
+			torrents: []qbt.Torrent{*sourceTorrent},
+			filesByHash: map[string]qbt.TorrentFiles{
+				sourceTorrent.Hash: sourceFiles,
+				partialCopy.Hash:   {partialFile},
+			},
+			cachedInstanceTorrents: []internalqb.CrossInstanceTorrentView{{
+				TorrentView:  &internalqb.TorrentView{Torrent: &partialCopy},
+				InstanceID:   1,
+				InstanceName: "Local Node",
+			}},
+			exportedTorrent: torrentBytes,
+		},
+	}
+
+	lookups := lookupGazelleForTest(t, svc, sourceTorrent, sourceFiles, clients)
+	require.Equal(t, GazelleNoMatch, gazelleLookupOf(t, lookups, "orpheus.network").Status, "one track of the album does not make OPS a Seeded tracker")
+	require.Equal(t, 1, callCount)
+}
+
+func TestSearchTorrentMatches_RedOpsPickAllowsGazellePrefilterOnlySkip(t *testing.T) {
 	ctx := context.Background()
 	db := testdb.NewMigratedSQLite(t, "crossseed-gazelle-disable-torznab-prefilter-only")
 
@@ -1630,7 +1692,6 @@ func TestSearchTorrentMatches_DisableTorznabAllowsGazellePrefilterOnlySkip(t *te
 		Tracker:  "https://orpheus.network/announce",
 	}
 
-	// Stub keeps a broken skip from reaching the live tracker.
 	stubGazelleMatchLookup(t)
 
 	svc := &Service{
@@ -1642,7 +1703,7 @@ func TestSearchTorrentMatches_DisableTorznabAllowsGazellePrefilterOnlySkip(t *te
 			torrents: []qbt.Torrent{sourceTorrent},
 			filesByHash: map[string]qbt.TorrentFiles{
 				sourceHashNorm: sourceFiles,
-				normalizeHash(cachedCandidate.Hash): {
+				cachedCandidate.Hash: {
 					{Name: "Durante - LMK (2024 WF)/01 - Durante - Track.flac", Size: 123},
 				},
 			},
@@ -1658,14 +1719,13 @@ func TestSearchTorrentMatches_DisableTorznabAllowsGazellePrefilterOnlySkip(t *te
 		},
 	}
 
-	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, sourceHash, TorrentSearchOptions{DisableTorznab: true})
+	resp, err := svc.SearchTorrentMatches(ctx, instance.ID, mustParseHash(t, sourceHash), TorrentSearchOptions{SitePick: models.SitePick{GazelleSites: []string{"orpheus.network", "redacted.sh"}}})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	require.Empty(t, resp.Results)
 }
 
 func TestSearchGazelleMatches_DoesNotSkipWhenTargetTrackerContentDoesNotMatch(t *testing.T) {
-	ctx := context.Background()
 	sourceHash := "223759985c562a644428312c8cd3585d04686847"
 	sourceHashNorm := strings.ToLower(sourceHash)
 	sourceTorrent := &qbt.Torrent{
@@ -1716,7 +1776,7 @@ func TestSearchGazelleMatches_DoesNotSkipWhenTargetTrackerContentDoesNotMatch(t 
 			torrents: []qbt.Torrent{*sourceTorrent},
 			filesByHash: map[string]qbt.TorrentFiles{
 				sourceHashNorm: sourceFiles,
-				normalizeHash(nonMatchingCachedCandidate.Hash): {
+				nonMatchingCachedCandidate.Hash: {
 					{Name: "Durante - LMK (2024 WF)/01 - Durante - Track.flac", Size: 123},
 				},
 			},
@@ -1734,10 +1794,10 @@ func TestSearchGazelleMatches_DoesNotSkipWhenTargetTrackerContentDoesNotMatch(t 
 		},
 	}
 
-	outcome := svc.searchGazelleMatches(ctx, 1, sourceTorrent, sourceFiles, []string{"orpheus.network"}, clients)
-	require.True(t, outcome.lookupCompleted)
-	require.Empty(t, outcome.results, "no matches expected with stubbed remote lookup")
-	require.Equal(t, 1, callCount, "should attempt Gazelle lookup when local content is on non-target tracker")
+	lookups, cooldownDue := lookupGazelleCooldownForTest(t, svc, sourceTorrent, sourceFiles, clients)
+	require.Equal(t, GazelleNoMatch, gazelleLookupOf(t, lookups, "orpheus.network").Status, "should attempt Gazelle lookup when local content is on non-target tracker")
+	require.True(t, cooldownDue)
+	require.Equal(t, 1, callCount)
 }
 
 func TestSearchRunLoop_GazelleOnly_DoesNotSleepWhenLookupSkippedByLocalPrefilter(t *testing.T) {
@@ -1809,12 +1869,11 @@ func TestSearchRunLoop_GazelleOnly_DoesNotSleepWhenLookupSkippedByLocalPrefilter
 		Results:         []models.CrossSeedSearchResult{},
 	})
 	require.NoError(t, err)
-	// A 60 s interval outlasts the 5 s guard, so a wrong sleep fails the test.
 	state := &searchRunState{
 		run:  run,
-		opts: SearchRunOptions{InstanceID: instance.ID, DisableTorznab: true, IntervalSeconds: 60},
-		queue: []qbt.Torrent{
-			sourceTorrent,
+		opts: SearchRunOptions{InstanceID: instance.ID, IntervalSeconds: 60},
+		queue: []*qbt.Torrent{
+			&sourceTorrent,
 		},
 	}
 
@@ -1936,9 +1995,9 @@ func TestSearchRunLoop_GazelleOnly_SleepsOnlyAfterLookupAttempted(t *testing.T) 
 	require.NoError(t, err)
 	state := &searchRunState{
 		run:  run,
-		opts: SearchRunOptions{InstanceID: instance.ID, DisableTorznab: true, IntervalSeconds: 1},
-		queue: []qbt.Torrent{
-			sourceTorrent,
+		opts: SearchRunOptions{InstanceID: instance.ID, IntervalSeconds: 1},
+		queue: []*qbt.Torrent{
+			&sourceTorrent,
 		},
 	}
 
@@ -2038,12 +2097,11 @@ func TestSearchRunLoop_NoBackendDoesNotSleepWithoutLookupAttempt(t *testing.T) {
 		run: run,
 		opts: SearchRunOptions{
 			InstanceID:      instance.ID,
-			DisableTorznab:  false,
 			IntervalSeconds: 1,
-			IndexerIDs:      []int{1},
+			SitePick:        models.SitePick{IndexerIDs: []int{1}},
 		},
-		queue: []qbt.Torrent{
-			sourceTorrent,
+		queue: []*qbt.Torrent{
+			&sourceTorrent,
 		},
 	}
 
@@ -2079,82 +2137,6 @@ func TestSearchRunLoop_NoBackendDoesNotSleepWithoutLookupAttempt(t *testing.T) {
 	require.True(t, nextWake.IsZero())
 
 	_, found, err := store.GetSearchHistory(ctx, instance.ID, sourceTorrent.Hash)
-	require.NoError(t, err)
-	require.False(t, found)
-}
-
-func TestSearchRunLoop_RunScopedIndexerErrorStopsAfterFirstCandidate(t *testing.T) {
-	ctx := context.Background()
-	db := testdb.NewMigratedSQLite(t, "crossseed-runloop-indexer-resolution-error")
-
-	key := make([]byte, 32)
-	for i := range key {
-		key[i] = byte(i)
-	}
-	store, err := models.NewCrossSeedStore(db, key)
-	require.NoError(t, err)
-	instanceStore, err := models.NewInstanceStore(db, []byte("01234567890123456789012345678901"))
-	require.NoError(t, err)
-	instance, err := instanceStore.Create(ctx, models.ClientTypeQbittorrent, "Test", "http://localhost:8080", "user", "pass", nil, nil, false, nil)
-	require.NoError(t, err)
-
-	run, err := store.CreateSearchRun(ctx, &models.CrossSeedSearchRun{
-		InstanceID:      instance.ID,
-		Status:          models.CrossSeedSearchRunStatusRunning,
-		StartedAt:       time.Now().UTC(),
-		Filters:         models.CrossSeedSearchFilters{},
-		IndexerIDs:      []int{},
-		IntervalSeconds: 1,
-		CooldownMinutes: 0,
-		Results:         []models.CrossSeedSearchResult{},
-	})
-	require.NoError(t, err)
-
-	torrents := []qbt.Torrent{
-		{
-			Hash:     "223759985c562a644428312c8cd3585d04686847",
-			Name:     "During - LMK (2024 WF)",
-			Progress: 1.0,
-			Size:     123,
-			Tracker:  "https://tracker.example/announce",
-		},
-		{
-			Hash:     "323759985c562a644428312c8cd3585d04686847",
-			Name:     "Other Artist - Other Album (2024)",
-			Progress: 1.0,
-			Size:     456,
-			Tracker:  "https://tracker.example/announce",
-		},
-	}
-	resolveErr := errors.New("indexer resolution unavailable")
-	state := &searchRunState{
-		run:                       run,
-		opts:                      SearchRunOptions{InstanceID: instance.ID, IntervalSeconds: 1},
-		resolvedTorznabIndexerErr: resolveErr,
-	}
-
-	svc := &Service{
-		instanceStore:    instanceStore,
-		automationStore:  store,
-		syncManager:      newFakeSyncManager(instance, torrents, nil),
-		releaseCache:     NewReleaseCache(),
-		stringNormalizer: stringutils.NewDefaultNormalizer(),
-		searchState:      state,
-	}
-
-	svc.searchRunLoop(ctx, state)
-
-	require.ErrorIs(t, state.lastError, resolveErr)
-	require.Equal(t, models.CrossSeedSearchRunStatusFailed, state.run.Status)
-	require.Equal(t, 2, state.run.TotalTorrents)
-	require.Equal(t, 1, state.run.Processed)
-	require.Equal(t, 1, state.run.TorrentsFailed)
-	require.Len(t, state.run.Results, 1)
-	require.Equal(t, models.CrossSeedSearchResultStatusFailed, state.run.Results[0].Status)
-	require.Contains(t, state.run.Results[0].Message, "indexer resolution unavailable")
-	require.True(t, state.nextWake.IsZero())
-
-	_, found, err := store.GetSearchHistory(ctx, instance.ID, torrents[0].Hash)
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -2203,11 +2185,10 @@ func TestSearchRunLoop_FilteredIndexersDoesNotSleepWithoutRemoteRequest(t *testi
 		run: run,
 		opts: SearchRunOptions{
 			InstanceID:      instance.ID,
-			DisableTorznab:  false,
 			IntervalSeconds: 1,
 		},
-		queue: []qbt.Torrent{
-			sourceTorrent,
+		queue: []*qbt.Torrent{
+			&sourceTorrent,
 		},
 	}
 
@@ -2257,15 +2238,10 @@ func TestSearchRunLoop_FilteredIndexersDoesNotSleepWithoutRemoteRequest(t *testi
 	require.False(t, found)
 }
 
-// gazelleTestServer stands in for the real Gazelle APIs so tests never send
-// requests to the live trackers.
 var gazelleTestServer = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "unexpected gazelle API call: "+r.URL.Path, http.StatusNotImplemented)
 }))
 
-// stubGazelleMatchLookup keeps a test off the real tracker APIs when it builds a
-// client through buildGazelleClientSet, which always points at the live hosts.
-// Callers must not be parallel: findGazelleMatch is a package variable.
 func stubGazelleMatchLookup(t *testing.T) {
 	t.Helper()
 	stubGazelleMatchLookupError(t, nil)
@@ -2282,8 +2258,38 @@ func stubGazelleMatchLookupError(t *testing.T, lookupErr error) {
 	})
 }
 
-// gazelleClientsForTest returns a client set keyed by the real OPS host, because
-// host matching uses that key, but the client itself talks to the test server.
+func lookupGazelleForTest(t *testing.T, svc *Service, torrent *qbt.Torrent, files qbt.TorrentFiles, clients *gazelleClientSet) []GazelleLookup {
+	t.Helper()
+	lookups, _ := lookupGazelleCooldownForTest(t, svc, torrent, files, clients)
+	return lookups
+}
+
+func lookupGazelleCooldownForTest(t *testing.T, svc *Service, torrent *qbt.Torrent, files qbt.TorrentFiles, clients *gazelleClientSet) (lookups []GazelleLookup, cooldownDue bool) {
+	t.Helper()
+	scope := svc.collectSearchScope(t.Context(), 1, torrent, resolvedSitePick{}, searchScopeFacts{gazelleOnly: true, gazelleKeys: clients.hosts()})
+	require.NoError(t, scope.err)
+	lookups = svc.startGazelleSearch(t.Context(), torrent, files, scope, clients)().lookups
+	return lookups, gazelleCooldownDue(lookups, scope.gazelleKeyMissing)
+}
+
+func gazelleLookupOf(t *testing.T, lookups []GazelleLookup, site string) GazelleLookup {
+	t.Helper()
+	for _, l := range lookups {
+		if l.Site == site {
+			return l
+		}
+	}
+	t.Fatalf("no RED/OPS lookup for %s in %+v", site, lookups)
+	return GazelleLookup{}
+}
+
+func mustGazelleSite(t *testing.T, host string) gazellemusic.Site {
+	t.Helper()
+	site, ok := gazellemusic.SiteByHost(host)
+	require.True(t, ok)
+	return site
+}
+
 func gazelleClientsForTest() (*gazelleClientSet, error) {
 	client, err := gazellemusic.NewClient("orpheus.network", gazelleTestServer.URL, "ops-key")
 	if err != nil {

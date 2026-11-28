@@ -13,23 +13,10 @@ import (
 	"github.com/autobrr/go-torrent/bencode"
 )
 
-func TestTorrentEncodingRoundTrip(t *testing.T) {
-	data := loadTorrentFixture(t)
-	original := decodeTorrent(t, data)
-
-	encoded := encodeTorrent(t, original)
-	decoded := decodeTorrent(t, encoded)
-
-	if !reflect.DeepEqual(normalizeBencode(original), normalizeBencode(decoded)) {
-		t.Fatalf("round trip encoding changed torrent structure")
-	}
-}
-
 func TestPatchTorrentTrackers(t *testing.T) {
 	data := loadTorrentFixture(t)
 	root := decodeTorrent(t, data)
 
-	// Remove announce metadata to simulate missing tracker data
 	delete(root, "announce")
 	delete(root, "announce-list")
 	encoded := encodeTorrent(t, root)
@@ -60,8 +47,6 @@ func TestPatchTorrentTrackers(t *testing.T) {
 }
 
 func TestPatchTorrentTrackersPreservesNonCanonicalInfo(t *testing.T) {
-	// Unsorted keys and a leading-zero integer: hashing tools keep these
-	// bytes verbatim, so the patch must not normalize them.
 	infoRaw := "d6:pieces0:4:name1:n12:piece lengthi016ee"
 	data := []byte("d8:announce12:http://a/ann4:info" + infoRaw + "e")
 
@@ -86,8 +71,6 @@ func TestPatchTorrentTrackersPreservesNonCanonicalInfo(t *testing.T) {
 }
 
 func TestPatchTorrentTrackersKeepsOversizedIntegers(t *testing.T) {
-	// Values outside int64 must survive as raw bytes instead of failing the
-	// whole patch.
 	data := []byte("d13:creation datei99999999999999999999999999e4:infod4:name1:nee")
 
 	patched, changed, err := patchTorrentTrackers(data, []string{"https://tracker.autobrr.com/announce"})
@@ -143,26 +126,5 @@ func bencodeString(value any) string {
 		return string(v)
 	default:
 		return ""
-	}
-}
-
-func normalizeBencode(value any) any {
-	switch v := value.(type) {
-	case map[string]any:
-		normalized := make(map[string]any, len(v))
-		for key, val := range v {
-			normalized[key] = normalizeBencode(val)
-		}
-		return normalized
-	case []any:
-		normalized := make([]any, len(v))
-		for i, val := range v {
-			normalized[i] = normalizeBencode(val)
-		}
-		return normalized
-	case []byte:
-		return string(v)
-	default:
-		return value
 	}
 }

@@ -18,7 +18,6 @@ interface InstanceSettingsButtonProps {
   onClick?: (e: React.MouseEvent) => void
   showButton?: boolean
   defaultTab?: string
-  /** Use a proper Button component instead of a span */
   asButton?: boolean
 }
 
@@ -50,7 +49,6 @@ export function InstanceSettingsButton({
               <Button
                 variant="ghost"
                 size="icon"
-                className="size-11 sm:size-7"
                 onClick={handleClick}
                 aria-label={t("header.instanceSettings", { ns: "common" })}
               >

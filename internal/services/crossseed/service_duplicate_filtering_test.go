@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,7 +22,9 @@ import (
 
 	"github.com/autobrr/qui/internal/models"
 	internalqb "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
 	"github.com/autobrr/qui/internal/services/jackett"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/stringutils"
 )
 
@@ -30,7 +33,7 @@ func TestFilterIndexersByExistingContentUsesConfiguredIndexerDomains(t *testing.
 
 	const instanceID = 1
 	source := qbt.Torrent{
-		Hash:     "sourcehash",
+		Hash:     "5011ce0000000000000000000000000000000001",
 		Name:     "Dummy.Movie.2007.720p.BluRay.DTS.x264-CRiSC",
 		Progress: 1,
 		Tracker:  "https://source.example/announce",
@@ -45,7 +48,7 @@ func TestFilterIndexersByExistingContentUsesConfiguredIndexerDomains(t *testing.
 			},
 		},
 		files: map[string]qbt.TorrentFiles{
-			"sourcehash": {{Name: "Dummy.Movie.2007.720p.BluRay.DTS.x264-CRiSC.mkv", Size: 1024}},
+			"5011ce0000000000000000000000000000000001": {{Name: "Dummy.Movie.2007.720p.BluRay.DTS.x264-CRiSC.mkv", Size: 1024}},
 			"uploadhash": {{Name: "Dummy.Movie.2007.720p.BluRay.DTS.x264-CRiSC.mkv", Size: 1024}},
 			"mttvhash":   {{Name: "Dummy.Movie.2007.720p.BluRay.DTS.x264-CRiSC.mkv", Size: 1024}},
 			"hdbhash":    {{Name: "Dummy.Movie.2007.720p.BluRay.DTS.x264-CRiSC.mkv", Size: 1024}},
@@ -75,7 +78,7 @@ func TestFilterIndexersByExistingContentMatchesFolderSourceToRootlessExisting(t 
 	t.Parallel()
 
 	const instanceID = 1
-	const sourceHash = "sourcehash"
+	const sourceHash = "5011ce0000000000000000000000000000000001"
 	const retroHash = "830214dd915a3b57843d0f369d06bc9ad5253c6f"
 	const mediaFile = "Dummy.Movie.2007.720p.BluRay.DTS.x264-CRiSC.mkv"
 	const mediaSize = int64(4_294_967_296)
@@ -121,7 +124,7 @@ func TestFilterIndexersByExistingContentMatchesRootlessSourceToFolderExisting(t 
 	t.Parallel()
 
 	const instanceID = 1
-	const sourceHash = "sourcehash"
+	const sourceHash = "5011ce0000000000000000000000000000000001"
 	const existingHash = "folderhash"
 	const mediaFile = "Movie.2024.1080p.BluRay.x264-GROUP.mkv"
 	const mediaSize = int64(2048)
@@ -167,8 +170,8 @@ func TestFilterIndexersByExistingContentRejectsDifferentFileSize(t *testing.T) {
 	t.Parallel()
 
 	const instanceID = 1
-	const sourceHash = "sourcehash"
-	const existingHash = "existinghash"
+	const sourceHash = "5011ce0000000000000000000000000000000001"
+	const existingHash = "c0de000000000000000000000000000000000001"
 	const mediaFile = "Movie.2024.1080p.BluRay.x264-GROUP.mkv"
 
 	source := qbt.Torrent{
@@ -204,7 +207,7 @@ func TestFilterIndexersByExistingContentRejectsDifferentFileSize(t *testing.T) {
 	require.Equal(t, indexerIDs, filtered)
 	require.Empty(t, excluded)
 	require.Empty(t, contentMatches)
-	rejectionKey := contentPrefilterRejectedContentKey(10, existingHash)
+	rejectionKey := contentPrefilterRejectedContentKey(10, mustParseHash(t, existingHash))
 	require.Contains(t, rejected, rejectionKey)
 	require.Contains(t, rejected[rejectionKey].Reason, "Size mismatch")
 }
@@ -213,8 +216,8 @@ func TestFilterIndexersByExistingContentRejectsSidecarOnlyExisting(t *testing.T)
 	t.Parallel()
 
 	const instanceID = 1
-	const sourceHash = "sourcehash"
-	const existingHash = "existinghash"
+	const sourceHash = "5011ce0000000000000000000000000000000001"
+	existingHash := fakeHash("existinghash")
 
 	source := qbt.Torrent{
 		Hash:     sourceHash,
@@ -249,6 +252,172 @@ func TestFilterIndexersByExistingContentRejectsSidecarOnlyExisting(t *testing.T)
 	require.Equal(t, indexerIDs, filtered)
 	require.Empty(t, excluded)
 	require.Empty(t, contentMatches)
+}
+
+const (
+	seededTrackerPack       = "Example.Show.S02.1080p.WEB-DL.H.264-GRP"
+	seededTrackerMovie      = "Example.Movie.2024.1080p.BluRay.x264-GRP"
+	seededTrackerCollection = "Example.Collection.1080p.BluRay.x264-GRP"
+	seededTrackerSourceHash = "5011ce0000000000000000000000000000000001"
+	seededTrackerIndexerB   = 10
+)
+
+type seededTrackerTorrent struct {
+	hash  string
+	name  string
+	files qbt.TorrentFiles
+}
+
+func seededTrackerEpisodeName(episode int) string {
+	return fmt.Sprintf("Example.Show.S02E%02d.1080p.WEB-DL.H.264-GRP", episode)
+}
+
+func seededTrackerEpisodeSizeLargestIsSeven(episode int) int64 {
+	if episode == 7 {
+		return 9_000
+	}
+	return 1_000 + int64(episode)
+}
+
+func seededTrackerPackTorrent(hash string) seededTrackerTorrent {
+	files := qbt.TorrentFiles{{Name: seededTrackerPack + "/GRP.nfo", Size: 10}}
+	for episode := 1; episode <= 8; episode++ {
+		files = append(files, qbt.TorrentFile{Name: seededTrackerPack + "/" + seededTrackerEpisodeName(episode) + ".mkv", Size: seededTrackerEpisodeSizeLargestIsSeven(episode)})
+	}
+	return seededTrackerTorrent{hash: hash, name: seededTrackerPack, files: files}
+}
+
+func seededTrackerEpisodeTorrent(episode int) seededTrackerTorrent {
+	name := seededTrackerEpisodeName(episode)
+	return seededTrackerTorrent{
+		hash:  fmt.Sprintf("e9%038x", episode),
+		name:  name,
+		files: qbt.TorrentFiles{{Name: name + ".mkv", Size: seededTrackerEpisodeSizeLargestIsSeven(episode)}},
+	}
+}
+
+func filterSeededTrackerIndexer(t *testing.T, source seededTrackerTorrent, othersFromTrackerB ...seededTrackerTorrent) (askedTrackerB bool, mismatches map[string]contentPrefilterRejectedTorrent) {
+	t.Helper()
+	const instanceID = 1
+	sync := &duplicateFilteringSyncManager{
+		torrents: map[int][]qbt.Torrent{instanceID: {{Hash: source.hash, Name: source.name, Progress: 1, Tracker: "https://tracker-a.example/announce"}}},
+		files:    map[string]qbt.TorrentFiles{source.hash: source.files},
+	}
+	for _, other := range othersFromTrackerB {
+		sync.torrents[instanceID] = append(sync.torrents[instanceID], qbt.Torrent{Hash: other.hash, Name: other.name, Progress: 1, Tracker: "https://tracker-b.example/announce"})
+		sync.files[other.hash] = other.files
+	}
+	svc := newDuplicateFilteringContentFilterService(sync)
+	indexerInfo := map[int]jackett.EnabledIndexerInfo{
+		seededTrackerIndexerB: {ID: seededTrackerIndexerB, Name: "Tracker B", Domain: "tracker-b.example"},
+	}
+
+	filtered, excluded, _, rejected, err := svc.filterIndexersByExistingContent(t.Context(), instanceID, source.hash, []int{seededTrackerIndexerB}, indexerInfo)
+	require.NoError(t, err)
+	asked := slices.Contains(filtered, seededTrackerIndexerB)
+	_, skipped := excluded[seededTrackerIndexerB]
+	require.NotEqual(t, asked, skipped)
+	return asked, rejected
+}
+
+func TestFilterIndexersByExistingContentSeededTracker(t *testing.T) {
+	t.Parallel()
+
+	allEpisodes := make([]seededTrackerTorrent, 0, 8)
+	for episode := 1; episode <= 8; episode++ {
+		allEpisodes = append(allEpisodes, seededTrackerEpisodeTorrent(episode))
+	}
+	movieFile := qbt.TorrentFiles{{Name: seededTrackerMovie + "/" + seededTrackerMovie + ".mkv", Size: 5_000}}
+	movie := seededTrackerTorrent{hash: seededTrackerSourceHash, name: seededTrackerMovie, files: movieFile}
+
+	tests := []struct {
+		name      string
+		source    seededTrackerTorrent
+		others    []seededTrackerTorrent
+		wantAsked bool
+	}{
+		{
+			name:      "the largest episode of a season pack does not stand for the pack",
+			source:    seededTrackerPackTorrent(seededTrackerSourceHash),
+			others:    []seededTrackerTorrent{seededTrackerEpisodeTorrent(7)},
+			wantAsked: true,
+		},
+		{
+			name:      "every episode as single torrents does not stand for the pack",
+			source:    seededTrackerPackTorrent(seededTrackerSourceHash),
+			others:    allEpisodes,
+			wantAsked: true,
+		},
+		{
+			name:      "an episode that is not the largest does not stand for the pack",
+			source:    seededTrackerPackTorrent(seededTrackerSourceHash),
+			others:    []seededTrackerTorrent{seededTrackerEpisodeTorrent(1)},
+			wantAsked: true,
+		},
+		{
+			name:      "the same season pack is a Seeded tracker",
+			source:    seededTrackerPackTorrent(seededTrackerSourceHash),
+			others:    []seededTrackerTorrent{seededTrackerPackTorrent("packbhash")},
+			wantAsked: false,
+		},
+		{
+			name:   "the same season pack missing one episode does not stand for the pack",
+			source: seededTrackerPackTorrent(seededTrackerSourceHash),
+			others: []seededTrackerTorrent{func() seededTrackerTorrent {
+				pack := seededTrackerPackTorrent("packbhash")
+				pack.files = slices.DeleteFunc(pack.files, func(file qbt.TorrentFile) bool {
+					return strings.Contains(file.Name, "/"+seededTrackerEpisodeName(3)+".mkv")
+				})
+				return pack
+			}()},
+			wantAsked: true,
+		},
+		{
+			name: "a season pack does not stand for one of its episodes",
+			source: seededTrackerTorrent{
+				hash:  seededTrackerSourceHash,
+				name:  seededTrackerEpisodeName(7),
+				files: seededTrackerEpisodeTorrent(7).files,
+			},
+			others:    []seededTrackerTorrent{seededTrackerPackTorrent("packbhash")},
+			wantAsked: true,
+		},
+		{
+			name:   "the same movie with one more video file is a Seeded tracker",
+			source: movie,
+			others: []seededTrackerTorrent{{
+				hash: "moviebhash",
+				name: seededTrackerMovie,
+				files: append(slices.Clone(movieFile), qbt.TorrentFiles{
+					{Name: seededTrackerMovie + "/" + seededTrackerMovie + ".Alt.Cut.mkv", Size: 1_500},
+				}...),
+			}},
+			wantAsked: false,
+		},
+		{
+			name:   "a collection does not stand for a movie inside it",
+			source: movie,
+			others: []seededTrackerTorrent{{
+				hash: "collectionhash",
+				name: seededTrackerCollection,
+				files: qbt.TorrentFiles{
+					{Name: seededTrackerCollection + "/" + seededTrackerMovie + ".mkv", Size: 5_000},
+					{Name: seededTrackerCollection + "/Example.Movie.Two.2026.1080p.BluRay.x264-GRP.mkv", Size: 6_000},
+				},
+			}},
+			wantAsked: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			asked, rejected := filterSeededTrackerIndexer(t, tt.source, tt.others...)
+
+			require.Equal(t, tt.wantAsked, asked)
+			require.Empty(t, rejected, "a torrent that holds part of the source is not a mismatch")
+		})
+	}
 }
 
 func TestBuildTorrentSearchResultsFiltersExistingInfohashes(t *testing.T) {
@@ -391,7 +560,7 @@ func TestBuildTorrentSearchResultsKeepsDuplicateRejectedByContentPrefilter(t *te
 		CapabilitiesCompleted: true,
 		ContentCompleted:      true,
 		rejectedContentCandidates: map[string]contentPrefilterRejectedTorrent{
-			contentPrefilterRejectedContentKey(303, duplicateHash): {
+			contentPrefilterRejectedContentKey(303, mustParseHash(t, duplicateHash)): {
 				Hash:   duplicateHash,
 				Name:   existing.Name,
 				Reason: "Size mismatch: source 1.00 KB vs existing 2.00 KB",
@@ -426,17 +595,54 @@ func TestBuildTorrentSearchResultsKeepsDuplicateRejectedByContentPrefilter(t *te
 	require.Empty(t, results)
 }
 
-func TestContentFilteringWaitTimeoutDefault(t *testing.T) {
+func TestBuildTorrentSearchResultsDropsEpisodeOfPackSearchThatInstanceSeeds(t *testing.T) {
 	t.Parallel()
 
-	require.Equal(t, 20*time.Second, contentFilteringWaitTimeout)
+	const instanceID = 1
+	pack := seededTrackerPackTorrent(seededTrackerSourceHash)
+	episode := seededTrackerEpisodeTorrent(7)
+	sync := &duplicateFilteringSyncManager{
+		torrents: map[int][]qbt.Torrent{instanceID: {
+			{Hash: pack.hash, Name: pack.name, Progress: 1, Tracker: "https://tracker-a.example/announce"},
+			{Hash: episode.hash, Name: episode.name, Progress: 1, Tracker: "https://tracker-b.example/announce"},
+		}},
+		files: map[string]qbt.TorrentFiles{pack.hash: pack.files, episode.hash: episode.files},
+	}
+	svc := newDuplicateFilteringContentFilterService(sync)
+	svc.asyncFilteringCache = ttlcache.New[string, *AsyncIndexerFilteringState]()
+	indexerInfo := map[int]jackett.EnabledIndexerInfo{
+		seededTrackerIndexerB: {ID: seededTrackerIndexerB, Name: "Tracker B", Domain: "tracker-b.example"},
+	}
+	_, _, _, rejected, err := svc.filterIndexersByExistingContent(t.Context(), instanceID, pack.hash, []int{seededTrackerIndexerB}, indexerInfo)
+	require.NoError(t, err)
+	svc.asyncFilteringCache.Set(asyncFilteringCacheKey(instanceID, pack.hash), &AsyncIndexerFilteringState{
+		CapabilitiesCompleted:     true,
+		ContentCompleted:          true,
+		rejectedContentCandidates: rejected,
+	}, ttlcache.DefaultTTL)
+	scored := []scoredTorrentSearchResult{{
+		result: jackett.SearchResult{
+			Indexer:    "Tracker B",
+			IndexerID:  seededTrackerIndexerB,
+			Title:      episode.name,
+			InfoHashV1: episode.hash,
+		},
+		score:  1,
+		reason: "exact",
+	}}
+
+	results, duplicateFiltered, err := svc.buildTorrentSearchResults(t.Context(), instanceID, pack.hash, scored, 10)
+
+	require.NoError(t, err)
+	require.Equal(t, 1, duplicateFiltered)
+	require.Empty(t, results)
 }
 
 func TestFilterSearchResultsByLateContentFilterMissingOrIncompleteStateLeavesResults(t *testing.T) {
 	t.Parallel()
 
 	const instanceID = 1
-	source := &qbt.Torrent{Hash: "sourcehash", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
+	source := &qbt.Torrent{Hash: "5011ce0000000000000000000000000000000001", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
 	results := []jackett.SearchResult{
 		{Indexer: "Indexer One", IndexerID: 1, Title: "Source.Movie.2015.1080p.BluRay-GROUP"},
 	}
@@ -466,7 +672,7 @@ func TestFilterSearchResultsByLateContentFilterCompletedStateNoExcludedResultInd
 	t.Parallel()
 
 	const instanceID = 1
-	source := &qbt.Torrent{Hash: "sourcehash", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
+	source := &qbt.Torrent{Hash: "5011ce0000000000000000000000000000000001", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
 	results := []jackett.SearchResult{
 		{Indexer: "Indexer One", IndexerID: 1, Title: "Source.Movie.2015.1080p.BluRay-GROUP"},
 		{Indexer: "Indexer Two", IndexerID: 2, Title: "Source.Movie.2015.1080p.BluRay-GROUP"},
@@ -492,7 +698,7 @@ func TestFilterSearchResultsByLateContentFilterCompletedStateWithNoResultsReturn
 	t.Parallel()
 
 	const instanceID = 1
-	source := &qbt.Torrent{Hash: "sourcehash", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
+	source := &qbt.Torrent{Hash: "5011ce0000000000000000000000000000000001", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
 	svc := &Service{
 		asyncFilteringCache: ttlcache.New[string, *AsyncIndexerFilteringState](),
 	}
@@ -595,7 +801,7 @@ func TestSearchTorrentMatchesRefreshesLateFilterStatus(t *testing.T) {
 				stringNormalizer:    stringutils.NewDefaultNormalizer(),
 			}
 
-			response, _, _, err := service.searchTorrentMatches(
+			response, err := service.searchTorrentMatches(
 				context.Background(),
 				instanceID,
 				sourceHash,
@@ -617,7 +823,7 @@ func TestFilterSearchResultsByLateContentFilterDropsExcludedIndexers(t *testing.
 	t.Parallel()
 
 	const instanceID = 1
-	source := &qbt.Torrent{Hash: "sourcehash", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
+	source := &qbt.Torrent{Hash: "5011ce0000000000000000000000000000000001", Name: "Source.Movie.2015.1080p.BluRay-GROUP"}
 	results := []jackett.SearchResult{
 		{Indexer: "Indexer One", IndexerID: 1, Title: "Source.Movie.2015.1080p.BluRay-GROUP"},
 		{Indexer: "Indexer Two", IndexerID: 2, Title: "Source.Movie.2015.1080p.BluRay-GROUP"},
@@ -697,7 +903,7 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenInfohashExists(t *test
 			duplicateHash: existing,
 		},
 	}
-	var downloadCalled atomic.Bool
+	torznab := newTorznabServer(t, 303)
 	var invokerCalled atomic.Bool
 	svc := &Service{
 		instanceStore: &duplicateFilteringInstanceStore{
@@ -707,21 +913,18 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenInfohashExists(t *test
 		},
 		syncManager:       sync,
 		searchResultCache: ttlcache.New[string, cachedTorrentSearchResults](),
-		torrentDownloadFunc: func(context.Context, jackett.TorrentDownloadRequest) ([]byte, error) {
-			downloadCalled.Store(true)
-			return []byte("torrent"), nil
-		},
-		crossSeedInvoker: func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
+		jackettService:    torznab.jackett,
+		injection: newInjectionStandIn(func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
 			invokerCalled.Store(true)
 			return &CrossSeedResponse{Success: true}, nil
-		},
+		}),
 	}
 
 	cached := TorrentSearchResult{
 		Indexer:     "HDBits",
 		IndexerID:   303,
 		Title:       "Already.Seeded.2007.720p.BluRay-GROUP",
-		DownloadURL: "https://example.invalid/duplicate.torrent",
+		DownloadURL: torznab.url("duplicate.torrent"),
 		GUID:        "duplicate-guid",
 		InfoHashV1:  duplicateHash,
 		Size:        existing.Size,
@@ -729,7 +932,7 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenInfohashExists(t *test
 	svc.cacheSearchResults(instanceID, sourceHash, []TorrentSearchResult{cached})
 
 	withAdder(svc)
-	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, sourceHash, &ApplyTorrentSearchRequest{
+	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, mustParseHash(t, sourceHash), &ApplyTorrentSearchRequest{
 		Selections: []TorrentSearchSelection{
 			{IndexerID: cached.IndexerID, DownloadURL: cached.DownloadURL, GUID: cached.GUID},
 		},
@@ -742,7 +945,7 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenInfohashExists(t *test
 	require.Len(t, resp.Results[0].InstanceResults, 1)
 	require.Equal(t, "exists", resp.Results[0].InstanceResults[0].Status)
 	require.NotNil(t, resp.Results[0].InstanceResults[0].MatchedTorrent)
-	require.False(t, downloadCalled.Load())
+	require.Empty(t, torznab.downloads())
 	require.False(t, invokerCalled.Load())
 }
 
@@ -763,7 +966,7 @@ func TestApplyTorrentSearchResultsFailsCachedSelectionWhenRejectedInfohashExists
 			duplicateHash: existing,
 		},
 	}
-	var downloadCalled atomic.Bool
+	torznab := newTorznabServer(t, 303)
 	var invokerCalled atomic.Bool
 	svc := &Service{
 		instanceStore: &duplicateFilteringInstanceStore{
@@ -774,20 +977,17 @@ func TestApplyTorrentSearchResultsFailsCachedSelectionWhenRejectedInfohashExists
 		syncManager:         sync,
 		asyncFilteringCache: ttlcache.New[string, *AsyncIndexerFilteringState](),
 		searchResultCache:   ttlcache.New[string, cachedTorrentSearchResults](),
-		torrentDownloadFunc: func(context.Context, jackett.TorrentDownloadRequest) ([]byte, error) {
-			downloadCalled.Store(true)
-			return []byte("torrent"), nil
-		},
-		crossSeedInvoker: func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
+		jackettService:      torznab.jackett,
+		injection: newInjectionStandIn(func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
 			invokerCalled.Store(true)
 			return &CrossSeedResponse{Success: true}, nil
-		},
+		}),
 	}
 	svc.asyncFilteringCache.Set(asyncFilteringCacheKey(instanceID, sourceHash), &AsyncIndexerFilteringState{
 		CapabilitiesCompleted: true,
 		ContentCompleted:      true,
 		rejectedContentCandidates: map[string]contentPrefilterRejectedTorrent{
-			contentPrefilterRejectedContentKey(303, duplicateHash): {
+			contentPrefilterRejectedContentKey(303, mustParseHash(t, duplicateHash)): {
 				Hash:   duplicateHash,
 				Name:   existing.Name,
 				Reason: "Size mismatch: source 1.00 KB vs existing 2.00 KB",
@@ -799,7 +999,7 @@ func TestApplyTorrentSearchResultsFailsCachedSelectionWhenRejectedInfohashExists
 		Indexer:     "HDBits",
 		IndexerID:   303,
 		Title:       existing.Name,
-		DownloadURL: "https://example.invalid/duplicate.torrent",
+		DownloadURL: torznab.url("duplicate.torrent"),
 		GUID:        "duplicate-guid",
 		InfoHashV1:  duplicateHash,
 		Size:        existing.Size,
@@ -807,7 +1007,7 @@ func TestApplyTorrentSearchResultsFailsCachedSelectionWhenRejectedInfohashExists
 	svc.cacheSearchResults(instanceID, sourceHash, []TorrentSearchResult{cached})
 
 	withAdder(svc)
-	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, sourceHash, &ApplyTorrentSearchRequest{
+	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, mustParseHash(t, sourceHash), &ApplyTorrentSearchRequest{
 		Selections: []TorrentSearchSelection{
 			{IndexerID: cached.IndexerID, DownloadURL: cached.DownloadURL, GUID: cached.GUID},
 		},
@@ -821,7 +1021,7 @@ func TestApplyTorrentSearchResultsFailsCachedSelectionWhenRejectedInfohashExists
 	require.Len(t, resp.Results[0].InstanceResults, 1)
 	require.Equal(t, "size_mismatch", resp.Results[0].InstanceResults[0].Status)
 	require.NotNil(t, resp.Results[0].InstanceResults[0].MatchedTorrent)
-	require.False(t, downloadCalled.Load())
+	require.Empty(t, torznab.downloads())
 	require.False(t, invokerCalled.Load())
 }
 
@@ -842,7 +1042,7 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenRejectedInfohashExists
 			duplicateHash: existing,
 		},
 	}
-	var downloadCalled atomic.Bool
+	torznab := newTorznabServer(t, 303)
 	var invokerCalled atomic.Bool
 	svc := &Service{
 		instanceStore: &duplicateFilteringInstanceStore{
@@ -853,20 +1053,17 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenRejectedInfohashExists
 		syncManager:         sync,
 		asyncFilteringCache: ttlcache.New[string, *AsyncIndexerFilteringState](),
 		searchResultCache:   ttlcache.New[string, cachedTorrentSearchResults](),
-		torrentDownloadFunc: func(context.Context, jackett.TorrentDownloadRequest) ([]byte, error) {
-			downloadCalled.Store(true)
-			return []byte("torrent"), nil
-		},
-		crossSeedInvoker: func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
+		jackettService:      torznab.jackett,
+		injection: newInjectionStandIn(func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
 			invokerCalled.Store(true)
 			return &CrossSeedResponse{Success: true}, nil
-		},
+		}),
 	}
 	svc.asyncFilteringCache.Set(asyncFilteringCacheKey(instanceID, sourceHash), &AsyncIndexerFilteringState{
 		CapabilitiesCompleted: true,
 		ContentCompleted:      true,
 		rejectedContentCandidates: map[string]contentPrefilterRejectedTorrent{
-			contentPrefilterRejectedContentKey(404, duplicateHash): {
+			contentPrefilterRejectedContentKey(404, mustParseHash(t, duplicateHash)): {
 				Hash:   duplicateHash,
 				Name:   existing.Name,
 				Reason: "Size mismatch: source 1.00 KB vs existing 2.00 KB",
@@ -878,7 +1075,7 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenRejectedInfohashExists
 		Indexer:     "HDBits",
 		IndexerID:   303,
 		Title:       existing.Name,
-		DownloadURL: "https://example.invalid/duplicate.torrent",
+		DownloadURL: torznab.url("duplicate.torrent"),
 		GUID:        "duplicate-guid",
 		InfoHashV1:  duplicateHash,
 		Size:        existing.Size,
@@ -886,7 +1083,7 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenRejectedInfohashExists
 	svc.cacheSearchResults(instanceID, sourceHash, []TorrentSearchResult{cached})
 
 	withAdder(svc)
-	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, sourceHash, &ApplyTorrentSearchRequest{
+	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, mustParseHash(t, sourceHash), &ApplyTorrentSearchRequest{
 		Selections: []TorrentSearchSelection{
 			{IndexerID: cached.IndexerID, DownloadURL: cached.DownloadURL, GUID: cached.GUID},
 		},
@@ -897,7 +1094,7 @@ func TestApplyTorrentSearchResultsSkipsCachedSelectionWhenRejectedInfohashExists
 	require.Equal(t, "Torrent already exists in this instance", resp.Results[0].Error)
 	require.Len(t, resp.Results[0].InstanceResults, 1)
 	require.Equal(t, "exists", resp.Results[0].InstanceResults[0].Status)
-	require.False(t, downloadCalled.Load())
+	require.Empty(t, torznab.downloads())
 	require.False(t, invokerCalled.Load())
 }
 
@@ -910,15 +1107,12 @@ func TestExecuteCrossSeedSearchAttemptFailsExistingRejectedByPrefilterWithoutPer
 	source := qbt.Torrent{Hash: sourceHash, Name: "Source.2007.720p.BluRay-GROUP", Progress: 1}
 	existingName := "Already.Seeded.2007.720p.BluRay-GROUP"
 
-	var downloadCalled atomic.Bool
+	torznab := newTorznabServer(t, 303)
 	var invokerCalled atomic.Bool
 	svc := &Service{
 		asyncFilteringCache: ttlcache.New[string, *AsyncIndexerFilteringState](),
-		torrentDownloadFunc: func(context.Context, jackett.TorrentDownloadRequest) ([]byte, error) {
-			downloadCalled.Store(true)
-			return []byte("torrent"), nil
-		},
-		crossSeedInvoker: func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
+		jackettService:      torznab.jackett,
+		injection: newInjectionStandIn(func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
 			invokerCalled.Store(true)
 			return &CrossSeedResponse{
 				Success: false,
@@ -937,13 +1131,13 @@ func TestExecuteCrossSeedSearchAttemptFailsExistingRejectedByPrefilterWithoutPer
 					},
 				}},
 			}, nil
-		},
+		}),
 	}
 	svc.asyncFilteringCache.Set(asyncFilteringCacheKey(instanceID, sourceHash), &AsyncIndexerFilteringState{
 		CapabilitiesCompleted: true,
 		ContentCompleted:      true,
 		rejectedContentCandidates: map[string]contentPrefilterRejectedTorrent{
-			contentPrefilterRejectedContentKey(303, duplicateHash): {
+			contentPrefilterRejectedContentKey(303, mustParseHash(t, duplicateHash)): {
 				Hash:   duplicateHash,
 				Name:   existingName,
 				Reason: "Size mismatch: source 1.00 KB vs existing 2.00 KB",
@@ -955,7 +1149,7 @@ func TestExecuteCrossSeedSearchAttemptFailsExistingRejectedByPrefilterWithoutPer
 		Indexer:     "HDBits",
 		IndexerID:   303,
 		Title:       existingName,
-		DownloadURL: "https://example.invalid/duplicate.torrent",
+		DownloadURL: torznab.url("duplicate.torrent"),
 	}, time.Now().UTC())
 
 	require.NoError(t, err)
@@ -963,7 +1157,7 @@ func TestExecuteCrossSeedSearchAttemptFailsExistingRejectedByPrefilterWithoutPer
 	require.Equal(t, models.CrossSeedSearchResultStatusFailed, result.Status)
 	require.Contains(t, result.Message, "rejected by content prefilter")
 	require.Contains(t, result.Message, "Size mismatch")
-	require.True(t, downloadCalled.Load())
+	require.Equal(t, []string{"duplicate.torrent"}, torznab.downloads())
 	require.True(t, invokerCalled.Load())
 }
 
@@ -976,24 +1170,21 @@ func TestExecuteCrossSeedSearchAttemptFailsKnownRejectedInfohashWithoutDownloadi
 	source := qbt.Torrent{Hash: sourceHash, Name: "Source.2007.720p.BluRay-GROUP", Progress: 1}
 	existingName := "Already.Seeded.2007.720p.BluRay-GROUP"
 
-	var downloadCalled atomic.Bool
+	torznab := newTorznabServer(t, 303)
 	var invokerCalled atomic.Bool
 	svc := &Service{
 		asyncFilteringCache: ttlcache.New[string, *AsyncIndexerFilteringState](),
-		torrentDownloadFunc: func(context.Context, jackett.TorrentDownloadRequest) ([]byte, error) {
-			downloadCalled.Store(true)
-			return []byte("torrent"), nil
-		},
-		crossSeedInvoker: func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
+		jackettService:      torznab.jackett,
+		injection: newInjectionStandIn(func(context.Context, *CrossSeedRequest) (*CrossSeedResponse, error) {
 			invokerCalled.Store(true)
 			return &CrossSeedResponse{Success: true}, nil
-		},
+		}),
 	}
 	svc.asyncFilteringCache.Set(asyncFilteringCacheKey(instanceID, sourceHash), &AsyncIndexerFilteringState{
 		CapabilitiesCompleted: true,
 		ContentCompleted:      true,
 		rejectedContentCandidates: map[string]contentPrefilterRejectedTorrent{
-			contentPrefilterRejectedContentKey(303, duplicateHash): {
+			contentPrefilterRejectedContentKey(303, mustParseHash(t, duplicateHash)): {
 				Hash:   duplicateHash,
 				Name:   existingName,
 				Reason: "Size mismatch: source 1.00 KB vs existing 2.00 KB",
@@ -1005,7 +1196,7 @@ func TestExecuteCrossSeedSearchAttemptFailsKnownRejectedInfohashWithoutDownloadi
 		Indexer:     "HDBits",
 		IndexerID:   303,
 		Title:       existingName,
-		DownloadURL: "https://example.invalid/duplicate.torrent",
+		DownloadURL: torznab.url("duplicate.torrent"),
 		InfoHashV1:  duplicateHash,
 	}, time.Now().UTC())
 
@@ -1014,7 +1205,7 @@ func TestExecuteCrossSeedSearchAttemptFailsKnownRejectedInfohashWithoutDownloadi
 	require.Equal(t, models.CrossSeedSearchResultStatusFailed, result.Status)
 	require.Contains(t, result.Message, "rejected by content prefilter")
 	require.Contains(t, result.Message, "Size mismatch")
-	require.False(t, downloadCalled.Load())
+	require.Empty(t, torznab.downloads())
 	require.False(t, invokerCalled.Load())
 }
 
@@ -1031,28 +1222,25 @@ func TestApplyTorrentSearchResultsPropagatesCachedDuplicateContextError(t *testi
 		},
 		hashErr: context.DeadlineExceeded,
 	}
-	var downloadCalled atomic.Bool
+	torznab := newTorznabServer(t, 303)
 	svc := &Service{
 		syncManager:       sync,
 		searchResultCache: ttlcache.New[string, cachedTorrentSearchResults](),
-		torrentDownloadFunc: func(context.Context, jackett.TorrentDownloadRequest) ([]byte, error) {
-			downloadCalled.Store(true)
-			return []byte("torrent"), nil
-		},
+		jackettService:    torznab.jackett,
 	}
 
 	cached := TorrentSearchResult{
 		Indexer:     "HDBits",
 		IndexerID:   303,
 		Title:       "Already.Seeded.2007.720p.BluRay-GROUP",
-		DownloadURL: "https://example.invalid/duplicate.torrent",
+		DownloadURL: torznab.url("duplicate.torrent"),
 		GUID:        "duplicate-guid",
 		InfoHashV1:  strings.Repeat("0", 40),
 	}
 	svc.cacheSearchResults(instanceID, sourceHash, []TorrentSearchResult{cached})
 
 	withAdder(svc)
-	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, sourceHash, &ApplyTorrentSearchRequest{
+	resp, err := svc.ApplyTorrentSearchResults(context.Background(), instanceID, mustParseHash(t, sourceHash), &ApplyTorrentSearchRequest{
 		Selections: []TorrentSearchSelection{
 			{IndexerID: cached.IndexerID, DownloadURL: cached.DownloadURL, GUID: cached.GUID},
 		},
@@ -1060,7 +1248,7 @@ func TestApplyTorrentSearchResultsPropagatesCachedDuplicateContextError(t *testi
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Nil(t, resp)
-	require.False(t, downloadCalled.Load())
+	require.Empty(t, torznab.downloads())
 }
 
 type duplicateFilteringInstanceStore struct {
@@ -1101,43 +1289,43 @@ func newDuplicateFilteringContentFilterService(sync *duplicateFilteringSyncManag
 	}
 }
 
-func (m *duplicateFilteringSyncManager) GetTorrents(_ context.Context, instanceID int, filter qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
+func (m *duplicateFilteringSyncManager) GetTorrentRefs(_ context.Context, instanceID int, filter internalqb.TorrentRefFilter) ([]*qbt.Torrent, error) {
 	torrents := m.torrents[instanceID]
 	if torrents == nil {
 		return nil, fmt.Errorf("instance %d not found", instanceID)
 	}
 	if len(filter.Hashes) == 0 {
-		return append([]qbt.Torrent(nil), torrents...), nil
+		return testTorrentRefs(append([]qbt.Torrent(nil), torrents...)), nil
 	}
 
 	targets := make(map[string]struct{}, len(filter.Hashes))
 	for _, hash := range filter.Hashes {
-		if normalized := normalizeHash(hash); normalized != "" {
+		if normalized := hash.String(); normalized != "" {
 			targets[normalized] = struct{}{}
 		}
 	}
 
 	filtered := make([]qbt.Torrent, 0, len(torrents))
 	for _, torrent := range torrents {
-		if _, ok := targets[normalizeHash(torrent.Hash)]; ok {
+		if _, ok := targets[torrent.Hash]; ok {
 			filtered = append(filtered, torrent)
 			continue
 		}
-		if _, ok := targets[normalizeHash(torrent.InfohashV1)]; ok {
+		if _, ok := targets[torrent.InfohashV1]; ok {
 			filtered = append(filtered, torrent)
 			continue
 		}
-		if _, ok := targets[normalizeHash(torrent.InfohashV2)]; ok {
+		if _, ok := targets[torrent.InfohashV2]; ok {
 			filtered = append(filtered, torrent)
 		}
 	}
-	return filtered, nil
+	return testTorrentRefs(filtered), nil
 }
 
 func (m *duplicateFilteringSyncManager) GetTorrentFilesBatch(_ context.Context, _ int, hashes []string) (map[string]qbt.TorrentFiles, error) {
 	result := make(map[string]qbt.TorrentFiles, len(hashes))
 	for _, hash := range hashes {
-		normalized := normalizeHash(hash)
+		normalized := hash
 		files, ok := m.files[normalized]
 		if !ok {
 			continue
@@ -1153,13 +1341,13 @@ func (*duplicateFilteringSyncManager) ExportTorrent(context.Context, int, string
 	return nil, "", "", errors.New("not implemented")
 }
 
-func (m *duplicateFilteringSyncManager) HasTorrentByAnyHash(_ context.Context, instanceID int, hashes []string) (*qbt.Torrent, bool, error) {
+func (m *duplicateFilteringSyncManager) HasTorrentByAnyHash(_ context.Context, instanceID int, hashes []infohash.Hash) (*qbt.Torrent, bool, error) {
 	if m.hashErr != nil {
 		return nil, false, m.hashErr
 	}
 
 	for _, hash := range hashes {
-		normalized := normalizeHash(hash)
+		normalized := hash.String()
 		if torrent, ok := m.existingByHash[normalized]; ok {
 			copied := torrent
 			return &copied, true, nil
@@ -1169,13 +1357,13 @@ func (m *duplicateFilteringSyncManager) HasTorrentByAnyHash(_ context.Context, i
 	for i := range m.torrents[instanceID] {
 		torrent := m.torrents[instanceID][i]
 		for _, hash := range hashes {
-			normalized := normalizeHash(hash)
+			normalized := hash.String()
 			if normalized == "" {
 				continue
 			}
-			if normalized == normalizeHash(torrent.Hash) ||
-				normalized == normalizeHash(torrent.InfohashV1) ||
-				normalized == normalizeHash(torrent.InfohashV2) {
+			if normalized == torrent.Hash ||
+				normalized == torrent.InfohashV1 ||
+				normalized == torrent.InfohashV2 {
 				copied := torrent
 				return &copied, true, nil
 			}
@@ -1225,7 +1413,7 @@ func (*duplicateFilteringSyncManager) ExtractDomainFromURL(raw string) string {
 	return strings.ToLower(strings.TrimSpace(parsed.Hostname()))
 }
 
-func (*duplicateFilteringSyncManager) GetQBittorrentSyncManager(context.Context, int) (*qbt.SyncManager, error) {
+func (*duplicateFilteringSyncManager) GetSyncOwner(context.Context, int) (*syncowner.Owner, error) {
 	return nil, errors.New("not implemented")
 }
 

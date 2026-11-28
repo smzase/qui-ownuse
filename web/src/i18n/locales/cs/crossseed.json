@@ -13,6 +13,7 @@
     "seededSearch": {
       "gazelleFullDescription": "Gazelle kontroluje RED/OPS pro každý torrent. Torznab dotazuje vybrané ne-OPS/RED indexery.",
       "gazellePartialDescription": "Gazelle kontroluje nakonfigurované stránky pro každý zdrojový torrent. Torznab dotazuje vybrané indexery.",
+      "pickedDescription": "Každé hledání se ptá jen vybraných webů.",
       "noGazelleDescription": "Bez Gazelle, všechny shody závisí na Torznab indexerech."
     }
   },
@@ -120,24 +121,11 @@
     "skipIndividualEpisodesAutomationOff": "Automatické sestavování balíků sezón je vypnuté. Tento běh balíky sezón nevyhledává.",
     "maxAddedAgeLabel": "Maximální stáří torrentu (dny)",
     "maxAddedAgeDescription": "Přeskočí torrenty přidané před více než tímto počtem dní. 0 limit vypne. Indexery, které torrent nikdy nehledaly, jsou vždy zahrnuty.",
-    "categories": "Kategorie",
-    "tags": "Štítky",
-    "allCategoriesAll": "Všechny kategorie (nechat prázdné pro všechny)",
-    "allTagsAll": "Všechny štítky (nechat prázdné pro všechny)",
-    "selectInstanceToLoadCategories": "Vybrat instanci, aby načetla kategorie",
-    "selectInstanceToLoadTags": "Vybrat instanci, aby načetla štítky",
-    "categoriesLoadAfterInstance": "Kategorie se načtou po vybrání instance; můžete stále zadat název kategorie.",
-    "allCategoriesIncluded": "Všechny kategorie budou zahrnuty.",
-    "selectedCategoriesScanned": "Pouze {{count}} vybraná(é) kategorie bude(ou) hledána(y).",
-    "tagsLoadAfterInstance": "Štítky se načtou po vybrání instance; můžete stále zadat název štítku.",
-    "allTagsIncluded": "Všechny štítky budou zahrnuty.",
-    "selectedTagsScanned": "Pouze {{count}} vybraný(é) štítek(y) bude(ou) hledán(y).",
     "sourceInstance": "Zdrojová instance",
     "selectAnInstance": "Vybrat instanci",
     "addInstanceToSearch": "Přidat instanci, aby hledala torrenty, které již seedujete.",
     "torznabIndexers": "Torznab indexery",
-    "torznabIndexersNonOpsRed": "Torznab indexery (ne-OPS/RED)",
-    "torznab": "Torznab",
+    "indexersAndRedOps": "Indexery a weby RED/OPS",
     "status": "Stav",
     "currentlyProcessing": "Aktuálně zpracováváno:",
     "progress": "Průběh:",
@@ -168,23 +156,11 @@
     "failedCount": "{{count}} selhalo",
     "runError": "Chyba: {{message}}",
     "indexers": {
-      "placeholderTorznabDisabledGazelleOnly": "Torznab zakázán (pouze Gazelle)",
-      "placeholderTorznabDisabledEnableGazelle": "Torznab zakázán (povolit Gazelle)",
-      "placeholderAllEnabledNonOpsRed": "Všechny povolené ne-OPS/RED indexery (pro všechny nechte prázdné)",
       "placeholderAllEnabled": "Všechny povolené indexery (pro všechny nechte prázdné)",
-      "placeholderOnlyOpsRedEnabled": "Povoleno pouze OPS/RED (Gazelle)",
       "placeholderNoTorznabConfigured": "Nenakonfigurovány žádné indexery Torznab",
-      "helpTorznabDisabledGazelleCheck": "Torznab zakázán. Gazelle bude u každého zdrojového torrentu kontrolovat RED/OPS.",
-      "helpTorznabDisabledEnableGazelle": "Torznab zakázán. Povolte Gazelle (OPS/RED) pro spuštění hledání seedovaných torrentů v režimu pouze Gazelle.",
-      "helpOnlyOpsRedEnabled": "Jsou povoleny pouze Torznab indexery OPS/RED. Torznab zde nijak nepřispívá; Gazelle stále kontroluje RED/OPS.",
-      "helpNoNonOpsRedTorznab": "Žádné ne-OPS/RED Torznab indexery. Gazelle bude stále kontrolovat RED/OPS u každého zdrojového torrentu.",
       "helpNoTorznabConfigured": "Nenakonfigurovány žádné indexery Torznab.",
       "helpAllEnabledNonOpsRedQueried": "Budou dotázány všechny povolené ne-OPS/RED Torznab indexery. Gazelle také kontroluje RED/OPS.",
       "helpAllEnabledTorznabQueried": "Budou dotázány všechny povolené Torznab indexery na shody.",
-      "helpSelectedTorznabQueriedGazelle_one": "Bude dotázán pouze {{count}} vybraný Torznab indexer. Gazelle stále kontroluje RED/OPS.",
-      "helpSelectedTorznabQueriedGazelle_few": "Budou dotázány pouze {{count}} vybrané Torznab indexery. Gazelle stále kontroluje RED/OPS.",
-      "helpSelectedTorznabQueriedGazelle_many": "Bude dotázáno pouze {{count}} vybraných Torznab indexerů. Gazelle stále kontroluje RED/OPS.",
-      "helpSelectedTorznabQueriedGazelle_other": "Bude dotázáno pouze {{count}} vybraných Torznab indexerů. Gazelle stále kontroluje RED/OPS.",
       "helpSelectedQueried_one": "Bude dotázán pouze {{count}} vybraný indexer.",
       "helpSelectedQueried_few": "Budou dotázány pouze {{count}} vybrané indexery.",
       "helpSelectedQueried_many": "Bude dotázáno pouze {{count}} vybraných indexerů.",
@@ -201,6 +177,49 @@
     "cancelDialog": {
       "title": "Zrušit hledání ve sdílených?",
       "description": "Tím se zastaví aktuální hledání ve sdílených. Již přidané cross-seedy zůstanou, ale další torrenty se už hledat nebudou."
+    },
+    "gazelleSummary": {
+      "line": "RED/OPS: {{sites}}",
+      "site": "{{name}}: dotázáno {{asked}}, shod {{matched}}, selhalo {{failed}}",
+      "siteWithNotAsked": "{{counts}}, nedotázáno {{notAsked}} ({{reasons}})",
+      "reasonCount": "{{count}} {{reason}}",
+      "reasons": {
+        "cooldown": "nedávno prohledán",
+        "sourceSite": "z tohoto webu",
+        "alreadySeeded": "už seedováno",
+        "notMusic": "není hudba",
+        "other": "jiné"
+      }
+    },
+    "schedule": {
+      "enableLabel": "Spouštět podle plánu",
+      "enableHelp": "qui každých pár hodin spustí plánované hledání s uloženým nastavením této karty. Plánované hledání prohledá jen nedávno přidané torrenty, od nejnovějších, a zastaví se na limitu hledání. Indexer, který selhal, zůstane na řadě, takže se ho příští plánované hledání zeptá znovu. „Spustit plán teď“ hned spustí plánované hledání a vynuluje odpočet.",
+      "intervalLabel": "Spouštět každých (hodin)",
+      "intervalHelp": "Doba od začátku jednoho plánovaného hledání do začátku dalšího. qui si tuto dobu pamatuje i po restartu.",
+      "maxSearchesLabel": "Max. hledání na jedno spuštění",
+      "maxSearchesHelp": "Plánované hledání se zastaví, když tolik torrentů odeslalo hledání. Torrent, který přeskočí čekání nebo filtry, se nepočítá. Zbylé torrenty počkají na další spuštění.",
+      "maxAgeLabel": "Jen torrenty přidané za posledních (dní)",
+      "maxAgeHelp": "Plánované hledání přeskočí každý torrent přidaný před více než tolika dny, i pro indexer, který ho nikdy nehledal. „Spustit hledání“ tento limit nepoužívá.",
+      "runNow": "Spustit plán teď",
+      "runStarted": "Plánované hledání spuštěno",
+      "runAlreadyActive": "Hledání ve sdílených už běží.",
+      "nextRun": "Další plánované hledání: {{time}}",
+      "dueNow": "Plánované hledání je na řadě teď",
+      "dueAfterCurrentRun": "Plánované hledání začne po aktuálním spuštění",
+      "scheduledRunActive": "Běží plánované hledání."
+    },
+    "runKind": {
+      "scheduled": "Plánované",
+      "manual": "Ruční"
+    },
+    "stoppedAtLimit_one": "Zastaveno na limitu {{limit}} hledání. {{count}} torrent čeká na další spuštění.",
+    "stoppedAtLimit_few": "Zastaveno na limitu {{limit}} hledání. {{count}} torrenty čekají na další spuštění.",
+    "stoppedAtLimit_other": "Zastaveno na limitu {{limit}} hledání. {{count}} torrentů čeká na další spuštění.",
+    "runFilters": {
+      "include": "Zahrnout: {{filters}}",
+      "exclude": "Vyloučit: {{filters}}",
+      "categories": "kategorie {{list}}",
+      "tags": "štítky {{list}}"
     }
   },
   "rules": {
@@ -209,7 +228,7 @@
     "hardlinkDescription": "Vytvořit hardlink (pevný odkaz) nebo reflink (kopírování při zápisu) soubory pro křížová sdílení. Každá instance může být nakonfigurována nezávisle. Základní adresář musí být na stejném souborovém systému jako cílové instance.",
     "reflinkNote": "Reflink režim umožňuje bezpečné křížové sdílení torrentů s extra/chybějícími soubory. Když jsou extra soubory přítomny, qui vyvolá kontrolu; pokud je pod prahovou hodnotou, torrent zůstane pozastaven pro manuální revizi.",
     "crossSeedMode": "Režim křížového sdílení",
-    "enableLocalFilesystem": "Povolit \"Místní souborový přístup\" v Nastavení instance, aby se mohly použít hardlink nebo reflink režimy.",
+    "enableLocalFilesystem": "Hardlink režim potřebuje přístup k souborovému systému pro zápis: povolte „Lokální přístup k souborům“ nebo nastavte přístup přes SSH v nastavení instance. Reflink režim potřebuje „Lokální přístup k souborům“.",
     "regular": "Standardní",
     "regularDescription": "Použít existující soubory na místě. Rychlé, bez nutnosti dalšího diskového prostoru.",
     "hardlink": "Hardlink",
@@ -226,7 +245,7 @@
     "fallbackToRegular": "Při chybě přepnout na standardní režim",
     "fallbackDescription": "Pokud {{mode}} selže (např. různé souborové systémy), přepnout na standardní režim použitím existujících souborů.",
     "saveChanges": "Uložit změny",
-    "noLocalAccess": "Žádný místní přístup",
+    "noLocalAccess": "Žádný přístup k souborovému systému pro zápis",
     "seasonPack": {
       "title": "Celé sezóny",
       "description": "Když autobrr zachytí balík celé sezóny, qui zkontroluje, zda již máte dostatek místních dat a pak umožní qBittorrentu stáhnout vše, co stále chybí.",
@@ -430,7 +449,7 @@
     "settingsSaved": "Nastavení uložena",
     "failedToSaveSettings": "Selhalo uložení nastavení",
     "cannotEnableMode": "Nelze povolit {{mode}} režim",
-    "noLocalFilesystemAccess": "Instance \"{{name}}\" nemá povolený lokální souborový systém.",
+    "noLocalFilesystemAccess": "Instance „{{name}}“ nemůže tento režim použít. Hardlink režim potřebuje přístup k souborovému systému pro zápis, lokální nebo přes SSH; reflink režim potřebuje „Lokální přístup k souborům“.",
     "baseDirRequired": "Nejprve musí být nastaven základní adresář.",
     "unknownError": "Neznámá chyba",
     "noIndexersConfigured": "Žádné Torznab indexery",
@@ -438,8 +457,8 @@
     "enableAutomationAfterIndexers": "Povolit automatizaci RSS pouze po konfiguraci Torznab indexerů.",
     "saveSettingsFirst": "Uložte nastavení automatizace RSS, aby se před spuštěním použily aktualizované prohledávané instance.",
     "selectInstanceToRun": "Vyberte instanci, proti které se má spustit",
-    "seededSearchNeedsGazelle": "Hledání seedovaných torrentů vyžaduje Gazelle",
-    "enableGazelleDescription": "Povolit shodování Gazelle (OPS/RED) před spuštěním s vypnutým Torznab.",
+    "seededSearchNeedsGazelle": "Vybrané weby RED/OPS nemají klíč API",
+    "enableGazelleDescription": "Přidejte klíč API v nastavení Gazelle (OPS/RED), nebo vyberte jiné weby.",
     "seededSearchNeedsTorznabOrGazelle": "Hledání seedovaných torrentů vyžaduje Torznab nebo Gazelle",
     "configureTorznabOrGazelle": "Konfigurujte alespoň jeden Torznab indexer, nebo povolte shodování Gazelle pro OPS/RED torrenty.",
     "selectAtLeastOneInstance": "Vyberte alespoň jednu instanci pro automatizaci RSS.",
@@ -462,7 +481,6 @@
       "failed": "Selhala identifikace křížově sdílených torrentů"
     },
     "search": {
-      "noMatches": "Žádné křížově sdílené shody nebyly nalezeny",
       "noIndexers": "Konfigurujte alespoň jeden Torznab indexer pro hledání křížových sdílení",
       "completedOnly": "Křížová sdílení mohou být pouze u dokončených torrentů",
       "selectTracker": "Vyberte alespoň jeden tracker pro spuštění vlastního hledání",
@@ -491,7 +509,8 @@
   "validation": {
     "minInterval": "Musí být alespoň {{min}} minut",
     "minIntervalSeconds": "Musí být alespoň {{min}} sekund",
-    "minCooldown": "Musí být alespoň {{min}} minut"
+    "minCooldown": "Musí být alespoň {{min}} minut",
+    "atLeast": "Musí být alespoň {{min}}"
   },
   "blocklist": {
     "title": "Blokované hashe křížového sdílení",
@@ -541,7 +560,7 @@
     "settings": "Nastavení",
     "enabled": "Povoleno",
     "disabled": "Vypnuto",
-    "noLocalAccessWarning": "Žádné qBittorrent instance nemají povolený lokální souborový systém. Povolte ho v nastavení instance pro použití skenovače adresářů.",
+    "noLocalAccessWarning": "Žádná instance qBittorrentu nemá přístup k souborovému systému. Povolte „Lokální přístup k souborům“ nebo nastavte přístup přes SSH v nastavení instance, abyste mohli používat skenovač adresářů.",
     "scanDirectories": "Skenovat adresáře",
     "scanDirectoriesDescription": "Konfigurujte adresáře pro skenování křížově sdílitelného obsahu.",
     "addDirectory": "Přidat adresář",
@@ -651,7 +670,7 @@
       "defaultCategory": "Výchozí kategorie",
       "defaultCategoryHelp": "Kategorie pro injektované torrenty, když ji adresář skenování nepřepíše.",
       "tags": "Tagy",
-      "noLocalInstances": "Žádné qBittorrent instance s lokálním přístupem",
+      "noLocalInstances": "Žádné instance qBittorrentu s přístupem k souborovému systému",
       "typeToAddCategory": "Zadat kategorii",
       "noCategory": "Žádná kategorie",
       "typeToAddTags": "Zadat tagy",
@@ -672,6 +691,7 @@
       "enabledLabel": "Povoleno",
       "instanceLabel": "Cílová instance qBittorrent",
       "selectInstance": "Vybrat instanci",
+      "remoteNoIdentityNote": "qui nedokáže zjistit, které soubory se na této vzdálené instanci už seedují, takže každý z nich jednou vyhledá.",
       "intervalLabel": "Interval skenování (minut)",
       "intervalHelp": "Minimum: 60 minut (1 hodina). Výchozí: 1440 minut (24 hodin).",
       "skipIndividualEpisodesLabel": "Přeskočit jednotlivé epizody",
@@ -686,7 +706,7 @@
       "typeToAddTags": "Zadat tagy",
       "tagsLoadError": "Selhalo načítání tagů z qBittorrentu. Můžete stále zadat vlastní hodnotu.",
       "regularModeTitle": "Režim je povolen pro tuto instanci",
-      "regularModeHelp": "Vyberte <hardlink>Hardlink</hardlink> nebo <reflink>Reflink</reflink> v Cross-Seed > Po vložení > Hardlink / Reflink režim, abyste tomuto riziku předešli. Nejprve povolte \"Místní souborový přístup\" v Nastavení instance.",
+      "regularModeHelp": "Vyberte <hardlink>hardlink</hardlink> nebo <reflink>reflink</reflink> v Křížové sdílení > Po vložení > Hardlink / Reflink režim, abyste tomuto riziku předešli. Hardlink režim potřebuje přístup k souborovému systému pro zápis: povolte „Lokální přístup k souborům“ nebo nastavte přístup přes SSH v nastavení instance. Reflink režim potřebuje „Lokální přístup k souborům“.",
       "regularModeAcknowledge": "Rozumím rizikům použití režimu s media adresáři",
       "cancel": "Zrušit",
       "addButton": "Přidat adresář",

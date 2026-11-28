@@ -14,42 +14,65 @@ export type TrackerHealth = NonNullable<Torrent["tracker_health"]>
 
 export type StatusBadgeVariant = "default" | "secondary" | "destructive" | "outline"
 
-// One entry per tracker health. Every view that shows tracker health reads its colors and icon here.
-export const TRACKER_HEALTH_DISPLAY: Record<TrackerHealth, {
-  labelKey: string
+interface Tone {
   className: string
   iconClass: string
   hoverClass: string
-  icon: LucideIcon
-}> = {
-  unregistered: {
-    labelKey: "tableColumns.unregistered",
-    className: "text-destructive border-destructive/40 bg-destructive/10",
-    iconClass: "text-destructive",
-    hoverClass: "hover:bg-destructive/10",
-    icon: XCircle,
-  },
-  tracker_down: {
-    labelKey: "tableColumns.trackerDown",
-    className: "text-yellow-500 border-yellow-500/40 bg-yellow-500/10",
-    iconClass: "text-yellow-500",
-    hoverClass: "hover:bg-yellow-500/10",
-    icon: AlertCircle,
-  },
-  tracker_error: {
-    labelKey: "tableColumns.trackerError",
-    className: "text-orange-500 border-orange-500/40 bg-orange-500/10",
-    iconClass: "text-orange-500",
-    hoverClass: "hover:bg-orange-500/10",
-    icon: XCircle,
-  },
+  raisedHoverClass: string
 }
 
-// Returns the background class for a row based on selection state and zebra striping
+const RED: Tone = {
+  className: "text-destructive border-destructive/40 bg-destructive/10",
+  iconClass: "text-destructive",
+  hoverClass: "hover:bg-destructive/10",
+  raisedHoverClass: "hover:border-destructive hover:bg-destructive/20",
+}
+
+const PURPLE: Tone = {
+  className: "text-purple-500 border-purple-500/40 bg-purple-500/10",
+  iconClass: "text-purple-500",
+  hoverClass: "hover:bg-purple-500/10",
+  raisedHoverClass: "hover:border-purple-500 hover:bg-purple-500/20",
+}
+
+const WARNING: Tone = {
+  className: "text-warning border-warning/40 bg-warning/10",
+  iconClass: "text-warning",
+  hoverClass: "hover:bg-warning/10",
+  raisedHoverClass: "hover:border-warning hover:bg-warning/20",
+}
+
+export const TRACKER_HEALTH_DISPLAY: Record<TrackerHealth, Tone & { labelKey: string, icon: LucideIcon }> = {
+  unregistered: { labelKey: "tableColumns.unregistered", icon: XCircle, ...RED },
+  tracker_down: { labelKey: "tableColumns.trackerDown", icon: AlertCircle, ...WARNING },
+  tracker_error: { labelKey: "tableColumns.trackerError", icon: XCircle, ...PURPLE },
+}
+
+export type CopyProblem = "missingFiles" | "error" | TrackerHealth
+
+export const COPY_PROBLEM_DISPLAY: Record<CopyProblem, Tone & { labelKey: string }> = {
+  missingFiles: { labelKey: "copyGroups.hiddenProblem.missingFiles", ...RED },
+  error: { labelKey: "copyGroups.hiddenProblem.error", ...RED },
+  unregistered: { labelKey: "copyGroups.hiddenProblem.unregistered", ...RED },
+  tracker_error: { labelKey: "copyGroups.hiddenProblem.trackerError", ...PURPLE },
+  tracker_down: { labelKey: "copyGroups.hiddenProblem.trackerDown", ...WARNING },
+}
+
 export function getRowBackgroundClass(isRowSelected: boolean, isSelected: boolean, rowIndex: number): string {
   if (isRowSelected || isSelected) return "bg-accent"
   if (rowIndex % 2 === 1) return "bg-muted/40"
   return ""
+}
+
+export const SELECT_COLUMN_WIDTH = 40
+export const GROUPED_SELECT_COLUMN_WIDTH = 112
+
+export function centersSelectCheckbox(columnWidth: number): boolean {
+  return columnWidth <= SELECT_COLUMN_WIDTH
+}
+
+export function getCopyGroupAccentClass(isTopRow: boolean): string {
+  return `before:pointer-events-none before:absolute before:left-0 before:bottom-0 before:w-0.5 before:bg-primary before:content-[''] ${isTopRow ? "before:top-2 before:rounded-t-full" : "before:top-0"}`
 }
 
 export function getStatusBadgeVariant(state: string): StatusBadgeVariant {

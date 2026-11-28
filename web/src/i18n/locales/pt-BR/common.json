@@ -1,18 +1,13 @@
 {
-  "userMenu": {
-    "title": "Trocar usuário",
-    "description": "Informe as credenciais da conta.",
-    "addUser": "Adicionar usuário",
-    "username": "Nome de usuário",
-    "password": "Senha",
-    "switch": "Trocar usuário",
-    "switchFailed": "Falha ao trocar de usuário"
-  },
   "nav": {
     "dashboard": "Painel",
+    "statistics": "Estatísticas",
     "search": "Busca",
     "crossSeed": "Cross-Seed",
     "automations": "Automações",
+    "transfers": "Transferências",
+    "transfersQueued_one": "{{count}} item em andamento ou aguardando",
+    "transfersQueued_other": "{{count}} itens em andamento ou aguardando",
     "backups": "Backups",
     "rss": "RSS",
     "settings": "Configurações",
@@ -36,8 +31,12 @@
     "rssRunning": "RSS de cross-seed rodando",
     "rssEnabled": "RSS de cross-seed ativado",
     "scanRunning": "Scan rodando",
-    "showSidebar": "Mostrar barra lateral",
+    "collapseToIcons": "Recolher para ícones",
+    "expandSidebar": "Expandir barra lateral",
     "hideSidebar": "Ocultar barra lateral",
+    "showSidebar": "Mostrar barra lateral",
+    "keepOpen": "Manter barra lateral aberta",
+    "menu": "Menu",
     "customize": "Personalizar barra lateral",
     "customizeTitle": "Personalizar barra lateral",
     "moveUp": "Mover para cima",
@@ -45,18 +44,10 @@
     "hideItem": "Ocultar {{item}}",
     "showItem": "Mostrar {{item}}"
   },
-  "expand": "Expandir",
-  "collapse": "Recolher",
   "header": {
-    "forceRefresh": "Forçar atualização",
-    "forceRefreshSuccess": "Lista de torrents atualizada",
-    "forceRefreshError": "Não foi possível atualizar a lista de torrents. Verifique a conexão com a instância e tente novamente.",
-    "showColumnFilters": "Mostrar filtros de coluna",
-    "hideColumnFilters": "Ocultar filtros de coluna",
     "currentInstance": "Instância atual: {{name}}. Clique para trocar de instância.",
     "connected": "Conectado",
     "disconnected": "Desconectado",
-    "noActiveInstances": "Nenhuma instância ativa",
     "showFilters": "Mostrar filtros",
     "hideFilters": "Ocultar filtros",
     "addTorrent": "Adicionar torrent",
@@ -73,6 +64,8 @@
     "smartSearchTitle": "Recursos de Busca Inteligente:",
     "smartSearchGlob": "Padrões Glob:",
     "smartSearchGlobExamples": "*.mkv, *1080p*, *S[0-9][0-9]E[0-9][0-9]*",
+    "smartSearchExclude": "Ocultar correspondências:",
+    "smartSearchExcludeExamples": "-x265, -*.mkv",
     "smartSearchFuzzy": "Busca Aproximada (Fuzzy):",
     "smartSearchFuzzyExample": "\"breaking bad\" encontra \"Breaking.Bad\"",
     "smartSearchDots": "Lida com pontos, sublinhados e colchetes",
@@ -80,14 +73,15 @@
     "smartSearchEnter": "Pressione Enter para busca instantânea",
     "smartSearchAuto": "Busca automaticamente após pausa de 500ms",
     "smartSearchShortcut": "Pressione {{shortcutKey}} para ir à busca",
+    "smartSearchPalette": "Pressione {{shortcutKey}} para abrir a paleta de comandos",
     "torrentCreationTasksTitle": "Tarefas de Criação de Torrent",
-    "updateAvailable": "Atualização Disponível",
-    "updateVersion": "Versão {{version}}",
-    "rssRunning": "RSS de cross-seed rodando",
-    "rssEnabled": "RSS de cross-seed ativado",
-    "scanRunning": "Scan rodando",
     "allScope": "TODOS",
-    "unified": "Unificado"
+    "unified": "Unificado",
+    "forceRefresh": "Forçar atualização",
+    "forceRefreshSuccess": "Lista de torrents atualizada",
+    "forceRefreshError": "Não foi possível atualizar a lista de torrents. Verifique a conexão com a instância e tente novamente.",
+    "showColumnFilters": "Mostrar filtros de coluna",
+    "hideColumnFilters": "Ocultar filtros de coluna"
   },
   "titleBar": {
     "speeds": "D: {{download}} U: {{upload}}"
@@ -98,13 +92,40 @@
     "expandScope": "Expandir escopo unificado",
     "allActive": "Todos ativos ({{count}})"
   },
+  "commandPalette": {
+    "title": "Paleta de comandos",
+    "placeholder": "Buscar páginas, configurações e torrents...",
+    "placeholderIn": "Buscar em {{name}}...",
+    "groups": {
+      "pages": "Páginas",
+      "actions": "Ações"
+    },
+    "current": "Atual",
+    "statisticsNote": "Histórico de upload e download das suas instâncias",
+    "searchTorrentsFor": "Buscar \"{{query}}\" nos torrents",
+    "torrentMatches_one": "{{count}} torrent corresponde",
+    "torrentMatches_other": "{{count}} torrents correspondem",
+    "noTorrentMatches": "Nenhum torrent corresponde",
+    "searching": "Buscando...",
+    "searchFailed": "A busca de torrents falhou",
+    "listFiltersApply": "Os filtros da lista se aplicam",
+    "noMatchIn": "Nenhum resultado em {{name}}",
+    "moreOf": "Mais opções de {{name}}",
+    "hints": {
+      "navigate": "Navegar",
+      "open": "Abrir",
+      "more": "Mais",
+      "searchTorrents": "Buscar torrents",
+      "back": "Voltar"
+    }
+  },
   "mobileNav": {
     "dashboard": "Painel",
+    "statistics": "Estatísticas",
     "clients": "Clientes",
     "settings": "Configurações",
     "qbittorrentClients": "Clientes qBittorrent",
     "instances": "Instâncias",
-    "noActiveInstances": "Nenhuma instância ativa",
     "loading": "Carregando...",
     "noActiveClients": "Nenhum cliente ativo",
     "updateAvailable": "Atualização Disponível",
@@ -128,6 +149,9 @@
     "select": "Selecionar",
     "copyValue": "Copiar {{label}}"
   },
+  "featureNotice": {
+    "gotIt": "Entendi"
+  },
   "placeholders": {
     "search": "Buscar...",
     "selectItems": "Selecionar itens..."
@@ -142,7 +166,9 @@
     "httpStatus": "Erro HTTP! Status: {{status}}",
     "httpStatusHtml": "Erro HTTP! Status: {{status}} (o servidor retornou uma página de erro HTML)",
     "ssoHtmlResponse": "A API retornou uma resposta HTML em vez de JSON. Se você estiver atrás de um proxy SSO (Cloudflare Access, Pangolin etc.), tente atualizar a página ou reabrir a URL em uma nova aba.",
-    "torrentFileDownloadFailed": "Falha ao baixar o arquivo torrent: {{status}}"
+    "torrentFileDownloadFailed": "Falha ao baixar o arquivo torrent: {{status}}",
+    "altSpeedToggle": "Não foi possível alterar os limites de velocidade alternativos: {{message}}",
+    "altSpeedToggleHidden": "Não foi possível alterar os limites de velocidade alternativos. O modo anônimo oculta a causa."
   },
   "status": {
     "disabled": "Desativado",
@@ -151,6 +177,7 @@
     "updating": "Atualizando",
     "error": "Erro",
     "unknown": "Desconhecido",
+    "unavailable": "Indisponível",
     "trackerError": "Erro no tracker",
     "unreachable": "Inacessível"
   },
@@ -183,6 +210,105 @@
     "updateAvailable": "Atualização Disponível",
     "versionAvailable": "A versão {{version}} já está disponível",
     "dismiss": "Dispensar"
+  },
+  "systemNotice": {
+    "needsAttention": "Requer atenção",
+    "since": "Desde {{time}}, {{age}}",
+    "causeLabel": "Causa",
+    "actionFallback": "Ir para a correção",
+    "kinds": {
+      "recording_stopped": {
+        "short": "Gravação parada",
+        "title": "Gravação parada",
+        "effect": "O qui não consegue gravar o histórico de transferências. Ele tenta novamente na próxima gravação.",
+        "fix": "Verifique se o disco tem espaço livre e se o qui pode gravar o arquivo do banco de dados.",
+        "menuFix": "Libere espaço em disco para o banco"
+      },
+      "shrink_failed": {
+        "short": "Falha ao reduzir",
+        "title": "Falha ao reduzir",
+        "effect": "O qui não conseguiu reduzir o arquivo do banco de dados. O banco de dados não mudou e o qui funciona normalmente.",
+        "fix": "O log do qui tem os detalhes.",
+        "menuFix": "Ler o log do qui",
+        "reasons": {
+          "disk_full": {
+            "fix": "O disco tem pouco espaço livre. Uma redução precisa de até duas vezes o tamanho do arquivo do banco de dados. Libere espaço no disco e tente novamente.",
+            "menuFix": "Libere espaço e tente novamente"
+          },
+          "locked": {
+            "fix": "Outro programa estava usando o arquivo do banco de dados. Feche esse programa, por exemplo uma ferramenta de backup ou um visualizador de banco de dados, e tente novamente.",
+            "menuFix": "Feche o outro programa e tente novamente"
+          }
+        }
+      },
+      "low_disk": {
+        "short": "Pouco espaço em disco",
+        "title": "Pouco espaço em disco",
+        "effect": "O disco do banco de dados do qui tem pouco espaço livre. Quando o disco fica cheio, toda gravação do qui falha.",
+        "fix": "Libere espaço no disco, reduza “Manter detalhes diários por” ou exclua o histórico antigo nas configurações de Estatísticas.",
+        "menuFix": "Libere espaço em disco para o banco",
+        "action": "Abrir as configurações de Estatísticas"
+      },
+      "redacted_key_rejected": {
+        "short": "Chave do Redacted recusada",
+        "title": "O Redacted recusou a chave de API",
+        "effect": "O Redacted recusou a última pesquisa. O qui consulta o site de novo na próxima pesquisa.",
+        "fix": "Se a chave estiver errada, crie uma chave de API com a permissão \"Torrents\" nas configurações do seu perfil no Redacted e cole-a nas configurações Gazelle (OPS/RED) do qui. Se o Redacted baniu o IP do qui, uma nova chave não resolve: fale com a equipe do Redacted.",
+        "menuFix": "Cole uma nova chave nas configurações",
+        "action": "Abrir configurações Gazelle (OPS/RED)"
+      },
+      "orpheus_key_rejected": {
+        "short": "Chave do Orpheus recusada",
+        "title": "O Orpheus recusou a chave de API",
+        "effect": "O Orpheus recusou a última pesquisa. O qui consulta o site de novo na próxima pesquisa.",
+        "fix": "Se a chave estiver errada, crie uma chave de API com a permissão \"Torrents\" nas configurações do seu perfil no Orpheus e cole-a nas configurações Gazelle (OPS/RED) do qui. Se o Orpheus baniu o IP do qui, uma nova chave não resolve: fale com a equipe do Orpheus.",
+        "menuFix": "Cole uma nova chave nas configurações",
+        "action": "Abrir configurações Gazelle (OPS/RED)"
+      },
+      "library_scan_schedule_blocked": {
+        "short": "Agendamento da Busca na Biblioteca bloqueado",
+        "title": "O agendamento da Busca na Biblioteca não pode ser executado",
+        "effect": "O qui não consegue iniciar a execução agendada da Busca na Biblioteca. Ele tenta de novo a cada hora.",
+        "fix": "Confira as configurações da Busca na Biblioteca. O qui tenta de novo a cada hora.",
+        "menuFix": "Conferir as configurações da Busca na Biblioteca",
+        "action": "Abrir as configurações da Busca na Biblioteca",
+        "reasons": {
+          "torznab_pick_no_indexer": {
+            "fix": "As configurações da Busca na Biblioteca escolhem só indexadores Torznab, e nenhum indexador Torznab está ativado. Ative um indexador Torznab, ou escolha outros sites nas configurações da Busca na Biblioteca. O qui tenta de novo a cada hora.",
+            "menuFix": "Ativar um indexador Torznab"
+          },
+          "gazelle_pick_no_key": {
+            "fix": "As configurações da Busca na Biblioteca escolhem só o RED ou o OPS, e nenhum site escolhido tem chave de API. Adicione a chave nas configurações Gazelle (OPS/RED), ou escolha outros sites nas configurações da Busca na Biblioteca. O qui tenta de novo a cada hora.",
+            "menuFix": "Adicionar a chave do RED ou do OPS"
+          },
+          "no_indexer": {
+            "fix": "Nenhum indexador está ativado. Ative um indexador Torznab, ou adicione uma chave do RED ou do OPS nas configurações Gazelle (OPS/RED). O qui tenta de novo a cada hora.",
+            "menuFix": "Ativar um indexador"
+          },
+          "instance_missing": {
+            "fix": "A instância das configurações salvas da Busca na Biblioteca não existe. Escolha uma instância nas configurações da Busca na Biblioteca e salve. O qui tenta de novo a cada hora.",
+            "menuFix": "Escolher uma instância e salvar"
+          }
+        }
+      }
+    },
+    "actions": {
+      "tryAgain": "Tentar novamente",
+      "dismiss": "Dispensar",
+      "openLog": "Abrir o log"
+    },
+    "unknown": {
+      "short": "Aviso do sistema",
+      "title": "Aviso do sistema",
+      "effect": "O qui encontrou uma falha que precisa de uma ação sua.",
+      "fix": "O log do qui tem os detalhes.",
+      "menuFix": "Leia o log do qui"
+    }
+  },
+  "databaseShrink": {
+    "done": "Arquivo do banco de dados reduzido de {{before}} para {{after}}",
+    "nextStart": "A redução será executada na próxima inicialização do qui",
+    "failed": "Falha ao solicitar a redução"
   },
   "pwaUpdate": {
     "reload": "Recarregar",
@@ -261,6 +387,26 @@
     "valueWithUnit": "{{value}} {{unit}}"
   },
   "labels": {
-    "path": "Caminho"
-  }
+    "path": "Caminho",
+    "beta": "Beta"
+  },
+  "kit": {
+    "loadFailed": "Não foi possível carregar esta seção.",
+    "retry": "Tentar novamente",
+    "edit": "Editar",
+    "moreActions": "Mais ações",
+    "enabled": "Ativado",
+    "clearSelection": "Limpar seleção"
+  },
+  "userMenu": {
+    "title": "Trocar usuário",
+    "description": "Informe as credenciais da conta.",
+    "addUser": "Adicionar usuário",
+    "username": "Nome de usuário",
+    "password": "Senha",
+    "switch": "Trocar usuário",
+    "switchFailed": "Falha ao trocar de usuário"
+  },
+  "expand": "Expandir",
+  "collapse": "Recolher"
 }

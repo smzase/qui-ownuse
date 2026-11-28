@@ -10,6 +10,8 @@ import (
 	"time"
 
 	qbt "github.com/autobrr/go-qbittorrent"
+
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
 )
 
 type mainDataReadMode uint8
@@ -31,14 +33,14 @@ type mainDataProvider interface {
 	GetServerStateUnchecked() qbt.ServerState
 }
 
-func (sm *SyncManager) readMainData(ctx context.Context, instanceID int, mode mainDataReadMode) (*Client, *qbt.SyncManager, *qbt.MainData, error) {
+func (sm *SyncManager) readMainData(ctx context.Context, instanceID int, mode mainDataReadMode) (*Client, *syncowner.Owner, *qbt.MainData, error) {
 	if sm == nil || sm.clientPool == nil {
 		return nil, nil, nil, errors.New("client pool unavailable")
 	}
 
 	var (
 		client      *Client
-		syncManager *qbt.SyncManager
+		syncManager *syncowner.Owner
 		err         error
 	)
 
@@ -54,7 +56,7 @@ func (sm *SyncManager) readMainData(ctx context.Context, instanceID int, mode ma
 		if client == nil {
 			return nil, nil, nil, nil
 		}
-		syncManager = client.GetSyncManager()
+		syncManager = client.SyncOwner()
 		if syncManager == nil {
 			return client, nil, nil, nil
 		}
@@ -97,7 +99,7 @@ func (sm *SyncManager) HintMainDataRefresh(instanceID int, reason string) {
 		return
 	}
 
-	sm.syncAfterModification(instanceID, nil, reason)
+	sm.scheduleSync(instanceID, nil, reason)
 }
 
 func mainDataServerState(data *qbt.MainData) *qbt.ServerState {
@@ -109,10 +111,6 @@ func mainDataServerState(data *qbt.MainData) *qbt.ServerState {
 	return &stateCopy
 }
 
-// mainDataModeForRequest picks the read mode for a list request. Only a zero
-// lastSync means "never synced", and that cold cache still takes the checked
-// read so the first request fills it. A nil tracker map is not the same signal:
-// a synced instance can simply have no trackers.
 func mainDataModeForRequest(skipFreshData bool, lastSync time.Time) mainDataReadMode {
 	if skipFreshData && !lastSync.IsZero() {
 		return mainDataReadCached
@@ -121,11 +119,6 @@ func mainDataModeForRequest(skipFreshData bool, lastSync time.Time) mainDataRead
 	return mainDataRead
 }
 
-// resolveMainData assembles only the three fields qui reads. GetData and
-// GetDataUnchecked deep-clone the whole torrent map on every call and nothing
-// here reads it; cloning the tracker map instead is free by comparison. A cold
-// cache yields nil fields rather than a nil *MainData, which every consumer
-// already treats the same way.
 func resolveMainData(provider mainDataProvider, mode mainDataReadMode) *qbt.MainData {
 	if provider == nil {
 		return nil
@@ -134,13 +127,8 @@ func resolveMainData(provider mainDataProvider, mode mainDataReadMode) *qbt.Main
 	var trackers map[string][]string
 	switch mode {
 	case mainDataReadCached, mainDataReadFresh:
-		// mainDataReadFresh has already synced, so the cache is current.
 		trackers = provider.GetTrackersUnchecked()
 	case mainDataRead:
-		// The checked getter starts a background refresh of a stale cache and
-		// returns the stale data. On a cold cache it waits for the first sync,
-		// up to one request timeout. Read it first so the getters below see
-		// what that first sync filled in.
 		trackers = provider.GetTrackers()
 	default:
 		return nil

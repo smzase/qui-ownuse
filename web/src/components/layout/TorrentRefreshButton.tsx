@@ -7,11 +7,12 @@ import { Button } from "@/components/ui/button"
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { useSyncStreamManager } from "@/contexts/SyncStreamContext"
 import { useTorrentSelectionContext } from "@/contexts/TorrentSelectionContext"
+import { useAbortOnUnmount } from "@/hooks/useAbortOnUnmount"
 import { api } from "@/lib/api"
 import { cn } from "@/lib/utils"
 import { useQueryClient } from "@tanstack/react-query"
 import { RefreshCw } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useState } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
@@ -24,14 +25,12 @@ export function TorrentRefreshButton({ instanceIds, onRefresh }: {
   const { resetInstanceStreams } = useSyncStreamManager()
   const { dispatch: dispatchSelection } = useTorrentSelectionContext()
   const [refreshing, setRefreshing] = useState(false)
-  const requestRef = useRef<AbortController | null>(null)
-
-  useEffect(() => () => requestRef.current?.abort(), [])
+  const requestRef = useAbortOnUnmount()
 
   const refresh = async () => {
-    if (requestRef.current || instanceIds.length === 0) return
+    if (requestRef.controller || instanceIds.length === 0) return
     const controller = new AbortController()
-    requestRef.current = controller
+    requestRef.controller = controller
     setRefreshing(true)
     try {
       const results = await Promise.allSettled(instanceIds.map(id => api.refreshTorrents(id, controller.signal)))
@@ -41,11 +40,10 @@ export function TorrentRefreshButton({ instanceIds, onRefresh }: {
         return
       }
 
-      // Unified queries can contain any refreshed member, so discard those too.
       const listQueries = {
         predicate: (query: { queryKey: readonly unknown[] }) =>
           query.queryKey[0] === "torrents-list" &&
-          (query.queryKey[1] === 0 || instanceIds.includes(query.queryKey[1] as number) || query.queryKey[8] === true),
+          (query.queryKey[1] === 0 || (typeof query.queryKey[1] === "number" && instanceIds.includes(query.queryKey[1])) || query.queryKey[8] === true),
       }
       await queryClient.cancelQueries(listQueries)
       if (controller.signal.aborted) return
@@ -58,7 +56,7 @@ export function TorrentRefreshButton({ instanceIds, onRefresh }: {
       if (!controller.signal.aborted) toast.error(t("header.forceRefreshError"))
     } finally {
       if (!controller.signal.aborted) {
-        requestRef.current = null
+        requestRef.controller = null
         setRefreshing(false)
       }
     }

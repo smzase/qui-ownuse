@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import type { CrossInstanceTorrent, InstanceResponse, Torrent } from "@/types"
+import type { InstanceResponse, Torrent } from "@/types"
 
 export interface TorrentTargetCapabilityOptions {
   torrents?: Torrent[]
+  targets?: readonly { instanceId: number }[]
   fallbackInstanceId: number
   instanceIds?: number[]
   isAllSelected?: boolean
@@ -22,17 +23,13 @@ export interface TorrentTargetCapabilities {
 }
 
 function torrentInstanceId(torrent: Torrent, fallbackInstanceId: number): number {
-  const instanceId = (torrent as Partial<CrossInstanceTorrent>).instanceId
+  const instanceId = "instanceId" in torrent ? torrent.instanceId : undefined
   return typeof instanceId === "number" && instanceId > 0 ? instanceId : fallbackInstanceId
 }
 
-/**
- * Resolves the client types represented by a selection. Unknown instance
- * metadata is treated conservatively so qBittorrent-only controls are not
- * offered while the instance list is still loading.
- */
 export function resolveTorrentTargetCapabilities({
   torrents = [],
+  targets,
   fallbackInstanceId,
   instanceIds,
   isAllSelected = false,
@@ -48,13 +45,18 @@ export function resolveTorrentTargetCapabilities({
     }
   }
 
+  for (const target of targets ?? []) {
+    if (target.instanceId > 0) {
+      targetIds.add(target.instanceId)
+    }
+  }
+
   if (isAllSelected && isAllInstancesView) {
     if (instanceIds && instanceIds.length > 0) {
       instanceIds.forEach(id => {
         if (id > 0) targetIds.add(id)
       })
     } else {
-      // An empty instanceIds value means the complete active-instance scope.
       instances?.forEach(instance => {
         if (instance.isActive && instance.id > 0) targetIds.add(instance.id)
       })

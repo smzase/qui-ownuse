@@ -19,10 +19,6 @@ import (
 
 const maxFilterViewNameLength = 100
 
-// filterViewUserID returns the authenticated account that owns the filter
-// view. Keep the legacy fallback for callers that invoke this handler without
-// the authentication middleware (for example, the existing single-user
-// handler tests).
 func filterViewUserID(r *http.Request) int {
 	if userID := currentUserID(r); userID > 0 {
 		return userID
@@ -43,9 +39,6 @@ type filterViewPayload struct {
 	Filters json.RawMessage `json:"filters"`
 }
 
-// decodeFilterViewPayload decodes and validates a create/update body, returning
-// the trimmed name and the raw filters blob. It responds to the client and
-// returns false when the body is unusable.
 func decodeFilterViewPayload(w http.ResponseWriter, r *http.Request) (string, json.RawMessage, bool) {
 	var payload filterViewPayload
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
@@ -62,8 +55,6 @@ func decodeFilterViewPayload(w http.ResponseWriter, r *http.Request) (string, js
 	case len([]rune(name)) > maxFilterViewNameLength:
 		RespondError(w, http.StatusBadRequest, "Name is too long")
 		return "", nil, false
-	// json.Decoder already validated the syntax and leaves no surrounding
-	// whitespace, so a leading '{' is enough to prove this is an object.
 	case len(payload.Filters) == 0 || payload.Filters[0] != '{':
 		RespondError(w, http.StatusBadRequest, "Filters must be a JSON object")
 		return "", nil, false
@@ -80,7 +71,7 @@ func (h *FilterViewHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, views)
+	RespondJSON(w, r, http.StatusOK, views)
 }
 
 func (h *FilterViewHandler) Create(w http.ResponseWriter, r *http.Request) {
@@ -100,7 +91,7 @@ func (h *FilterViewHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusCreated, view)
+	RespondJSON(w, r, http.StatusCreated, view)
 }
 
 func (h *FilterViewHandler) Update(w http.ResponseWriter, r *http.Request) {
@@ -128,7 +119,7 @@ func (h *FilterViewHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	RespondJSON(w, http.StatusOK, view)
+	RespondJSON(w, r, http.StatusOK, view)
 }
 
 func (h *FilterViewHandler) Delete(w http.ResponseWriter, r *http.Request) {

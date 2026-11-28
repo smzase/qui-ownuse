@@ -12,6 +12,7 @@ import (
 
 	"github.com/autobrr/qui/internal/api/ctxkeys"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
@@ -60,5 +61,5 @@ func TestInitialAndAddedSubscriptionsKeepInstanceAccess(t *testing.T) {
 
 	require.NoError(t, store.Share(t.Context(), instance.ID, 2, 1))
 	rec = httptest.NewRecorder()
-	require.True(t, manager.validateInstances(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/stream", nil), []streamRequest{{options: StreamOptions{InstanceID: instance.ID}}}))
+	require.True(t, manager.validateInstances(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/stream", nil), []streamRequest{{options: StreamOptions{View: qbittorrent.TorrentListView{InstanceID: instance.ID}}}}))
 }

@@ -14,7 +14,7 @@ export interface NotificationTarget {
   name: string
   url: string
   enabled: boolean
-  eventTypes: string[]
+  eventTypes: string[] | null
   createdAt: string
   updatedAt: string
 }
@@ -23,7 +23,7 @@ export interface NotificationTargetRequest {
   name: string
   url: string
   enabled: boolean
-  eventTypes: string[]
+  eventTypes?: string[]
 }
 
 export interface NotificationTestRequest {

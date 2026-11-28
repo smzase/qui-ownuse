@@ -15,8 +15,8 @@ export interface UseTorrentSelectionDerivationsParams {
   getSelectionIdentity: (torrent: Torrent) => string
   getVisibleRows: () => SelectionRow[]
   sortedTorrents: Torrent[]
+  isGrouped?: boolean
   columnFiltersExpr: string | null
-  // True when the table, not the backend, applies the column filters (cross-seed mode).
   clientSideFiltering?: boolean
   filters: TorrentFilters
   search: string
@@ -27,15 +27,12 @@ export interface UseTorrentSelectionDerivationsParams {
   instanceIds?: number[]
 }
 
-/**
- * Derives the Action target of the desktop table (ADR 0034) and the sizes that
- * the status bar and the delete dialog show.
- */
 export function useTorrentSelectionDerivations({
   selection,
   getSelectionIdentity,
   getVisibleRows,
   sortedTorrents,
+  isGrouped = false,
   columnFiltersExpr,
   clientSideFiltering = false,
   filters,
@@ -46,7 +43,6 @@ export function useTorrentSelectionDerivations({
   instanceId,
   instanceIds,
 }: UseTorrentSelectionDerivationsParams) {
-  // Read the latest row accessor without making it a memo dependency.
   const getVisibleRowsRef = useRef(getVisibleRows)
   getVisibleRowsRef.current = getVisibleRows
 
@@ -55,14 +51,10 @@ export function useTorrentSelectionDerivations({
   const actionTarget = useMemo(() => {
     const { isAllSelected, selected } = selection
     if (!isAllSelected && selected.size === 0) {
-      // A stable result for the steady state: sortedTorrents is a fresh array on
-      // every stream tick, and row and menu memoization compares this reference.
       tickedTorrentsRef.current.clear()
       return EMPTY_ACTION_TARGET
     }
-    // The table's row model, not sortedTorrents: in cross-seed mode the column
-    // filter applies client-side, and select-all is the visible set (#1925).
-    const loaded = getVisibleRowsRef.current().map(row => row.original)
+    const loaded = isGrouped ? sortedTorrents : getVisibleRowsRef.current().map(row => row.original)
     const ticked = isAllSelected ? [] : rememberTickedTorrents(tickedTorrentsRef.current, selected, loaded, getSelectionIdentity)
     const scope: ActionTargetScope = {
       instanceId,
@@ -73,46 +65,28 @@ export function useTorrentSelectionDerivations({
       isCrossInstance: isCrossInstanceEndpoint,
     }
     return buildActionTarget(selection, scope, { loaded, ticked, totalCount })
-    // The row model is read through the ref; sortedTorrents and columnFiltersExpr are its inputs.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selection, sortedTorrents, columnFiltersExpr, clientSideFiltering, filters, search, totalCount, isCrossInstanceEndpoint, instanceId, instanceIds, getSelectionIdentity])
+  }, [selection, sortedTorrents, isGrouped, columnFiltersExpr, clientSideFiltering, filters, search, totalCount, isCrossInstanceEndpoint, instanceId, instanceIds, getSelectionIdentity])
 
   const { isAllSelected, excluded } = selection
-  const selectedTotalSize = useMemo(() => {
-    if (isAllSelected && !clientSideFiltering) {
-      const aggregateTotalSize = stats?.totalSize ?? 0
-
-      if (aggregateTotalSize <= 0) {
-        return 0
-      }
-
-      if (excluded.size === 0) {
-        return aggregateTotalSize
-      }
-
-      const excludedSize = sortedTorrents.reduce((total, torrent) => {
-        if (excluded.has(getSelectionIdentity(torrent))) {
-          return total + (torrent.size || 0)
-        }
-        return total
-      }, 0)
-
-      return Math.max(aggregateTotalSize - excludedSize, 0)
+  const totalSize = isAllSelected && !clientSideFiltering ? stats?.totalSize ?? 0 : 0
+  const excludedSize = useMemo(() => {
+    if (!isAllSelected || clientSideFiltering || excluded.size === 0) {
+      return 0
     }
+    return sortedTorrents.reduce((total, torrent) => excluded.has(getSelectionIdentity(torrent)) ? total + (torrent.size || 0) : total, 0)
+  }, [isAllSelected, clientSideFiltering, excluded, sortedTorrents, getSelectionIdentity])
 
-    return getTotalSize(actionTarget.previewTorrents)
-  }, [isAllSelected, clientSideFiltering, stats?.totalSize, excluded, sortedTorrents, actionTarget.previewTorrents, getSelectionIdentity])
+  const selectedTotalSize = useMemo(
+    () => isAllSelected && !clientSideFiltering ? Math.max(totalSize - excludedSize, 0) : getTotalSize(actionTarget.previewTorrents),
+    [isAllSelected, clientSideFiltering, totalSize, excludedSize, actionTarget.previewTorrents]
+  )
   const selectedFormattedSize = useMemo(() => formatBytes(selectedTotalSize), [selectedTotalSize])
-
-  // Without an aggregate size, the delete dialog shows the size of the loaded torrents.
-  const deleteDialogTotalSize = selectedTotalSize > 0 ? selectedTotalSize : getTotalSize(actionTarget.previewTorrents)
-  const deleteDialogFormattedSize = useMemo(() => formatBytes(deleteDialogTotalSize), [deleteDialogTotalSize])
 
   return {
     actionTarget,
     selectedTotalSize,
     selectedFormattedSize,
-    deleteDialogTotalSize,
-    deleteDialogFormattedSize,
+    totalSize,
+    excludedSize,
   }
 }

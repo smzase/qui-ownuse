@@ -106,6 +106,11 @@ func (s *Service) notifySearchRun(ctx context.Context, state *searchRunState, ca
 	if state.run.Status != models.CrossSeedSearchRunStatusSuccess {
 		eventType = notifications.EventCrossSeedSearchFailed
 	}
+	if eventType == notifications.EventCrossSeedSearchSucceeded && state.run.Kind == models.CrossSeedSearchRunKindScheduled &&
+		state.run.CrossSeedsAdded == 0 && state.run.TorrentsFailed == 0 &&
+		(state.run.ErrorMessage == nil || strings.TrimSpace(*state.run.ErrorMessage) == "") {
+		return
+	}
 
 	var errorMessage string
 	if state.run.ErrorMessage != nil && strings.TrimSpace(*state.run.ErrorMessage) != "" {
@@ -119,12 +124,16 @@ func (s *Service) notifySearchRun(ctx context.Context, state *searchRunState, ca
 
 	lines := []string{
 		fmt.Sprintf("Run: %d", state.run.ID),
+		fmt.Sprintf("Kind: %s", state.run.Kind),
 		fmt.Sprintf("Status: %s", state.run.Status),
 		fmt.Sprintf("Processed: %d/%d", state.run.Processed, state.run.TotalTorrents),
 		fmt.Sprintf("Cross-seeds added: %d", state.run.CrossSeedsAdded),
 		fmt.Sprintf("Torrents with cross-seeds: %d", state.run.TorrentsWithCrossSeeds),
 		fmt.Sprintf("Failed: %d", state.run.TorrentsFailed),
 		fmt.Sprintf("Skipped: %d", state.run.TorrentsSkipped),
+	}
+	if state.run.Message != nil && strings.TrimSpace(*state.run.Message) != "" {
+		lines = append(lines, "Message: "+strings.TrimSpace(*state.run.Message))
 	}
 	if state.run.ErrorMessage != nil && strings.TrimSpace(*state.run.ErrorMessage) != "" {
 		lines = append(lines, "Error: "+strings.TrimSpace(*state.run.ErrorMessage))
@@ -285,9 +294,9 @@ func (s *Service) notifyWebhookApply(ctx context.Context, req *AutobrrApplyReque
 		addedResults = make([]InstanceCrossSeedResult, 0, len(resp.Results))
 		failedResults = make([]InstanceCrossSeedResult, 0, len(resp.Results))
 		for _, result := range resp.Results {
-			if class := result.class(); class == classAdded {
+			if class := result.class(); class == ClassAdded {
 				addedResults = append(addedResults, result)
-			} else if class == classStranded || class == classFailed {
+			} else if class == ClassStranded || class == ClassFailed {
 				failedResults = append(failedResults, result)
 			}
 		}

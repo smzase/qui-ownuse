@@ -22,11 +22,52 @@ export interface CrossSeedTorrentInfo {
   requiredCaps?: string[]
   discLayout?: boolean
   discMarker?: string
-  // Pre-filtering information for UI context menu
   availableIndexers?: number[]
   filteredIndexers?: number[]
   excludedIndexers?: Record<number, string>
   contentMatches?: string[]
+  gazellePlan?: CrossSeedGazelleLookup[]
+}
+
+export type CrossSeedGazelleLookupStatus = "will_ask" | "match" | "no_match" | "not_asked" | "failed"
+
+export type CrossSeedGazelleLookupReason =
+  | "cooldown"
+  | "not_selected"
+  | "source_site"
+  | "already_seeded"
+  | "not_music"
+  | "key_rejected"
+  | "timed_out"
+  | "error"
+
+export interface CrossSeedGazelleLookup {
+  site: string
+  name: string
+  shortName: string
+  indexerId: number
+  status: CrossSeedGazelleLookupStatus
+  reason?: CrossSeedGazelleLookupReason
+  detail?: string
+  replacedIndexerIds?: number[]
+}
+
+export interface CrossSeedGazelleSite {
+  site: string
+  name: string
+  shortName: string
+  indexerId: number
+  active: boolean
+  replacedIndexerIds: number[]
+}
+
+export interface CrossSeedGazelleSiteSummary {
+  site: string
+  name: string
+  asked: number
+  matched: number
+  failed: number
+  notAsked?: Partial<Record<CrossSeedGazelleLookupReason, number>>
 }
 
 export type CrossSeedResultClass = "added" | "exists" | "skipped" | "stranded" | "failed"
@@ -38,7 +79,6 @@ export interface CrossSeedInstanceResult {
   status: string
   class: CrossSeedResultClass
   message?: string
-  /** The Cross-seed instance that a routed add goes to. instanceId stays the instance that holds the match. */
   crossSeedInstanceId?: number
   crossSeedInstanceName?: string
   matchedTorrent?: {
@@ -72,7 +112,6 @@ export interface CrossSeedTorrentSearchResult {
   matchScore: number
 }
 
-/** Set when the ARR external-ID lookup could not supply IDs and the search ran title-only. */
 export type CrossSeedQueryDegradedReason = "arr_lookup_failed" | "arr_no_ids"
 
 export interface CrossSeedSearchRejectedCandidate {
@@ -92,7 +131,6 @@ export interface CrossSeedSearchIndexerOutcome {
   candidates: number
 }
 
-/** Explains why the Torznab passes accepted or rejected candidates. Absent when no Torznab search ran. */
 export interface CrossSeedSearchDecisionTrace {
   sourceSize: number
   tolerancePercent: number
@@ -103,7 +141,6 @@ export interface CrossSeedSearchDecisionTrace {
   duplicateFiltered: number
   finalMatches: number
   rejectionCounts?: Record<string, number>
-  /** Capped at 5 candidates per rejection reason; rejectionCounts holds the full totals. */
   rejectedCandidates?: CrossSeedSearchRejectedCandidate[]
   indexers?: CrossSeedSearchIndexerOutcome[]
 }
@@ -114,7 +151,7 @@ export interface CrossSeedTorrentSearchResponse {
   cache?: TorznabSearchCacheMetadata
   partial?: boolean
   queryDegraded?: CrossSeedQueryDegradedReason
-  gazelleTimedOut?: boolean
+  gazelleLookups?: CrossSeedGazelleLookup[]
   torznabFailed?: boolean
   decisionTrace?: CrossSeedSearchDecisionTrace
 }
@@ -161,7 +198,6 @@ export interface ManualCrossSeedProposalsResponse {
   sourceSize: number
   sourceFileCount: number
   defaultTags: string[]
-  /** Set when settings pin every cross-seed to one category; the apply discards any pick. */
   pinnedCategory: string
   proposals: ManualCrossSeedProposal[]
 }
@@ -211,7 +247,6 @@ export interface CrossSeedRunResult {
   message?: string
   matchedTorrentHash?: string
   matchedTorrentName?: string
-  /** The Cross-seed instance that a routed add goes to. instanceId stays the instance that holds the match. */
   crossSeedInstanceId?: number
   crossSeedInstanceName?: string
 }
@@ -250,12 +285,10 @@ export interface CrossSeedAutomationSettings {
   runIntervalMinutes: number
   targetInstanceIds: number[]
   targetIndexerIds: number[]
-  // RSS source filtering: filter which local torrents to search when checking RSS feeds
   rssSourceCategories: string[]
   rssSourceTags: string[]
   rssSourceExcludeCategories: string[]
   rssSourceExcludeTags: string[]
-  // Webhook source filtering: filter which local torrents to search when checking webhook requests
   webhookSourceCategories: string[]
   webhookSourceTags: string[]
   webhookSourceExcludeCategories: string[]
@@ -270,15 +303,12 @@ export interface CrossSeedAutomationSettings {
   useCustomCategory: boolean
   customCategory: string
   runExternalProgramId?: number | null
-  // Category mapping: force the search category by qBittorrent category
   categoryMappingRules: CategoryMappingRule[]
-  // Source-specific tagging
   rssAutomationTags: string[]
   seededSearchTags: string[]
   completionSearchTags: string[]
   webhookTags: string[]
   inheritSourceTags: boolean
-  // Skip auto-resume settings per source mode
   skipAutoResumeRss: boolean
   skipAutoResumeSeededSearch: boolean
   skipAutoResumeCompletion: boolean
@@ -286,15 +316,12 @@ export interface CrossSeedAutomationSettings {
   skipRecheck: boolean
   rescueTitleMismatches: boolean
   skipPieceBoundarySafetyCheck: boolean
-  // Hardlink mode settings
   useHardlinks: boolean
   hardlinkBaseDir: string
   hardlinkDirPreset: "flat" | "by-tracker" | "by-instance"
-  // Gazelle (OPS/RED) cross-seed settings
   gazelleEnabled: boolean
   redactedApiKey: string
   orpheusApiKey: string
-  // Season pack settings
   seasonPackEnabled: boolean
   seasonPackAutomationEnabled: boolean
   seasonPackSkipRepackCompare: boolean
@@ -316,12 +343,10 @@ export interface CrossSeedAutomationSettingsPatch {
   runIntervalMinutes?: number
   targetInstanceIds?: number[]
   targetIndexerIds?: number[]
-  // RSS source filtering: filter which local torrents to search when checking RSS feeds
   rssSourceCategories?: string[]
   rssSourceTags?: string[]
   rssSourceExcludeCategories?: string[]
   rssSourceExcludeTags?: string[]
-  // Webhook source filtering: filter which local torrents to search when checking webhook requests
   webhookSourceCategories?: string[]
   webhookSourceTags?: string[]
   webhookSourceExcludeCategories?: string[]
@@ -336,15 +361,12 @@ export interface CrossSeedAutomationSettingsPatch {
   useCustomCategory?: boolean
   customCategory?: string
   runExternalProgramId?: number | null
-  // Category mapping: force the search category by qBittorrent category
   categoryMappingRules?: CategoryMappingRule[]
-  // Source-specific tagging
   rssAutomationTags?: string[]
   seededSearchTags?: string[]
   completionSearchTags?: string[]
   webhookTags?: string[]
   inheritSourceTags?: boolean
-  // Skip auto-resume settings per source mode
   skipAutoResumeRss?: boolean
   skipAutoResumeSeededSearch?: boolean
   skipAutoResumeCompletion?: boolean
@@ -352,15 +374,12 @@ export interface CrossSeedAutomationSettingsPatch {
   skipRecheck?: boolean
   rescueTitleMismatches?: boolean
   skipPieceBoundarySafetyCheck?: boolean
-  // Hardlink mode settings
   useHardlinks?: boolean
   hardlinkBaseDir?: string
   hardlinkDirPreset?: "flat" | "by-tracker" | "by-instance"
-  // Gazelle (OPS/RED) cross-seed settings
   gazelleEnabled?: boolean
   redactedApiKey?: string
   orpheusApiKey?: string
-  // Season pack settings
   seasonPackEnabled?: boolean
   seasonPackAutomationEnabled?: boolean
   seasonPackSkipRepackCompare?: boolean
@@ -385,27 +404,34 @@ export interface CrossSeedAutomationStatus {
 export interface CrossSeedSearchFilters {
   categories: string[]
   tags: string[]
+  excludeCategories?: string[]
+  excludeTags?: string[]
 }
 
-export interface CrossSeedSearchSettings {
+export interface SitePick {
+  indexerIds: number[]
+  gazelleSites: string[]
+}
+
+export interface CrossSeedSearchSettings extends SitePick {
   instanceId?: number | null
   categories: string[]
   tags: string[]
-  indexerIds: number[]
+  excludeCategories: string[]
+  excludeTags: string[]
   intervalSeconds: number
   cooldownMinutes: number
+  maxAddedAgeDays: number
+  skipIndividualEpisodes: boolean
+  scheduleEnabled: boolean
+  scheduleIntervalHours: number
+  scheduleMaxSearches: number
+  scheduleMaxAgeDays: number
   createdAt?: string
   updatedAt?: string
 }
 
-export interface CrossSeedSearchSettingsPatch {
-  instanceId?: number | null
-  categories?: string[]
-  tags?: string[]
-  indexerIds?: number[]
-  intervalSeconds?: number
-  cooldownMinutes?: number
-}
+export type CrossSeedSearchSettingsPatch = Partial<Omit<CrossSeedSearchSettings, "createdAt" | "updatedAt">>
 
 export type CrossSeedSearchResultStatus = "added" | "skipped" | "failed"
 
@@ -417,14 +443,16 @@ export interface CrossSeedSearchResult {
   status: CrossSeedSearchResultStatus
   message?: string
   processedAt: string
-  /** The Cross-seed instance that a routed add goes to. */
   crossSeedInstanceId?: number
   crossSeedInstanceName?: string
 }
 
+export type CrossSeedSearchRunKind = "scheduled" | "manual"
+
 export interface CrossSeedSearchRun {
   id: number
   instanceId: number
+  kind: CrossSeedSearchRunKind
   status: string
   startedAt: string
   completedAt?: string
@@ -441,6 +469,9 @@ export interface CrossSeedSearchRun {
   intervalSeconds: number
   cooldownMinutes: number
   results: CrossSeedSearchResult[]
+  gazelleSummary?: CrossSeedGazelleSiteSummary[]
+  searchLimit?: number
+  waitingTorrents?: number
   createdAt: string
 }
 
@@ -457,6 +488,7 @@ export interface CrossSeedSearchStatus {
   currentTorrent?: CrossSeedSearchCandidate
   recentResults: CrossSeedSearchResult[]
   nextRunAt?: string
+  nextScheduledRunAt?: string
   effectiveIntervalSeconds?: number
 }
 
@@ -468,7 +500,6 @@ export interface SeasonPackRun {
   reason: string
   message: string
   instanceId?: number
-  /** The instance that gets the add: the Cross-seed instance of a routed apply, or instanceId. */
   addedInstanceId?: number
   matchedEpisodes: number
   totalEpisodes: number
@@ -477,30 +508,24 @@ export interface SeasonPackRun {
   createdAt: string
 }
 
-/** One base folder of a Source instance and where its Cross-seed instance sees it. An empty mappedPath means the same path. */
 export interface CrossSeedRouteRow {
   baseDir: string
   mappedPath: string
 }
 
-/** A saved route from a Source instance to its Cross-seed instance. */
 export interface CrossSeedRoute {
   sourceInstanceId: number
   crossSeedInstanceId: number
   rows: CrossSeedRouteRow[]
 }
 
-/** The route read of one Source instance: one row for each base folder, with the rule status. */
 export interface CrossSeedRouteStatus extends CrossSeedRoute {
-  /** routedTorrents is null when the Cross-seed instance is unavailable. */
   rows: (CrossSeedRouteRow & { routedTorrents: number | null })[]
-  /** The route rule that the saved route breaks. Absent when it passes. */
   brokenRule?: string
 }
 
 export type CrossSeedRouteTestRowResult = "sees" | "seesFolderNotMarker" | "cannotSeeFolder" | "cannotWrite"
 
-/** The Test route result: one entry for each base folder, or crossSeedUnavailable with no rows. */
 export interface CrossSeedRouteTestResult {
   crossSeedUnavailable?: string
   rows: { baseDir: string; listedPath: string; result: CrossSeedRouteTestRowResult; error?: string }[]

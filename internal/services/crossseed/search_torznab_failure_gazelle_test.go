@@ -26,8 +26,6 @@ import (
 	"github.com/autobrr/qui/internal/testutil/testdb"
 )
 
-// gettableIndexerStore also serves Get by ID so specific-indexer selection
-// (resolveIndexerSelection) sees the configured indexers.
 type gettableIndexerStore struct {
 	failingEnabledIndexerStore
 }
@@ -43,12 +41,12 @@ func (s *gettableIndexerStore) Get(_ context.Context, id int) (*models.TorznabIn
 
 const torznabGazelleSourceHash = "223759985c562a644428312c8cd3585d04686847"
 
-// torznabGazelleScope asks the Torznab indexer and OPS, the target of the RED source.
-var torznabGazelleScope = searchScope{torznabIndexerIDs: []int{1}, gazelleHosts: []string{"orpheus.network"}}
+var torznabGazelleScope = searchScope{torznabIndexerIDs: []int{1}, gazelle: gazelleAsks("orpheus.network")}
 
-// newTorznabGazelleFixture builds a Service with one music-capable Torznab
-// indexer pointing at trackerURL and a RED-sourced music torrent whose Gazelle
-// lookup is stubbed to return one match.
+func gazelleAsks(hosts ...string) []GazelleLookup {
+	return decideGazelleSites(searchScopeFacts{gazelleKeys: hosts, musicCheckPassed: true})
+}
+
 func newTorznabGazelleFixture(t *testing.T, dbName, trackerURL string) (*Service, int, *gazelleClientSet) {
 	t.Helper()
 	ctx := context.Background()
@@ -92,7 +90,7 @@ func newTorznabGazelleFixture(t *testing.T, dbName, trackerURL string) (*Service
 
 	prevFindMatch := findGazelleMatch
 	findGazelleMatch = func(_ context.Context, _ *gazellemusic.Client, _ []byte, _ map[string]int64, _ int64) (*gazellemusic.Match, error) {
-		return &gazellemusic.Match{TorrentID: 4242, Title: "During - LMK (2024 WF)", Size: 123, Reason: "hash"}, nil
+		return &gazellemusic.Match{TorrentID: 4242, Title: "During - LMK (2024 WF)", Size: 123, Kind: gazellemusic.MatchHash, Host: "orpheus.network", TargetHash: mustParseHash(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), QueriedHash: mustParseHash(t, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")}, nil
 	}
 	t.Cleanup(func() {
 		findGazelleMatch = prevFindMatch
@@ -124,10 +122,6 @@ func newTorznabGazelleFixture(t *testing.T, dbName, trackerURL string) (*Service
 	return svc, instance.ID, clients
 }
 
-// Regression: when the Torznab leg of a cross-seed search fails entirely (for
-// example the only filtered indexer is a downed tracker), matches already
-// found via Gazelle (RED/OPS) must be returned as a partial response instead
-// of being discarded by a whole-search error.
 func TestSearchTorrentMatches_TorznabFailureKeepsGazelleMatches(t *testing.T) {
 	downedTracker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
@@ -136,23 +130,20 @@ func TestSearchTorrentMatches_TorznabFailureKeepsGazelleMatches(t *testing.T) {
 
 	svc, instanceID, clients := newTorznabGazelleFixture(t, "crossseed-torznab-fail-gazelle", downedTracker.URL)
 
-	resp, _, _, err := svc.searchTorrentMatches(context.Background(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
+	resp, err := svc.searchTorrentMatches(context.Background(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
 
 	require.NoError(t, err, "torznab failure must not discard gazelle matches")
 	require.NotNil(t, resp)
 	require.True(t, resp.Partial, "response should be marked partial when the torznab leg failed")
 	require.True(t, resp.TorznabFailed, "the dialog must show that Torznab failed")
 	require.Len(t, resp.Results, 1)
+	require.True(t, resp.Results[0].SearchDecision.admitted())
+	require.Equal(t, instanceID, resp.Results[0].SearchDecision.SourceInstanceID)
+	require.Equal(t, mustParseHash(t, torznabGazelleSourceHash), resp.Results[0].SearchDecision.SourceHash)
 	require.Equal(t, "gazelle:hash", resp.Results[0].MatchReason)
 	require.Contains(t, resp.Results[0].DownloadURL, "4242", "download URL should reference the gazelle torrent")
 }
 
-// Regression (PR #2156 review): a caller-imposed deadline is a form of
-// cancellation and must propagate as an error, not be degraded into a
-// Gazelle-only partial success. The expired caller deadline surfaces through
-// torznabFailed's "search timed out" call site with Gazelle matches already
-// in hand, so this pins the closure's ctx.Err() guard, which distinguishes
-// the caller's context from the internal wait timeout.
 func TestSearchTorrentMatches_CallerDeadlineIsNotPartialSuccess(t *testing.T) {
 	blockingTracker := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
@@ -164,16 +155,13 @@ func TestSearchTorrentMatches_CallerDeadlineIsNotPartialSuccess(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	t.Cleanup(cancel)
 
-	resp, _, _, err := svc.searchTorrentMatches(ctx, instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
+	resp, err := svc.searchTorrentMatches(ctx, instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
 
 	require.Error(t, err, "caller deadline expiry must not be reported as partial success")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Nil(t, resp)
+	require.Empty(t, resp.Results)
 }
 
-// Regression (PR #2427 review): the Search breakdown explains the Torznab
-// funnel only. A Gazelle match reaches the response without passing through
-// that funnel, so it must not raise the reported match count.
 func TestSearchTorrentMatches_TraceExcludesGazelleFromFinalMatches(t *testing.T) {
 	emptyFeed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/xml")
@@ -183,7 +171,7 @@ func TestSearchTorrentMatches_TraceExcludesGazelleFromFinalMatches(t *testing.T)
 
 	svc, instanceID, clients := newTorznabGazelleFixture(t, "crossseed-trace-gazelle-matches", emptyFeed.URL)
 
-	resp, _, _, err := svc.searchTorrentMatches(context.Background(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
+	resp, err := svc.searchTorrentMatches(context.Background(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
 
 	require.NoError(t, err)
 	require.NotNil(t, resp)
@@ -192,15 +180,9 @@ func TestSearchTorrentMatches_TraceExcludesGazelleFromFinalMatches(t *testing.T)
 	require.Equal(t, 0, resp.DecisionTrace.FinalMatches, "no torznab candidate was accepted")
 }
 
-// slowGazelleClients returns OPS clients whose fake answers no request, and
-// shortens the RED/OPS limit of each search. started closes at the first
-// RED/OPS request; active counts the requests that still wait.
 func slowGazelleClients(t *testing.T) (clients *gazelleClientSet, started <-chan struct{}, active *atomic.Int32) {
 	t.Helper()
-	// Not parallel: the test replaces package-level vars.
 	prevTimeout := gazelleSearchTimeout
-	// The OPS queue lets one request through every 2 s, and other tests share
-	// it. A limit above 2 s makes the request reach the fake.
 	gazelleSearchTimeout = 3 * time.Second
 	t.Cleanup(func() { gazelleSearchTimeout = prevTimeout })
 	prevFindMatch := findGazelleMatch
@@ -223,9 +205,6 @@ func slowGazelleClients(t *testing.T) (clients *gazelleClientSet, started <-chan
 	return &gazelleClientSet{byHost: map[string]*gazellemusic.Client{"orpheus.network": client}}, startedCh, active
 }
 
-// RED/OPS and Torznab run at the same time. When RED/OPS does not answer in
-// time, the search returns the Torznab results with the timeout note and starts
-// no RED/OPS cooldown.
 func TestSearchTorrentMatches_SlowGazelleKeepsTorznabResults(t *testing.T) {
 	var torznabSawGazelleWaiting atomic.Bool
 	var gazelleStarted <-chan struct{}
@@ -245,32 +224,28 @@ func TestSearchTorrentMatches_SlowGazelleKeepsTorznabResults(t *testing.T) {
 	clients, started, active := slowGazelleClients(t)
 	gazelleStarted, gazelleActive = started, active
 
-	resp, gazelleLookupCompleted, _, err := svc.searchTorrentMatches(t.Context(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
+	resp, err := svc.searchTorrentMatches(t.Context(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, torznabGazelleScope, clients)
 
 	require.NoError(t, err)
 	require.True(t, torznabSawGazelleWaiting.Load(), "Torznab must run while RED/OPS waits")
-	require.True(t, resp.GazelleTimedOut)
+	require.Equal(t, GazelleReasonTimedOut, gazelleLookupOf(t, resp.GazelleLookups, "orpheus.network").Reason)
 	require.Len(t, resp.Results, 1)
 	require.Equal(t, "torznab-guid", resp.Results[0].GUID)
-	require.False(t, gazelleLookupCompleted, "a RED/OPS timeout must start no cooldown")
+	require.False(t, gazelleCooldownDue(resp.GazelleLookups, false), "a RED/OPS timeout must start no cooldown")
 }
 
-// A RED/OPS-only dialog search that runs out of time returns an empty result
-// with the timeout note, not an error.
 func TestSearchTorrentMatches_SlowGazelleOnlyReturnsEmptyResultWithNote(t *testing.T) {
 	svc, instanceID, _ := newTorznabGazelleFixture(t, "crossseed-slow-gazelle-only", "http://127.0.0.1:1")
 	clients, _, _ := slowGazelleClients(t)
 
-	resp, gazelleLookupCompleted, _, err := svc.searchTorrentMatches(t.Context(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, searchScope{gazelleHosts: []string{"orpheus.network"}}, clients)
+	resp, err := svc.searchTorrentMatches(t.Context(), instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, searchScope{gazelle: gazelleAsks("orpheus.network")}, clients)
 
 	require.NoError(t, err)
-	require.True(t, resp.GazelleTimedOut)
+	require.Equal(t, GazelleReasonTimedOut, gazelleLookupOf(t, resp.GazelleLookups, "orpheus.network").Reason)
 	require.Empty(t, resp.Results)
-	require.False(t, gazelleLookupCompleted)
+	require.False(t, gazelleCooldownDue(resp.GazelleLookups, false))
 }
 
-// A caller that cancels while RED/OPS still waits gets the cancellation, not a
-// completed search, also after Torznab answered.
 func TestSearchTorrentMatches_CallerCancelDuringGazelleWaitIsAnError(t *testing.T) {
 	const emptyFeed = `<rss version="2.0"><channel><title>Generic</title></channel></rss>`
 	const matchFeed = `<rss version="2.0"><channel><title>Generic</title><item><title>During - LMK (2024 WF)</title><guid>torznab-guid</guid><size>123</size><enclosure url="https://example.invalid/candidate.torrent" length="123" type="application/x-bittorrent" /></item></channel></rss>`
@@ -296,11 +271,10 @@ func TestSearchTorrentMatches_CallerCancelDuringGazelleWaitIsAnError(t *testing.
 
 			svc, instanceID, _ := newTorznabGazelleFixture(t, "crossseed-cancel-gazelle-wait", tracker.URL)
 			clients, started, _ := slowGazelleClients(t)
-			// Only the cancel can end the RED/OPS wait.
 			gazelleSearchTimeout = time.Minute
 			scope := torznabGazelleScope
 			if tt.gazelleOnly {
-				scope = searchScope{gazelleHosts: []string{"orpheus.network"}}
+				scope = searchScope{gazelle: gazelleAsks("orpheus.network")}
 				answerOnce.Do(func() { close(torznabAnswered) })
 			}
 
@@ -312,10 +286,11 @@ func TestSearchTorrentMatches_CallerCancelDuringGazelleWaitIsAnError(t *testing.
 				cancel()
 			}()
 
-			resp, _, _, err := svc.searchTorrentMatches(ctx, instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, scope, clients)
+			resp, err := svc.searchTorrentMatches(ctx, instanceID, torznabGazelleSourceHash, TorrentSearchOptions{}, scope, clients)
 
 			require.ErrorIs(t, err, context.Canceled)
-			require.Nil(t, resp)
+			require.Empty(t, resp.Results)
+			require.NotEqual(t, GazelleReasonTimedOut, gazelleLookupOf(t, resp.GazelleLookups, "orpheus.network").Reason, "a canceled caller is not a timeout")
 		})
 	}
 }

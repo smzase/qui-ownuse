@@ -30,7 +30,7 @@ func TestService_deduplicateSourceTorrents_PreservesEpisodesAlongsideSeasonPacks
 		AddedOn: 1,
 	}
 
-	deduped, duplicates := svc.deduplicateSourceTorrents(context.Background(), 1, []qbt.Torrent{seasonPack, episode})
+	deduped, duplicates := svc.deduplicateSourceTorrents(context.Background(), 1, []*qbt.Torrent{&seasonPack, &episode})
 	require.Len(t, deduped, 2, "season pack should not eliminate individual episodes during deduplication")
 	require.Empty(t, duplicates)
 
@@ -55,7 +55,7 @@ func TestService_deduplicateSourceTorrents_PreservesEpisodesAlongsideSeasonPacks
 		},
 	}
 
-	dedupedEpisodes, duplicateMap := svc.deduplicateSourceTorrents(context.Background(), 1, duplicateEpisodes)
+	dedupedEpisodes, duplicateMap := svc.deduplicateSourceTorrents(context.Background(), 1, testTorrentRefs(duplicateEpisodes))
 	require.Len(t, dedupedEpisodes, 1, "exact episode duplicates should still collapse to the oldest torrent")
 	require.Equal(t, "hash-older-episode", dedupedEpisodes[0].Hash)
 	require.Contains(t, duplicateMap, "hash-older-episode")
@@ -83,13 +83,11 @@ func TestService_deduplicateSourceTorrents_PrefersRootFolders(t *testing.T) {
 		{Hash: "hash-root", Name: "Generic.Show.2025.S01E01.1080p.WEB-DL", AddedOn: 2},
 	}
 
-	deduped, _ := svc.deduplicateSourceTorrents(context.Background(), 1, torrents)
+	deduped, _ := svc.deduplicateSourceTorrents(context.Background(), 1, testTorrentRefs(torrents))
 	require.Len(t, deduped, 1)
 	require.Equal(t, "hash-root", deduped[0].Hash, "prefer torrent with root folder")
 }
 
-// countingFilesSyncManager records which hashes the deduplication pass asks
-// file lists for.
 type countingFilesSyncManager struct {
 	fakeSyncManager
 	requested []string
@@ -100,11 +98,6 @@ func (c *countingFilesSyncManager) GetTorrentFilesBatch(ctx context.Context, ins
 	return c.fakeSyncManager.GetTorrentFilesBatch(ctx, instanceID, hashes)
 }
 
-// Regression: deduplication used to fetch a file list for every torrent in the
-// library before a search run logged anything. Only the members of a group that
-// holds more than one torrent need one, so unique content costs no file request
-// at all. Discord report: cross-seed scans take an absurd amount of time to
-// start, with nothing in the log until the enumeration finishes.
 func TestService_deduplicateSourceTorrents_FetchesFilesForGroupMembersOnly(t *testing.T) {
 	files := map[string]qbt.TorrentFiles{
 		"hash-flat":  {{Name: "Show.S01E01.mkv", Size: 1 << 20}},
@@ -125,7 +118,7 @@ func TestService_deduplicateSourceTorrents_FetchesFilesForGroupMembersOnly(t *te
 		{Hash: "hash-root", Name: "Generic.Show.2025.S01E01.1080p.WEB-DL", AddedOn: 3},
 	}
 
-	deduped, _ := svc.deduplicateSourceTorrents(context.Background(), 1, torrents)
+	deduped, _ := svc.deduplicateSourceTorrents(context.Background(), 1, testTorrentRefs(torrents))
 	require.Len(t, deduped, 2)
 	require.ElementsMatch(t, []string{"hash-flat", "hash-root"}, sync.requested)
 }

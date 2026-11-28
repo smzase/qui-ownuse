@@ -1,8 +1,6 @@
 // Copyright (c) 2025-2026, s0up and the autobrr contributors.
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-// Package dirscan provides directory scanning functionality to find media files
-// and match them against Torznab indexers for cross-seeding.
 package dirscan
 
 import (
@@ -13,7 +11,6 @@ import (
 	"fmt"
 	"math/big"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -34,22 +31,17 @@ import (
 	"github.com/autobrr/qui/internal/services/crossseedroute"
 	"github.com/autobrr/qui/internal/services/jackett"
 	"github.com/autobrr/qui/internal/services/notifications"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
-// Config holds configuration for the directory scanner service.
 type Config struct {
-	// SchedulerInterval is how often to check for scheduled scans.
 	SchedulerInterval time.Duration
 
-	// MaxJitter is the maximum random delay before starting a scheduled scan.
 	MaxJitter time.Duration
 
-	// MaxConcurrentRuns limits how many scans can run across all directories.
-	// This helps avoid stampeding indexers if multiple directories are due at once.
 	MaxConcurrentRuns int
 }
 
-// DefaultConfig returns the default configuration.
 func DefaultConfig() Config {
 	return Config{
 		SchedulerInterval: 1 * time.Minute,
@@ -58,7 +50,6 @@ func DefaultConfig() Config {
 	}
 }
 
-// triggeredByWebhook marks a webhook scan. Every other run is a full scan.
 const triggeredByWebhook = "webhook"
 
 type directoryMuKey struct {
@@ -66,62 +57,50 @@ type directoryMuKey struct {
 	webhook     bool
 }
 
-// Service handles directory scanning and torrent matching.
 type Service struct {
-	cfg            Config
-	store          *models.DirScanStore
-	crossSeedStore *models.CrossSeedStore
-	torrentFiles   torrentFilesReader
-	jackettService *jackett.Service
-	arrService     *arr.Service // ARR service for external ID lookup (optional)
-	// Optional store for tracker display-name resolution (shared with cross-seed).
+	cfg                       Config
+	store                     *models.DirScanStore
+	crossSeedStore            *models.CrossSeedStore
+	torrentFiles              torrentFilesReader
+	jackettService            *jackett.Service
+	arrService                *arr.Service
 	trackerCustomizationStore *models.TrackerCustomizationStore
 	notifier                  notifications.Notifier
 	backendPool               *fsops.Pool
 	adder                     *crossseed.Adder
+	transfers                 transfers
 
-	// Components for search/match/inject
 	parser   *Parser
 	searcher *Searcher
 	injector *Injector
 
-	// Per-directory mutexes: two full scans or two webhook scans of a directory
-	// do not overlap, but a webhook scan does not wait for a full scan.
-	directoryMu map[directoryMuKey]*sync.Mutex
-	mu          sync.Mutex // protects directoryMu map
+	directoryMu      map[directoryMuKey]*sync.Mutex
+	directoryWriteMu sync.Mutex
+	mu               sync.Mutex
 
-	// In-memory cancel handles keyed by runID.
 	cancelFuncs map[int64]context.CancelFunc
 	cancelMu    sync.Mutex
 
-	// Serializes run creation and CancelScan, so no run starts between the list and the
-	// cancel of Pause, and webhook merges create no duplicate follow-up runs.
 	runMu sync.Mutex
 
-	// In-memory progress snapshot keyed by runID (for live UI updates).
 	runProgress map[int64]*runProgress
 	progressMu  sync.Mutex
 
-	// Scheduler control
 	schedulerCtx    context.Context
 	schedulerCancel context.CancelFunc
 	schedulerWg     sync.WaitGroup
 
-	// Global run semaphore to cap concurrent full scans. Webhook scans do not
-	// take it, so an import is not stuck behind a long full scan.
 	runSem chan struct{}
 
-	// searchGate lets one item search at a time across runs.
 	searchGate searchGate
 
 	activityPublisher activity.Publisher
 	crossSeedRoutes   *crossseedroute.Service
 }
 
-// syncManagerTorrentChecker adapts SyncManager to the TorrentChecker interface.
 type syncManagerTorrentChecker struct{ sm *qbittorrent.SyncManager }
 
-func (c *syncManagerTorrentChecker) HasTorrentByAnyHash(ctx context.Context, instanceID int, hashes []string) (*qbt.Torrent, bool, error) {
+func (c *syncManagerTorrentChecker) HasTorrentByAnyHash(ctx context.Context, instanceID int, hashes []infohash.Hash) (*qbt.Torrent, bool, error) {
 	if c == nil || c.sm == nil {
 		return nil, false, nil
 	}
@@ -132,12 +111,8 @@ func (c *syncManagerTorrentChecker) HasTorrentByAnyHash(ctx context.Context, ins
 	return torrent, exists, nil
 }
 
-// syncManagerTorrentFiles adds the first-sync check of the seeding index to
-// SyncManager.
 type syncManagerTorrentFiles struct{ *qbittorrent.SyncManager }
 
-// SeedingReady asks for a sync when the instance has none yet, because a
-// failed first sync is not retried until something else asks for one.
 func (f syncManagerTorrentFiles) SeedingReady(ctx context.Context, instanceID int) error {
 	client, err := f.GetClient(ctx, instanceID)
 	if err != nil {
@@ -150,16 +125,14 @@ func (f syncManagerTorrentFiles) SeedingReady(ctx context.Context, instanceID in
 	return nil
 }
 
-// NewService creates a new directory scanner service.
 func NewService(
 	cfg Config,
 	store *models.DirScanStore,
 	crossSeedStore *models.CrossSeedStore,
-	instanceStore *models.InstanceStore,
 	syncManager *qbittorrent.SyncManager,
 	jackettService *jackett.Service,
-	arrService *arr.Service, // optional, for external ID lookup
-	trackerCustomizationStore *models.TrackerCustomizationStore, // optional, for display-name resolution
+	arrService *arr.Service,
+	trackerCustomizationStore *models.TrackerCustomizationStore,
 	notifier notifications.Notifier,
 	backendPool *fsops.Pool,
 	adder *crossseed.Adder,
@@ -174,11 +147,10 @@ func NewService(
 		cfg.MaxConcurrentRuns = DefaultConfig().MaxConcurrentRuns
 	}
 
-	// Initialize components
-	parser := NewParser(nil) // nil uses default normalizer
+	parser := NewParser(nil)
 	searcher := NewSearcher(jackettService, parser)
 	torrentChecker := &syncManagerTorrentChecker{sm: syncManager}
-	injector := NewInjector(jackettService, crossseed.NewAligner(syncManager), adder, torrentChecker, instanceStore, trackerCustomizationStore, backendPool)
+	injector := NewInjector(jackettService, crossseed.NewAligner(syncManager), adder, torrentChecker, trackerCustomizationStore, backendPool)
 
 	return &Service{
 		cfg:                       cfg,
@@ -202,9 +174,6 @@ func NewService(
 	}
 }
 
-// SetActivityPublisher wires the qui server-event hub so directory-scan run
-// transitions are pushed to connected clients instead of polled. Safe to call
-// once at startup.
 func (s *Service) SetActivityPublisher(publisher activity.Publisher) {
 	if s == nil || publisher == nil {
 		return
@@ -212,15 +181,10 @@ func (s *Service) SetActivityPublisher(publisher activity.Publisher) {
 	s.activityPublisher = publisher
 }
 
-// SetCrossSeedRoutes wires the cross-seed routes (ADR 0035). Safe to call once at startup.
 func (s *Service) SetCrossSeedRoutes(routes *crossseedroute.Service) {
 	s.crossSeedRoutes = routes
 }
 
-// emitRunActivity signals connected clients that a directory's scan-run state
-// changed so they refetch. The frontend keys these queries by directory id, so
-// ResourceID is always the directory id. Must be called after any state
-// transition completes and after releasing locks.
 func (s *Service) emitRunActivity(directoryID, instanceID int) {
 	if s == nil || s.activityPublisher == nil || directoryID <= 0 {
 		return
@@ -232,9 +196,6 @@ func (s *Service) emitRunActivity(directoryID, instanceID int) {
 	})
 }
 
-// emitRunActivityForRun resolves the owning directory for a run and emits a
-// scan-run activity event. Used by terminal-state helpers where only the run id
-// is in scope.
 func (s *Service) emitRunActivityForRun(ctx context.Context, runID int64, instanceID int) {
 	if s == nil || s.activityPublisher == nil || s.store == nil || runID <= 0 {
 		return
@@ -249,7 +210,6 @@ func (s *Service) emitRunActivityForRun(ctx context.Context, runID int64, instan
 	s.emitRunActivity(run.DirectoryID, instanceID)
 }
 
-// Start starts the scheduler loop.
 func (s *Service) Start(ctx context.Context) error {
 	if err := s.recoverStuckRuns(); err != nil {
 		log.Error().Err(err).Msg("dirscan: failed to recover stuck runs")
@@ -265,7 +225,6 @@ func (s *Service) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop stops the scheduler and waits for completion.
 func (s *Service) Stop() {
 	if s.schedulerCancel != nil {
 		s.schedulerCancel()
@@ -274,7 +233,6 @@ func (s *Service) Stop() {
 	log.Info().Msg("dirscan: scheduler stopped")
 }
 
-// runScheduler periodically checks for directories due for scanning.
 func (s *Service) runScheduler() {
 	defer s.schedulerWg.Done()
 
@@ -291,7 +249,6 @@ func (s *Service) runScheduler() {
 	}
 }
 
-// checkScheduledScans checks all enabled directories and triggers scans if due.
 func (s *Service) checkScheduledScans() {
 	ctx := s.schedulerCtx
 
@@ -317,7 +274,6 @@ func (s *Service) checkScheduledScans() {
 	}
 }
 
-// isDueForScan checks if a directory is due for scheduled scanning.
 func (s *Service) isDueForScan(dir *models.DirScanDirectory) bool {
 	if dir.LastScanAt == nil {
 		return true
@@ -327,13 +283,11 @@ func (s *Service) isDueForScan(dir *models.DirScanDirectory) bool {
 	return time.Now().After(nextScan)
 }
 
-// triggerScheduledScan triggers a scan for a directory if no active scan exists.
 func (s *Service) triggerScheduledScan(directoryID int) {
 	ctx := s.schedulerCtx
 
 	runID, err := s.createScheduledRun(ctx, directoryID)
 	if err != nil {
-		// ErrDirScanRunAlreadyActive is expected if a scan is in progress
 		if !errors.Is(err, models.ErrDirScanRunAlreadyActive) {
 			log.Error().Err(err).Int("directoryID", directoryID).Msg("dirscan: failed to create scheduled run")
 		}
@@ -345,7 +299,6 @@ func (s *Service) triggerScheduledScan(directoryID int) {
 
 	l := log.With().Int("directoryID", directoryID).Int64("runID", runID).Logger()
 
-	// Run queued for this directory.
 	s.emitRunActivity(directoryID, 0)
 
 	if s.cfg.MaxJitter > 0 {
@@ -363,7 +316,6 @@ func (s *Service) triggerScheduledScan(directoryID int) {
 		}
 	}
 
-	// Check if run was canceled in DB while waiting for jitter
 	run, err := s.store.GetRun(ctx, runID)
 	if err != nil {
 		l.Error().Err(err).Msg("dirscan: failed to get run before start")
@@ -376,8 +328,6 @@ func (s *Service) triggerScheduledScan(directoryID int) {
 	s.startRun(ctx, directoryID, runID)
 }
 
-// createScheduledRun returns 0 when a Pause made the directory no longer due
-// after the scheduler listed it.
 func (s *Service) createScheduledRun(ctx context.Context, directoryID int) (int64, error) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
@@ -428,7 +378,6 @@ func (s *Service) startRun(parent context.Context, directoryID int, runID int64)
 	}()
 }
 
-// StartManualScan starts a manual scan for a directory.
 func (s *Service) StartManualScan(ctx context.Context, directoryID int) (int64, error) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
@@ -438,16 +387,39 @@ func (s *Service) StartManualScan(ctx context.Context, directoryID int) (int64, 
 		return 0, fmt.Errorf("create run: %w", err)
 	}
 
-	// Run queued for this directory.
 	s.emitRunActivity(directoryID, 0)
 
-	// Use Background() as parent so the scan survives after the HTTP request completes.
 	s.startRun(context.Background(), directoryID, runID)
 
 	return runID, nil
 }
 
-// StartWebhookScan starts a webhook-triggered subtree scan for a directory.
+func (s *Service) DirectoryPaths(ctx context.Context, dir *models.DirScanDirectory) fsops.PathDialect {
+	if s.backendPool == nil {
+		return fsops.HostPaths
+	}
+	backend, _, err := s.backendPool.Require(ctx, dir.TargetInstanceID, models.CapabilityRead)
+	if err != nil {
+		return fsops.HostPaths
+	}
+	return backend.Paths()
+}
+
+func (s *Service) WebhookScanRoot(ctx context.Context, dir *models.DirScanDirectory, cleanPath string) string {
+	if s.backendPool == nil {
+		return cleanPath
+	}
+	backend, _, err := s.backendPool.Require(ctx, dir.TargetInstanceID, models.CapabilityRead)
+	if err != nil {
+		return cleanPath
+	}
+	info, err := backend.Stat(ctx, cleanPath)
+	if err != nil || info.IsDir {
+		return cleanPath
+	}
+	return backend.Paths().Dir(cleanPath)
+}
+
 func (s *Service) StartWebhookScan(ctx context.Context, directoryID int, scanRoot string) (int64, error) {
 	if s == nil || s.store == nil {
 		return 0, errors.New("dirscan service is not initialized")
@@ -465,13 +437,11 @@ func (s *Service) StartWebhookScan(ctx context.Context, directoryID int, scanRoo
 	if err != nil {
 		return 0, fmt.Errorf("list active runs: %w", err)
 	}
-	// A webhook merges only into a queued webhook scan, so a directory has at
-	// most one webhook scan running and one queued behind it.
 	for _, run := range active {
 		if run.TriggeredBy != triggeredByWebhook || run.Status != models.DirScanRunStatusQueued {
 			continue
 		}
-		if mergedRoot := mergeWebhookScanRoots(dir.Path, run.ScanRoot, scanRoot); mergedRoot != run.ScanRoot {
+		if mergedRoot := mergeWebhookScanRoots(s.DirectoryPaths(ctx, dir), dir.Path, run.ScanRoot, scanRoot); mergedRoot != run.ScanRoot {
 			if err := s.store.UpdateRunScanRoot(ctx, run.ID, mergedRoot); err != nil {
 				return 0, fmt.Errorf("merge queued webhook scan root: %w", err)
 			}
@@ -484,14 +454,12 @@ func (s *Service) StartWebhookScan(ctx context.Context, directoryID int, scanRoo
 		return 0, fmt.Errorf("create webhook run: %w", err)
 	}
 
-	// Run queued for this directory.
 	s.emitRunActivity(directoryID, 0)
 
 	s.startRun(context.Background(), directoryID, runID)
 	return runID, nil
 }
 
-// CancelScan cancels every queued and running scan of a directory.
 func (s *Service) CancelScan(ctx context.Context, directoryID int) error {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
@@ -518,19 +486,14 @@ func (s *Service) CancelScan(ctx context.Context, directoryID int) error {
 		}
 	}
 
-	// Pause updates last_scan_at, so the scheduler does not start a new scan right after it.
-	// A queued run did not set last_scan_at yet. A full scan that runs longer than the scan
-	// interval makes the directory due again.
 	if err := s.store.UpdateDirectoryLastScan(context.Background(), directoryID); err != nil {
 		log.Debug().Err(err).Int("directoryID", directoryID).Msg("dirscan: failed to bump last scan after cancel")
 	}
 
-	// Run canceled for this directory.
 	s.emitRunActivity(directoryID, 0)
 	return nil
 }
 
-// GetActiveRun returns the currently active run for a directory, if any.
 func (s *Service) GetActiveRun(ctx context.Context, directoryID int) (*models.DirScanRun, error) {
 	run, err := s.store.GetActiveRun(ctx, directoryID)
 	if err != nil {
@@ -539,8 +502,6 @@ func (s *Service) GetActiveRun(ctx context.Context, directoryID int) (*models.Di
 	return run, nil
 }
 
-// GetStatus returns the queued and running runs of a directory. When none
-// is active, it returns the most recent run, or nothing for a new directory.
 func (s *Service) GetStatus(ctx context.Context, directoryID int) ([]*models.DirScanRun, error) {
 	runs, err := s.store.ListActiveRuns(ctx, directoryID)
 	if err != nil {
@@ -563,7 +524,6 @@ func (s *Service) GetStatus(ctx context.Context, directoryID int) ([]*models.Dir
 	return runs, nil
 }
 
-// executeScan performs the actual directory scan.
 func (s *Service) executeScan(ctx context.Context, directoryID int, runID int64) {
 	defer s.clearRunProgress(runID)
 
@@ -572,7 +532,6 @@ func (s *Service) executeScan(ctx context.Context, directoryID int, runID int64)
 		Int64("runID", runID).
 		Logger()
 
-	// Check if run was canceled in DB before execution
 	run, err := s.store.GetRun(ctx, runID)
 	if err != nil {
 		l.Error().Err(err).Msg("dirscan: failed to get run")
@@ -597,7 +556,6 @@ func (s *Service) executeScan(ctx context.Context, directoryID int, runID int64)
 	dirMu.Lock()
 	defer dirMu.Unlock()
 
-	// Only the still-queued run that won the lock may advance to scanning.
 	advanced, err := s.store.UpdateRunStatusIfCurrent(ctx, runID, models.DirScanRunStatusQueued, models.DirScanRunStatusScanning)
 	if err != nil {
 		l.Debug().Err(err).Msg("dirscan: failed to update run status to scanning")
@@ -607,7 +565,6 @@ func (s *Service) executeScan(ctx context.Context, directoryID int, runID int64)
 		return
 	}
 
-	// Run advanced from queued to scanning.
 	s.emitRunActivity(directoryID, 0)
 
 	run, err = s.store.GetRun(ctx, runID)
@@ -678,7 +635,6 @@ func (s *Service) executeScan(ctx context.Context, directoryID int, runID int64)
 		l.Error().Err(err).Msg("dirscan: failed to update run stats")
 	}
 
-	// Run advanced from scanning to searching.
 	s.emitRunActivity(directoryID, dir.TargetInstanceID)
 
 	l.Info().
@@ -697,17 +653,11 @@ func (s *Service) executeScan(ctx context.Context, directoryID int, runID int64)
 
 	matchesFound, torrentsAdded := s.runSearchAndInjectPhase(ctx, dir, target, workSelection, fileIDIndex, trackedFiles, settings, matcher, runID, enabledIndexerIDs, &l)
 	completed := s.finalizeRun(ctx, runID, workSelection.eligibleFiles, workSelection.skippedFiles, matchesFound, torrentsAdded, dir.TargetInstanceID, &l)
-	// Only a run that walked the whole directory can judge what is missing from it.
-	// A webhook or manual run narrowed to a subfolder refreshes just that subfolder's
-	// rows, so pruning on it would delete every live row outside the subroot.
 	if completed && scanRoot == dir.Path {
 		s.pruneMissingFilesBestEffort(dir.ID, &l)
 	}
 }
 
-// enabledIndexerIDSet returns the IDs of all enabled indexers as a set.
-// It returns nil when the lookup fails; callers then keep the old behavior
-// (no_match rows are not reopened and new stamps carry no search set).
 func (s *Service) enabledIndexerIDSet(ctx context.Context, l *zerolog.Logger) map[int]struct{} {
 	if s == nil || s.jackettService == nil {
 		return nil
@@ -746,7 +696,6 @@ func (s *Service) markRunCanceled(ctx context.Context, runID int64, l *zerolog.L
 		return
 	}
 
-	// Run canceled.
 	s.emitRunActivityForRun(context.Background(), runID, 0)
 }
 
@@ -777,7 +726,6 @@ func matchModeFromSettings(settings *models.DirScanSettings) MatchMode {
 	return MatchModeStrict
 }
 
-// finalizeRun reports whether the run reached the success state.
 func (s *Service) finalizeRun(ctx context.Context, runID int64, filesFound, filesSkipped, matchesFound, torrentsAdded int, instanceID int, l *zerolog.Logger) bool {
 	if s == nil || s.store == nil || runID <= 0 {
 		return false
@@ -802,7 +750,6 @@ func (s *Service) finalizeRun(ctx context.Context, runID int64, filesFound, file
 		return false
 	}
 
-	// Run completed successfully.
 	s.emitRunActivityForRun(ctx, runID, instanceID)
 
 	startedAt, completedAt := s.getRunTimes(ctx, runID)
@@ -826,9 +773,6 @@ func (s *Service) finalizeRun(ctx context.Context, runID int64, filesFound, file
 	return true
 }
 
-// pruneMissingFilesBestEffort drops tracked rows for files that successive scans no
-// longer find. It runs only after a successful scan, so a failed walk over an
-// unavailable filesystem never removes rows.
 func (s *Service) pruneMissingFilesBestEffort(directoryID int, l *zerolog.Logger) {
 	if s == nil || s.store == nil || directoryID <= 0 {
 		return
@@ -873,31 +817,24 @@ func (s *Service) releaseRunSlot() {
 	}
 }
 
-// handleCancellation checks for context cancellation and updates the run status.
-// Returns true if the scan was canceled and should stop.
 func (s *Service) handleCancellation(ctx context.Context, runID int64, l *zerolog.Logger, phase string) bool {
 	if ctx.Err() == nil {
 		return false
 	}
 	l.Info().Msgf("dirscan: scan canceled %s", phase)
-	// Use background context since the run context is canceled
 	if err := s.store.UpdateRunCanceled(context.Background(), runID); err != nil {
 		l.Error().Err(err).Msg("dirscan: failed to mark run as canceled")
 	}
 
-	// Run canceled mid-scan.
 	s.emitRunActivityForRun(context.Background(), runID, 0)
 	return true
 }
 
-// scanTarget is a run's backend and the row it was chosen from, both from one read.
 type scanTarget struct {
 	backend  fsops.Backend
 	instance *models.Instance
 }
 
-// validateDirectory validates the directory configuration and target instance.
-// Returns the directory, its scan target and true if valid, or false if invalid.
 func (s *Service) validateDirectory(ctx context.Context, directoryID int, runID int64, l *zerolog.Logger) (*models.DirScanDirectory, *scanTarget, bool) {
 	dir, err := s.store.GetDirectory(ctx, directoryID)
 	if err != nil {
@@ -919,8 +856,7 @@ func (s *Service) validateDirectory(ctx context.Context, directoryID int, runID 
 		return nil, nil, false
 	}
 
-	// Injection refuses a remote instance too, and #2919 lifts both together.
-	if err != nil || models.FilesystemAccessMode(instance) != models.FilesystemModeLocal {
+	if err != nil {
 		errMsg := "target instance does not have local filesystem access"
 		l.Error().Msg("dirscan: " + errMsg)
 		s.markRunFailed(ctx, runID, errMsg, dir.TargetInstanceID, l)
@@ -930,18 +866,12 @@ func (s *Service) validateDirectory(ctx context.Context, directoryID int, runID 
 	return dir, &scanTarget{backend: backend, instance: instance}, true
 }
 
-// runScanPhase executes the directory scanning phase.
-// Returns the raw scan result and true if successful, or nil and false on failure.
 func (s *Service) runScanPhase(ctx context.Context, dir *models.DirScanDirectory, target *scanTarget, scanRoot string, runID int64, l *zerolog.Logger) (*ScanResult, *seedingIndex, bool) {
 	scanner := NewScanner(target.backend)
 
-	// Build FileID index from qBittorrent torrents for already-seeding detection.
-	// This is best-effort; if it fails, scanning continues without seeding skips,
-	// and files marked already seeding by an earlier run keep that status. Without
-	// identity no file could enter the index, so its stats would only cost time.
-	// A lost connection fails the run, since the walk would hit it next.
 	fileIDIndex := &seedingIndex{}
-	if models.FilesystemCapabilitiesOf(target.instance).Identity {
+	hasIdentity := models.FilesystemCapabilitiesOf(target.instance).Identity
+	if hasIdentity {
 		index, err := s.buildFileIDIndex(ctx, target.instance, target.backend, l)
 		switch {
 		case errors.Is(err, fsops.ErrConnectionLost):
@@ -956,6 +886,14 @@ func (s *Service) runScanPhase(ctx context.Context, dir *models.DirScanDirectory
 		}
 	}
 
+	transferFolders, err := s.runningTransferFolders(ctx, target.instance.ID, target.backend.Paths())
+	if err != nil {
+		l.Error().Err(err).Msg("dirscan: failed to read the folders of running Transfers")
+		s.markRunFailed(ctx, runID, fmt.Sprintf("scan failed: %v", err), dir.TargetInstanceID, l)
+		return nil, nil, false
+	}
+	scanner.ignorePaths = transferFolders
+
 	scanResult, err := scanner.ScanDirectory(ctx, scanRoot)
 	if err != nil {
 		l.Error().Err(err).Msg("dirscan: failed to scan directory")
@@ -963,7 +901,46 @@ func (s *Service) runScanPhase(ctx context.Context, dir *models.DirScanDirectory
 		return nil, nil, false
 	}
 
+	if err := s.checkWalkedEndpoint(ctx, target.instance); err != nil {
+		l.Error().Err(err).Msg("dirscan: failing scan, the remote instance changed while it ran")
+		s.markRunFailed(ctx, runID, fmt.Sprintf("scan failed: %v", err), dir.TargetInstanceID, l)
+		return nil, nil, false
+	}
+
+	if hasIdentity {
+		if missing := countFilesWithoutIdentity(scanResult); missing > 0 {
+			l.Info().Int("files", missing).Msg("dirscan: scanned files have no identity, so they cannot be seen as already seeding or renamed")
+		}
+	}
+
 	return scanResult, fileIDIndex, true
+}
+
+func (s *Service) checkWalkedEndpoint(ctx context.Context, walked *models.Instance) error {
+	endpoint := fsops.WalkedEndpoint(walked)
+	if endpoint == "" {
+		return nil
+	}
+	_, current, err := s.backendPool.Require(ctx, walked.ID, models.CapabilityRead)
+	if err != nil && !errors.Is(err, fsops.ErrNotCapable) {
+		return fmt.Errorf("reload instance after the walk: %w", err)
+	}
+	if err != nil || fsops.WalkedEndpoint(current) != endpoint {
+		return errRemoteTargetChanged
+	}
+	return nil
+}
+
+func countFilesWithoutIdentity(result *ScanResult) int {
+	missing := 0
+	for _, searchee := range result.Searchees {
+		for _, f := range searchee.Files {
+			if f.FileID.IsZero() {
+				missing++
+			}
+		}
+	}
+	return missing
 }
 
 func maxSearcheeAgeDaysFromSettings(settings *models.DirScanSettings) int {
@@ -981,7 +958,6 @@ func effectiveMaxSearcheeAgeDays(settings *models.DirScanSettings, triggeredBy s
 	return maxSearcheeAgeDaysFromSettings(settings)
 }
 
-// runSearchAndInjectPhase searches indexers for each searchee and injects matches.
 func (s *Service) runSearchAndInjectPhase(
 	ctx context.Context,
 	dir *models.DirScanDirectory,
@@ -1089,63 +1065,19 @@ func (s *Service) processRootSearchee(
 		return matchesFoundOut, torrentsAddedOut
 	}
 
-	isFinalInDB := func(path string) bool {
-		if trackedFiles == nil {
-			return false
-		}
-		return isFinalTrackedFile(trackedFiles.byPath[path], enabledIndexerIDs)
-	}
-
-	fileUpdates := make(map[string]dirScanFileUpdate)
-	attemptedFiles := make(map[string]struct{})
-	// The set of indexers this scan considers; recorded on no_match stamps so a
-	// later scan can reopen the file when new indexers appear.
-	consideredIndexerIDs := sortedIndexerIDs(enabledIndexerIDs)
-	// Files of a work item that asked for a retry stay pending, also when a
-	// season search and its episode searches cover the same files.
-	retryFiles := make(map[string]struct{})
-	hadSearchSuccess := false
-	hadSearchError := false
-	hasProcessingError := false
-	hasAcceptedMatch := false
-
-	// If the entire root searchee is already seeding, mark all files as final and skip searching.
-	// This prevents already-seeding folders from staying eligible due to non-video extras.
 	if isAlreadySeedingByFileID(searchee, fileIDIndex) {
-		for _, f := range searchee.Files {
-			if f == nil {
-				continue
-			}
-			if isFinalInDB(f.Path) {
-				continue
-			}
-			fileUpdates[f.Path] = dirScanFileUpdate{status: models.DirScanFileStatusAlreadySeeding}
-		}
-
-		if err := s.finalizeRootSearcheeFileStatuses(
-			ctx,
-			dir.ID,
-			searchee,
-			fileUpdates,
-			attemptedFiles,
-			trackedFiles,
-			false,
-			false,
-			false,
-			false,
-			nil,
-			enabledIndexerIDs,
-			l,
-		); err != nil && l != nil {
+		reports := []workItemReport{{files: searcheeFilePaths(searchee), search: itemSeedsAlready}}
+		if err := s.persistSearcheeOutcome(ctx, dir.ID, searchee, trackedFiles, enabledIndexerIDs, false, reports, l); err != nil && l != nil {
 			l.Debug().Err(err).Str("name", searchee.Name).Msg("dirscan: failed to persist already-seeding searchee file statuses")
 		}
-
 		return matchesFoundOut, torrentsAddedOut
 	}
 
+	reports := make([]workItemReport, 0, len(workItems))
+	canceled := false
 	for _, item := range workItems {
 		if ctx.Err() != nil {
-			hasProcessingError = true
+			canceled = true
 			break
 		}
 		if shouldSkipWorkItemTVGroup(item, injectedTVGroups) {
@@ -1155,192 +1087,65 @@ func (s *Service) processRootSearchee(
 			continue
 		}
 
-		if isAlreadySeedingByFileID(item.searchee, fileIDIndex) {
-			for _, f := range item.searchee.Files {
-				if f == nil {
-					continue
-				}
-				if isFinalInDB(f.Path) {
-					continue
-				}
-				if existing, ok := fileUpdates[f.Path]; ok && (existing.status == models.DirScanFileStatusMatched || existing.status == models.DirScanFileStatusInQBittorrent) {
-					continue
-				}
-				fileUpdates[f.Path] = dirScanFileUpdate{status: models.DirScanFileStatusAlreadySeeding}
+		report := workItemReport{search: itemSeedsAlready}
+		if !isAlreadySeedingByFileID(item.searchee, fileIDIndex) {
+			stillPending := func() bool {
+				return !s.itemFinishedByAnotherRun(ctx, dir.ID, item, trackedFiles, enabledIndexerIDs, l)
 			}
-			continue
+			report = s.processSearchee(ctx, dir, target, item.searchee, settings, matcher, runID, enabledIndexerIDs, stillPending, l)
 		}
+		report.files = searcheeFilePaths(item.searchee)
+		report.episode = item.isEpisode
+		reports = append(reports, report)
 
-		stillPending := func() bool {
-			return !s.itemFinishedByAnotherRun(ctx, dir.ID, item, trackedFiles, enabledIndexerIDs, l)
-		}
-		matches, outcome := s.processSearchee(ctx, dir, target, item.searchee, settings, matcher, runID, enabledIndexerIDs, stillPending, l)
-		if outcome.searched || outcome.searchError {
-			for _, f := range item.searchee.Files {
-				if f == nil {
-					continue
-				}
-				attemptedFiles[f.Path] = struct{}{}
-			}
-		}
-		if outcome.searched {
-			hadSearchSuccess = true
-		}
-		if outcome.retry {
-			for _, f := range item.searchee.Files {
-				if f != nil {
-					retryFiles[f.Path] = struct{}{}
-				}
-			}
-		}
-		if outcome.searchError {
-			hadSearchError = true
-			hasProcessingError = true
-			for _, f := range item.searchee.Files {
-				if f == nil {
-					continue
-				}
-				if isFinalInDB(f.Path) {
-					continue
-				}
-				if existing, ok := fileUpdates[f.Path]; ok && (existing.status == models.DirScanFileStatusMatched || existing.status == models.DirScanFileStatusInQBittorrent) {
-					continue
-				}
-				fileUpdates[f.Path] = dirScanFileUpdate{status: models.DirScanFileStatusError}
-			}
-		}
-		if len(matches) == 0 {
-			continue
-		}
-
-		var (
-			anyInjected  bool
-			anyNonFailed bool
-			primaryMatch *searcheeMatch
-		)
-
-		for _, m := range matches {
-			if m == nil {
+		matches := 0
+		anyInjected := false
+		for _, c := range report.candidates {
+			if !c.isMatch() {
 				continue
 			}
-
+			matches++
 			matchesFoundOut++
-
-			if m.injected {
+			if c.added() {
 				torrentsAddedOut++
 				anyInjected = true
 			}
-			if !m.injectionFailed {
-				anyNonFailed = true
-			}
-
-			if primaryMatch == nil {
-				primaryMatch = m
-				continue
-			}
-			if !primaryMatch.injected && m.injected {
-				primaryMatch = m
-				continue
-			}
-			if !primaryMatch.injected && !primaryMatch.inQBittorrent && m.inQBittorrent {
-				primaryMatch = m
-				continue
-			}
+		}
+		if matches == 0 {
+			continue
 		}
 
-		// A season pack covers the other episodes of its group. A single episode does not.
 		if anyInjected && !item.isEpisode {
 			markTVGroupInjected(injectedTVGroups, item.tvGroup)
 		}
 
 		s.setRunProgress(runID, matchesFoundOut, torrentsAddedOut)
-
-		// If we found matches but all accepted injections failed, mark this work as error so it can be inspected.
-		// (A successful injection or an "already in qBittorrent" outcome is considered a success.)
-		if !anyNonFailed || primaryMatch == nil {
-			hasProcessingError = true
-			for _, f := range item.searchee.Files {
-				if f == nil {
-					continue
-				}
-				if isFinalInDB(f.Path) {
-					continue
-				}
-				if existing, ok := fileUpdates[f.Path]; ok && (existing.status == models.DirScanFileStatusMatched || existing.status == models.DirScanFileStatusInQBittorrent) {
-					continue
-				}
-				fileUpdates[f.Path] = dirScanFileUpdate{status: models.DirScanFileStatusError}
-			}
-			continue
-		}
-
-		updateStatus := models.DirScanFileStatusMatched
-		if !anyInjected && primaryMatch.inQBittorrent {
-			updateStatus = models.DirScanFileStatusInQBittorrent
-		}
-
-		hasAcceptedMatch = true
-
-		var indexerID *int
-		if primaryMatch.searchResult != nil && primaryMatch.searchResult.IndexerID > 0 {
-			id := primaryMatch.searchResult.IndexerID
-			indexerID = &id
-		}
-
-		if primaryMatch.matchResult != nil {
-			var torrentHash string
-			if primaryMatch.parsedTorrent != nil {
-				torrentHash = primaryMatch.parsedTorrent.InfoHash
-			}
-			for _, pair := range primaryMatch.matchResult.MatchedFiles {
-				if pair.SearcheeFile == nil {
-					continue
-				}
-				fileUpdates[pair.SearcheeFile.Path] = dirScanFileUpdate{
-					status:             updateStatus,
-					matchedTorrentHash: torrentHash,
-					matchedIndexerID:   indexerID,
-				}
-			}
-		}
 	}
 
-	for path := range retryFiles {
-		delete(attemptedFiles, path)
-	}
-
-	finalizeCtx := ctx
+	persistCtx := ctx
 	if ctx.Err() != nil {
-		persistCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		detached, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		finalizeCtx = persistCtx
+		persistCtx = detached
 	}
 
-	if err := s.finalizeRootSearcheeFileStatuses(
-		finalizeCtx,
-		dir.ID,
-		searchee,
-		fileUpdates,
-		attemptedFiles,
-		trackedFiles,
-		hasAcceptedMatch,
-		hadSearchSuccess,
-		hadSearchError,
-		hasProcessingError,
-		consideredIndexerIDs,
-		enabledIndexerIDs,
-		l,
-	); err != nil && l != nil {
+	if err := s.persistSearcheeOutcome(persistCtx, dir.ID, searchee, trackedFiles, enabledIndexerIDs, canceled, reports, l); err != nil && l != nil {
 		l.Debug().Err(err).Str("name", searchee.Name).Msg("dirscan: failed to persist searchee file statuses")
 	}
 
 	return matchesFoundOut, torrentsAddedOut
 }
 
-// itemFinishedByAnotherRun rereads the item's files into the run's snapshot and
-// reports whether another run of the directory finished them since the snapshot.
-// A webhook scan and a full scan can run on the same directory at once. The
-// reread also stops the final status update from overwriting the other run's result.
+func searcheeFilePaths(searchee *Searchee) []string {
+	paths := make([]string, 0, len(searchee.Files))
+	for _, f := range searchee.Files {
+		if f != nil {
+			paths = append(paths, f.Path)
+		}
+	}
+	return paths
+}
+
 func (s *Service) itemFinishedByAnotherRun(
 	ctx context.Context,
 	directoryID int,
@@ -1387,105 +1192,61 @@ func shouldSkipWorkItemTVGroup(item searcheeWorkItem, injectedTVGroups map[tvGro
 	return alreadyInjected
 }
 
-func (s *Service) finalizeRootSearcheeFileStatuses(
+func (s *Service) persistSearcheeOutcome(
 	ctx context.Context,
 	directoryID int,
 	root *Searchee,
-	updates map[string]dirScanFileUpdate,
-	attemptedFiles map[string]struct{},
 	trackedFiles *trackedFilesIndex,
-	hasAcceptedMatch bool,
-	hadSearchSuccess bool,
-	hadSearchError bool,
-	hasProcessingError bool,
-	consideredIndexerIDs []int,
 	enabledIndexerIDs map[int]struct{},
+	canceled bool,
+	reports []workItemReport,
 	l *zerolog.Logger,
 ) error {
-	if s == nil || s.store == nil || directoryID <= 0 || root == nil {
+	if s.store == nil {
 		return nil
 	}
 
-	markAllError := !hasAcceptedMatch && hadSearchError && !hadSearchSuccess
-	markRemainingNoMatch := !hasProcessingError && (hasAcceptedMatch || hadSearchSuccess)
-
+	files := make([]searcheeFile, 0, len(root.Files))
 	for _, f := range root.Files {
 		if f == nil {
 			continue
 		}
-
-		_, attempted := attemptedFiles[f.Path]
-		isVideo := isVideoPath(f.Path)
-
-		tracked := (*models.DirScanFile)(nil)
+		var tracked *models.DirScanFile
 		if trackedFiles != nil {
 			tracked = trackedFiles.byPath[f.Path]
 		}
-		isFinal := isFinalTrackedFile(tracked, enabledIndexerIDs)
+		files = append(files, searcheeFile{path: f.Path, video: isVideoPath(f.Path), final: isFinalTrackedFile(tracked, enabledIndexerIDs)})
+	}
 
-		update, ok := updates[f.Path]
-		switch {
-		case ok:
-			// Avoid downgrading already-final rows (e.g. matched -> already_seeding / error) when a
-			// partially-processed searchee is resumed.
-			if isFinal && (update.status == models.DirScanFileStatusAlreadySeeding || update.status == models.DirScanFileStatusError) {
-				continue
-			}
-			if err := s.upsertDirScanFileStatus(ctx, directoryID, f, update); err != nil {
-				return err
-			}
-		case markAllError:
-			if isFinal {
-				continue
-			}
-			// Only mark work that was actually attempted as error; skipped TV-group files should remain eligible.
-			if !attempted {
-				continue
-			}
-			if err := s.upsertDirScanFileStatus(ctx, directoryID, f, dirScanFileUpdate{status: models.DirScanFileStatusError}); err != nil {
-				return err
-			}
-		case markRemainingNoMatch:
-			if isFinal {
-				continue
-			}
-			// Finalize work we actually attempted; also finalize non-video extras so they don't keep the
-			// searchee eligible (TV heuristics only searches video files).
-			if !attempted && isVideo {
-				continue
-			}
-			if err := s.upsertDirScanFileStatus(ctx, directoryID, f, dirScanFileUpdate{
-				status:             models.DirScanFileStatusNoMatch,
-				searchedIndexerIDs: consideredIndexerIDs,
-			}); err != nil {
-				return err
-			}
-		default:
-			// Leave existing status (likely pending) so the searchee remains eligible next run.
+	decisions := decideSearcheeOutcome(files, sortedIndexerIDs(enabledIndexerIDs), canceled, reports)
+	for _, f := range root.Files {
+		if f == nil {
+			continue
+		}
+		update, ok := decisions[f.Path]
+		if !ok {
+			continue
+		}
+		if err := s.upsertDirScanFileStatus(ctx, directoryID, f, trackedFiles, update); err != nil {
+			return err
 		}
 	}
 
 	if l != nil {
-		ev := l.Debug().
+		l.Debug().
 			Str("name", root.Name).
-			Bool("acceptedMatch", hasAcceptedMatch).
-			Bool("searchSuccess", hadSearchSuccess).
-			Bool("searchError", hadSearchError).
-			Bool("processingError", hasProcessingError)
-		ev.Msg("dirscan: persisted searchee file statuses")
+			Int("files", len(files)).
+			Int("written", len(decisions)).
+			Bool("canceled", canceled).
+			Msg("dirscan: persisted searchee file statuses")
 	}
 
 	return nil
 }
 
-func (s *Service) upsertDirScanFileStatus(ctx context.Context, directoryID int, scanned *ScannedFile, update dirScanFileUpdate) error {
+func (s *Service) upsertDirScanFileStatus(ctx context.Context, directoryID int, scanned *ScannedFile, trackedFiles *trackedFilesIndex, update dirScanFileUpdate) error {
 	if s == nil || s.store == nil || scanned == nil || directoryID <= 0 {
 		return nil
-	}
-
-	var fileID []byte
-	if !scanned.FileID.IsZero() {
-		fileID = scanned.FileID.Bytes()
 	}
 
 	file := &models.DirScanFile{
@@ -1493,7 +1254,7 @@ func (s *Service) upsertDirScanFileStatus(ctx context.Context, directoryID int, 
 		FilePath:           scanned.Path,
 		FileSize:           scanned.Size,
 		FileModTime:        scanned.ModTime,
-		FileID:             fileID,
+		FileID:             trackedFiles.storedFileID(scanned.FileID),
 		Status:             update.status,
 		MatchedTorrentHash: update.matchedTorrentHash,
 		MatchedIndexerID:   update.matchedIndexerID,
@@ -1516,9 +1277,6 @@ type runProgress struct {
 	injectingEmitted bool
 }
 
-// markInjectingEmitted records that the injecting transition has been emitted
-// for a run and returns true only on the first call, so the event fires once
-// per run rather than on every per-item injection.
 func (s *Service) markInjectingEmitted(runID int64) bool {
 	if s == nil || runID <= 0 {
 		return false
@@ -1613,8 +1371,6 @@ func (s *Service) recoverStuckRuns() error {
 	if affected > 0 {
 		log.Info().Int64("runs", affected).Msg("dirscan: marked interrupted runs as failed")
 
-		// The recovery query only returns a count, so signal every directory once
-		// at startup. This fires only when runs were actually interrupted.
 		if directoryIDs, listErr := s.store.ListDirectoryIDs(recoveryCtx); listErr != nil {
 			log.Debug().Err(listErr).Msg("dirscan: failed to list directories for crash-recovery activity")
 		} else {
@@ -1642,29 +1398,6 @@ func isAlreadySeedingByFileID(searchee *Searchee, index *seedingIndex) bool {
 	return true
 }
 
-// searcheeMatch holds the result of processing a searchee.
-type searcheeMatch struct {
-	searchee        *Searchee
-	torrentData     []byte
-	parsedTorrent   *ParsedTorrent
-	matchResult     *MatchResult
-	searchResult    *jackett.SearchResult
-	injected        bool
-	inQBittorrent   bool
-	injectionFailed bool
-}
-
-type searcheeOutcome struct {
-	// searched is true only when the search covered every requested indexer.
-	// A partial search (some indexers failed or timed out) does not count, so
-	// the searchee stays pending and the next scan retries it.
-	searched    bool
-	searchError bool
-	// retry is set when a linked instance of a cross-seed route was
-	// unavailable, so the searchee's files must stay pending.
-	retry bool
-}
-
 type tryMatchResultsStats struct {
 	skippedTooSmall         int
 	skippedTooLarge         int
@@ -1677,14 +1410,10 @@ func tryMatchResultsPerIndexer(
 	results []jackett.SearchResult,
 	minSize, maxSize int64,
 	shouldSkipExists func(result *jackett.SearchResult) bool,
-	attempt func(result *jackett.SearchResult) *searcheeMatch,
-) ([]*searcheeMatch, tryMatchResultsStats) {
+	attempt func(result *jackett.SearchResult) candidateReport,
+) ([]candidateReport, tryMatchResultsStats) {
 	stats := tryMatchResultsStats{}
-	if len(results) == 0 {
-		return nil, stats
-	}
-
-	var matches []*searcheeMatch
+	var candidates []candidateReport
 	satisfiedIndexers := make(map[int]struct{})
 
 	for i := range results {
@@ -1712,25 +1441,16 @@ func tryMatchResultsPerIndexer(
 		}
 
 		stats.attemptedMatches++
-		match := attempt(result)
-		if match != nil {
-			matches = append(matches, match)
-			// Only mark an indexer as satisfied once we successfully injected (or confirmed the
-			// torrent already exists in qBittorrent). If injection failed, keep trying other
-			// results from the same indexer.
-			if result.IndexerID > 0 && !match.injectionFailed {
-				satisfiedIndexers[result.IndexerID] = struct{}{}
-			}
+		candidate := attempt(result)
+		candidates = append(candidates, candidate)
+		if result.IndexerID > 0 && (candidate.added() || candidate.inQBittorrent()) {
+			satisfiedIndexers[result.IndexerID] = struct{}{}
 		}
 	}
 
-	if len(matches) == 0 {
-		return nil, stats
-	}
-	return matches, stats
+	return candidates, stats
 }
 
-// processSearchee searches for and processes a single searchee.
 func (s *Service) processSearchee(
 	ctx context.Context,
 	dir *models.DirScanDirectory,
@@ -1742,9 +1462,9 @@ func (s *Service) processSearchee(
 	enabledIndexerIDs map[int]struct{},
 	stillPending func() bool,
 	l *zerolog.Logger,
-) ([]*searcheeMatch, searcheeOutcome) {
+) workItemReport {
 	if searchee == nil || settings == nil || matcher == nil {
-		return nil, searcheeOutcome{}
+		return workItemReport{}
 	}
 
 	searcheeSize := CalculateTotalSize(searchee)
@@ -1776,42 +1496,36 @@ func (s *Service) processSearchee(
 		if l != nil {
 			l.Debug().Msg("dirscan: no eligible indexers")
 		}
-		// Don't mark this as searched: if the user later enables indexers,
-		// we want this searchee to be retried rather than finalized as no_match.
-		return nil, searcheeOutcome{}
+		return workItemReport{search: itemNoIndexers}
 	}
 
-	// Lookup external IDs via arr service if not already present in TRaSH naming
+	tagSourcedIDs := meta.HasExternalIDs()
 	arrTitles := s.lookupExternalIDs(ctx, meta, contentType, arrLookupName, l)
 
-	// Search indexers
-	response, err := s.searchWithRetries(ctx, searchee, meta, filteredIndexers, contentInfo.Categories, arrTitles, minSize, maxSize, stillPending, l)
+	in := s.searchInput(meta, filteredIndexers, contentInfo.Categories, arrTitles, tagSourcedIDs)
+	in.TVSourceYear = s.searcheeTVYear(target.backend.Paths(), searchee, meta)
+	response, covered, err := s.searchSearchee(ctx, searchee, in, minSize, maxSize, stillPending, l)
 	if err != nil {
-		// Cancellation is handled by the caller; avoid marking this as a retryable error.
 		if ctx.Err() != nil {
-			return nil, searcheeOutcome{}
+			return workItemReport{search: itemSearchCanceled}
 		}
-		return nil, searcheeOutcome{searchError: true}
+		return workItemReport{search: itemSearchFailed}
 	}
 	if response == nil {
-		return nil, searcheeOutcome{}
+		return workItemReport{search: itemSearchCanceled}
 	}
 
-	// A search counts as complete only when at least one indexer was resolved
-	// and every resolved indexer answered (or was excluded on purpose). An
-	// incomplete search must not finalize the searchee as no_match: the files
-	// stay pending and the next scan retries the indexers that were missed.
-	searchComplete := len(response.RequestedIndexerIDs) > 0 && response.FullyCovered()
-	if !searchComplete && l != nil {
+	report := workItemReport{search: itemSearched, requested: response.RequestedIndexerIDs, answered: covered}
+	if !report.searchCovered() && l != nil {
 		l.Debug().
 			Str("name", searchee.Name).
 			Ints("requestedIndexers", response.RequestedIndexerIDs).
-			Ints("coveredIndexers", response.CoveredIndexerIDs).
+			Ints("coveredIndexers", covered).
 			Msg("dirscan: search did not cover all indexers; searchee stays pending")
 	}
 
 	if len(response.Results) == 0 {
-		return nil, searcheeOutcome{searched: searchComplete}
+		return report
 	}
 
 	l.Debug().
@@ -1819,12 +1533,10 @@ func (s *Service) processSearchee(
 		Int("results", len(response.Results)).
 		Msg("dirscan: got search results")
 
-	// Try to match and inject
-	matches, retry := s.tryMatchResults(ctx, dir, searchee, meta, response, minSize, maxSize, contentType, settings, matcher, runID, l)
-	return matches, searcheeOutcome{searched: searchComplete && !retry, retry: retry}
+	report.candidates = s.tryMatchResults(ctx, dir, target, searchee, meta, response, minSize, maxSize, contentType, settings, matcher, runID, l)
+	return report
 }
 
-// sortedIndexerIDs returns the set as a sorted slice, or nil for an empty set.
 func sortedIndexerIDs(ids map[int]struct{}) []int {
 	if len(ids) == 0 {
 		return nil
@@ -1841,7 +1553,6 @@ func (s *Service) buildSearcheeMetadata(d fsops.PathDialect, searchee *Searchee)
 	parsedMeta := s.parser.Parse(searchee.Name)
 	arrLookupName = searchee.Name
 
-	// Prefer the largest video file name for content detection (mirrors cross-seed's "largest file" heuristic).
 	contentFile := selectLargestVideoFile(searchee.Files)
 	if contentFile == nil {
 		return parsedMeta, arrLookupName
@@ -1910,103 +1621,79 @@ func (s *Service) filterIndexersForContent(ctx context.Context, contentInfo *cro
 	return filteredIndexers
 }
 
-// searchPass describes one query variant sent to the indexers. The zero value is
-// the primary pass; retry passes override the query or drop the year.
-type searchPass struct {
-	label    string
-	query    string
-	omitYear bool
+func (s *Service) searchInput(meta *SearcheeMetadata, indexerIDs, categories []int, arrTitles []string, tagSourcedIDs bool) crossseed.GatherInput {
+	req := s.searcher.buildSearchRequest(meta, indexerIDs, categories)
+	in := crossseed.GatherInput{Req: req, TagSourcedIDs: tagSourcedIDs, TorrentName: meta.OriginalName, LogPrefix: "dirscan:"}
+	if alt, season, ok := crossseed.AlternateTitleQuery(req.Query, meta.Release, arrTitles, meta.CleanedName); ok {
+		in.AltTitle = alt
+		if season > 0 {
+			in.AltTitleSeason = new(season)
+		}
+	}
+	return in
 }
 
-// searchWithRetries runs the primary search and, when it produced nothing worth
-// downloading, retries with the two safer query variants cross-seed uses.
-//
-// A result outside the size band cannot match this searchee, so a response full
-// of out-of-band hits is the same dead end as an empty one. Dir scan finalizes a
-// searchee as no_match once its search covered every indexer, so a retry that
-// fails must leave the coverage incomplete: the searchee then stays pending and
-// the next scan tries again.
-func (s *Service) searchWithRetries(
+func (s *Service) searcheeTVYear(d fsops.PathDialect, searchee *Searchee, meta *SearcheeMetadata) int {
+	if !meta.IsTV {
+		return 0
+	}
+	if meta.Year > 0 {
+		return meta.Year
+	}
+	contentFile := selectLargestVideoFile(searchee.Files)
+	if contentFile == nil {
+		return 0
+	}
+	base := d.Base(contentFile.Path)
+	return s.parser.Parse(strings.TrimSuffix(base, filepath.Ext(base))).Year
+}
+
+func (s *Service) searchSearchee(
 	ctx context.Context,
 	searchee *Searchee,
-	meta *SearcheeMetadata,
-	indexerIDs []int,
-	categories []int,
-	arrTitles []string,
+	in crossseed.GatherInput,
 	minSize, maxSize int64,
 	stillPending func() bool,
 	l *zerolog.Logger,
-) (*jackett.SearchResponse, error) {
+) (*jackett.SearchResponse, []int, error) {
 	if err := s.searchGate.acquire(ctx, isWebhookRun(ctx)); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Check after the wait: another run of the directory can finish this item
-	// while it waits, for example a webhook item that went first.
 	if stillPending != nil && !stillPending() {
 		s.searchGate.releaseUnused()
-		return nil, nil
+		return nil, nil, nil
 	}
 	defer s.searchGate.release()
 
-	response, err := s.searchForSearchee(ctx, searchee, meta, indexerIDs, categories, searchPass{}, l)
-	if err != nil || response == nil {
-		return response, err
+	if l != nil {
+		l.Debug().
+			Str("name", searchee.Name).
+			Str("query", in.Req.Query).
+			Ints("indexers", in.Req.IndexerIDs).
+			Ints("categories", in.Req.Categories).
+			Str("imdb", in.Req.IMDbID).
+			Int("tmdb", in.Req.TMDbID).
+			Str("tvdb", in.Req.TVDbID).
+			Msg("dirscan: search request")
 	}
 
-	for _, pass := range retrySearchPasses(meta, arrTitles) {
-		if hasResultInSizeBand(response.Results, minSize, maxSize) {
-			break
-		}
-
+	response, covered, _, err := s.searcher.gatherer(inSizeBand(minSize, maxSize)).Gather(ctx, ctx, in)
+	if err != nil {
 		if l != nil {
-			l.Debug().
-				Str("name", searchee.Name).
-				Str("pass", pass.label).
-				Str("query", pass.query).
-				Msg("dirscan: nothing in the size band, retrying search")
+			l.Warn().Err(err).Str("name", searchee.Name).Msg("dirscan: search failed")
 		}
-
-		retry, retryErr := s.searchForSearchee(ctx, searchee, meta, indexerIDs, categories, pass, l)
-		if retryErr != nil || retry == nil {
-			if ctx.Err() != nil {
-				return nil, retryErr
-			}
-			// The retry never answered, so this searchee has not been fully searched.
-			// Dropping the covered set keeps it pending instead of finalizing it.
-			response.CoveredIndexerIDs = nil
-			break
-		}
-
-		// Concat, not append: the merge must never write into the backing array of
-		// the response the caller before us still holds.
-		retry.Results = slices.Concat(response.Results, retry.Results)
-		retry.Partial = response.Partial || retry.Partial
-		retry.RequestedIndexerIDs = response.RequestedIndexerIDs
-		retry.CoveredIndexerIDs = intersectIndexerIDs(response.CoveredIndexerIDs, retry.CoveredIndexerIDs)
-		response = retry
+		return nil, nil, err
 	}
-
-	return response, nil
+	return response, covered, nil
 }
 
-// searchGate lets one item search at a time across runs, and starts the next
-// item's search only when the Library Scan minimum interval has passed since
-// the previous item's search ended. The search queue does not pace indexers
-// behind Prowlarr or Jackett, so this wait is the only pacing they get.
-//
-// A waiting item does not hold the gate, so a webhook item that arrives during
-// the wait still searches next: a full-scan item takes the gate only when no
-// webhook item waits.
 type searchGate struct {
 	mu             sync.Mutex
 	busy           bool
 	lastSearchAt   time.Time
 	webhookWaiting int
-	// interval overrides the minimum wait between searches. Zero uses
-	// crossseed.MinTorznabSearchInterval. Tests set it to skip the wait.
-	interval time.Duration
-	// changed is closed when the gate frees or the last webhook item stops waiting.
-	changed chan struct{}
+	interval       time.Duration
+	changed        chan struct{}
 }
 
 func (g *searchGate) acquire(ctx context.Context, webhook bool) error {
@@ -2061,8 +1748,6 @@ func (g *searchGate) release() {
 	g.broadcast()
 }
 
-// releaseUnused frees the gate after an item that sent no search, so the
-// interval keeps counting from the previous search.
 func (g *searchGate) releaseUnused() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -2080,8 +1765,6 @@ func (g *searchGate) broadcast() {
 
 type webhookRunKey struct{}
 
-// withWebhookRun marks the context of a webhook scan, so its searches go
-// before the searches of full scans.
 func withWebhookRun(ctx context.Context) context.Context {
 	return context.WithValue(ctx, webhookRunKey{}, true)
 }
@@ -2091,120 +1774,16 @@ func isWebhookRun(ctx context.Context) bool {
 	return webhook
 }
 
-// retrySearchPasses lists the query variants to try, in order, when a search
-// found nothing usable. Both are title-driven, so neither runs for an ID-driven
-// search: the ID already identifies the content and the query is dropped.
-func retrySearchPasses(meta *SearcheeMetadata, arrTitles []string) []searchPass {
-	if meta.HasExternalIDs() {
-		return nil
-	}
-
-	var passes []searchPass
-
-	// The year is the narrowest constraint on the primary query, so drop it first.
-	if meta.Year > 0 && meta.IsMovie {
-		passes = append(passes, searchPass{label: "yearless", omitYear: true})
-	}
-
-	// A tracker can index the same content under a localized, romanized or *arr
-	// alias. Shared with cross-seed so both paths pick the same alternate title.
-	if alt, ok := crossseed.AlternateTitleQuery(buildSearchQuery(meta), meta.Release, arrTitles, meta.CleanedName); ok {
-		// Keep the year the pass before it actually searched: re-applying a year the
-		// yearless retry already ruled out would repeat a known dead end.
-		passes = append(passes, searchPass{label: "alternate-title", query: alt, omitYear: len(passes) > 0})
-	}
-
-	return passes
-}
-
-// hasResultInSizeBand reports whether any result could match the searchee at all.
-// It mirrors the band that tryMatchResultsPerIndexer applies before downloading.
-func hasResultInSizeBand(results []jackett.SearchResult, minSize, maxSize int64) bool {
-	return slices.ContainsFunc(results, func(result jackett.SearchResult) bool {
+func inSizeBand(minSize, maxSize int64) func(jackett.SearchResult) bool {
+	return func(result jackett.SearchResult) bool {
 		return (minSize <= 0 || result.Size >= minSize) && (maxSize <= 0 || result.Size <= maxSize)
-	})
-}
-
-// intersectIndexerIDs keeps the IDs present in both sets, preserving the order of
-// the first. A retry pass that missed an indexer un-covers it.
-func intersectIndexerIDs(primary, retry []int) []int {
-	if len(retry) == 0 {
-		return nil
-	}
-	return slices.DeleteFunc(slices.Clone(primary), func(id int) bool {
-		return !slices.Contains(retry, id)
-	})
-}
-
-// searchForSearchee searches indexers and waits for results.
-func (s *Service) searchForSearchee(
-	ctx context.Context,
-	searchee *Searchee,
-	meta *SearcheeMetadata,
-	indexerIDs []int,
-	categories []int,
-	pass searchPass,
-	l *zerolog.Logger,
-) (*jackett.SearchResponse, error) {
-	resultsCh := make(chan *jackett.SearchResponse, 1)
-	errCh := make(chan error, 1)
-
-	searchReq := &SearchRequest{
-		Searchee:      searchee,
-		Metadata:      meta,       // Pass parsed metadata with external IDs
-		IndexerIDs:    indexerIDs, // Use capability-filtered indexers
-		Categories:    categories,
-		QueryOverride: pass.query,
-		OmitYear:      pass.omitYear,
-		OnAllComplete: func(response *jackett.SearchResponse, err error) {
-			if err != nil {
-				errCh <- err
-				return
-			}
-			resultsCh <- response
-		},
-	}
-
-	if l != nil {
-		ev := l.Debug().
-			Str("name", searchee.Name).
-			Str("query", buildSearchQuery(meta)).
-			Ints("indexers", indexerIDs).
-			Ints("categories", categories)
-		if meta != nil && meta.HasExternalIDs() {
-			ev = ev.
-				Str("imdb", meta.GetIMDbID()).
-				Int("tmdb", meta.GetTMDbID()).
-				Int("tvdb", meta.GetTVDbID())
-		}
-		ev.Msg("dirscan: search request")
-	}
-
-	searchCtx := jackett.WithSearchPriority(ctx, jackett.RateLimitPriorityBackground)
-	if err := s.searcher.Search(searchCtx, searchReq); err != nil {
-		if l != nil {
-			l.Warn().Err(err).Str("name", searchee.Name).Msg("dirscan: search failed")
-		}
-		return nil, err
-	}
-
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case err := <-errCh:
-		if l != nil {
-			l.Warn().Err(err).Str("name", searchee.Name).Msg("dirscan: search error")
-		}
-		return nil, err
-	case response := <-resultsCh:
-		return response, nil
 	}
 }
 
-// tryMatchResults iterates through search results trying to find and inject a match.
 func (s *Service) tryMatchResults(
 	ctx context.Context,
 	dir *models.DirScanDirectory,
+	target *scanTarget,
 	searchee *Searchee,
 	searcheeMeta *SearcheeMetadata,
 	response *jackett.SearchResponse,
@@ -2214,8 +1793,8 @@ func (s *Service) tryMatchResults(
 	matcher *Matcher,
 	runID int64,
 	l *zerolog.Logger,
-) (matches []*searcheeMatch, retry bool) {
-	matches, stats := tryMatchResultsPerIndexer(
+) []candidateReport {
+	candidates, stats := tryMatchResultsPerIndexer(
 		response.Results,
 		minSize,
 		maxSize,
@@ -2225,18 +1804,22 @@ func (s *Service) tryMatchResults(
 			}
 			return false
 		},
-		func(result *jackett.SearchResult) *searcheeMatch {
-			match, retryResult := s.tryMatchAndInject(ctx, dir, searchee, searcheeMeta, result, contentType, settings, matcher, runID, l)
-			retry = retry || retryResult
-			return match
+		func(result *jackett.SearchResult) candidateReport {
+			return s.tryMatchAndInject(ctx, dir, target, searchee, searcheeMeta, result, contentType, settings, matcher, runID, l)
 		},
 	)
 
 	if l != nil {
+		matches := 0
+		for _, c := range candidates {
+			if c.isMatch() {
+				matches++
+			}
+		}
 		ev := l.Debug().
 			Str("name", searchee.Name).
 			Int("results", len(response.Results)).
-			Int("matches", len(matches)).
+			Int("matches", matches).
 			Int("attemptedMatches", stats.attemptedMatches).
 			Int("skippedTooSmall", stats.skippedTooSmall).
 			Int("skippedTooLarge", stats.skippedTooLarge).
@@ -2245,16 +1828,13 @@ func (s *Service) tryMatchResults(
 			Int64("minResultSize", minSize).
 			Int64("maxResultSize", maxSize).
 			Str("contentType", contentType)
-		if len(matches) == 0 {
+		if matches == 0 {
 			ev.Msg("dirscan: no matching search results")
 		} else {
 			ev.Msg("dirscan: matched search results")
 		}
 	}
-	if len(matches) == 0 {
-		return nil, retry
-	}
-	return matches, retry
+	return candidates
 }
 
 func (s *Service) searchResultAlreadyExists(ctx context.Context, instanceID int, result *jackett.SearchResult, l *zerolog.Logger) (exists, checked bool) {
@@ -2289,12 +1869,10 @@ func (s *Service) searchResultAlreadyExists(ctx context.Context, instanceID int,
 	return found, true
 }
 
-// tryMatchAndInject downloads a torrent, matches files, and injects if successful.
-// retry is set when a linked instance of a cross-seed route is unavailable, so
-// the searchee stays pending and the next scan tries the match again.
 func (s *Service) tryMatchAndInject(
 	ctx context.Context,
 	dir *models.DirScanDirectory,
+	target *scanTarget,
 	searchee *Searchee,
 	searcheeMeta *SearcheeMetadata,
 	result *jackett.SearchResult,
@@ -2303,10 +1881,10 @@ func (s *Service) tryMatchAndInject(
 	matcher *Matcher,
 	runID int64,
 	l *zerolog.Logger,
-) (match *searcheeMatch, retry bool) {
+) candidateReport {
 	torrentData, parsed := s.downloadAndParseTorrent(ctx, result, l)
 	if parsed == nil {
-		return nil, false
+		return candidateReport{event: candidateDownloadFailed}
 	}
 
 	matchResult := matcher.Match(searchee, parsed.Files)
@@ -2314,31 +1892,22 @@ func (s *Service) tryMatchAndInject(
 	decision = refineDirScanMatchDecision(searchee, searcheeMeta, parsed, result, settings, matchResult, decision)
 	if !decision.Accept {
 		logDirScanMatchRejection(l, searchee, result, parsed, contentType, settings, matchResult, decision, matcher)
-		return nil, false
+		return candidateReport{event: candidateRejected}
 	}
 
-	check, refusal := s.adder.Check(ctx, dir.TargetInstanceID, crossseed.AddFacts{}, parsed.InfoHash, parsed.InfoHashV2)
-	switch {
-	case refusal == nil:
-	case refusal.Status == crossseed.StatusBlocked:
-		l.Debug().Str("name", searchee.Name).Str("hash", parsed.InfoHash).Msg("dirscan: blocked by cross-seed blocklist")
-		return nil, false
-	case refusal.Status != crossseed.StatusExists:
-		// Fails closed like the cross-seed path: an unreadable blocklist or torrent list skips the match.
-		l.Warn().Err(refusal.Err).Str("hash", parsed.InfoHash).Str("reason", refusal.Message).Msg("dirscan: pre-add check failed, skipping match")
-		return nil, errors.Is(refusal.Err, crossseedroute.ErrUnavailable)
-	default:
-		l.Debug().Str("name", searchee.Name).Str("hash", parsed.InfoHash).Msg("dirscan: already in qBittorrent")
-		return &searcheeMatch{
-			searchee:        searchee,
-			torrentData:     torrentData,
-			parsedTorrent:   parsed,
-			matchResult:     matchResult,
-			searchResult:    result,
-			inQBittorrent:   true,
-			injected:        false,
-			injectionFailed: false,
-		}, false
+	check, refusal := s.adder.Check(ctx, dir.TargetInstanceID, crossseed.AddFacts{}, infohash.ParseAll([]string{parsed.InfoHash, parsed.InfoHashV2})...)
+	if refusal != nil {
+		candidate := matchedCandidate(candidateRefused, refusal.Class(), parsed, matchResult, result)
+		switch candidate.class {
+		case crossseed.ClassExists:
+			l.Debug().Str("name", searchee.Name).Str("hash", parsed.InfoHash).Msg("dirscan: already in qBittorrent")
+		case crossseed.ClassFailed:
+			l.Warn().Err(refusal.Err).Str("hash", parsed.InfoHash).Str("reason", refusal.Message).Msg("dirscan: pre-add check failed, skipping match")
+			candidate.routeUnavailable = errors.Is(refusal.Err, crossseedroute.ErrUnavailable)
+		default:
+			l.Debug().Str("name", searchee.Name).Str("hash", parsed.InfoHash).Msg("dirscan: blocked by cross-seed blocklist")
+		}
+		return candidate
 	}
 
 	logDirScanAcceptedMatch(l, searchee, parsed, matchResult, decision)
@@ -2352,6 +1921,7 @@ func (s *Service) tryMatchAndInject(
 
 	injectReq := &InjectRequest{
 		InstanceID:           dir.TargetInstanceID,
+		ScanInstance:         target.instance,
 		Check:                check,
 		TorrentBytes:         torrentData,
 		ParsedTorrent:        parsed,
@@ -2367,20 +1937,15 @@ func (s *Service) tryMatchAndInject(
 
 	trackerDomain := crossseed.ParseTorrentAnnounceDomain(torrentData)
 
-	// Once we are about to inject, reflect that in run status so the UI can distinguish
-	// pure searching from active injection attempts.
 	if updateErr := s.store.UpdateRunStatus(ctx, runID, models.DirScanRunStatusInjecting); updateErr != nil {
 		l.Debug().Err(updateErr).Msg("dirscan: failed to update run status to injecting")
 	}
 
-	// Emit the searching->injecting transition once per run, not per item.
 	if s.markInjectingEmitted(runID) {
 		s.emitRunActivity(dir.ID, dir.TargetInstanceID)
 	}
 
 	injectResult, err := s.injector.Inject(ctx, injectReq)
-	injected := err == nil && injectResult.Success
-	injectionFailed := !injected
 	if err != nil {
 		l.Warn().Err(err).Str("name", searchee.Name).Msg("dirscan: failed to inject torrent")
 	} else {
@@ -2389,15 +1954,19 @@ func (s *Service) tryMatchAndInject(
 
 	s.recordRunInjection(ctx, dir, runID, searchee, parsed, contentType, result, injectReq.Category, injectReq.Tags, trackerDomain, injectResult, err)
 
-	return &searcheeMatch{
-		searchee:        searchee,
-		torrentData:     torrentData,
-		parsedTorrent:   parsed,
-		matchResult:     matchResult,
-		searchResult:    result,
-		injected:        injected,
-		injectionFailed: injectionFailed,
-	}, false
+	candidate := matchedCandidate(candidateAddRan, injectResult.Class, parsed, matchResult, result)
+	candidate.settleQueueFull = injectResult.SettleQueueFull
+	return candidate
+}
+
+func matchedCandidate(event candidateEvent, class crossseed.ResultClass, parsed *ParsedTorrent, match *MatchResult, result *jackett.SearchResult) candidateReport {
+	candidate := candidateReport{event: event, class: class, hash: parsed.InfoHash, indexerID: result.IndexerID}
+	for _, pair := range match.MatchedFiles {
+		if pair.SearcheeFile != nil {
+			candidate.matchedFiles = append(candidate.matchedFiles, pair.SearcheeFile.Path)
+		}
+	}
+	return candidate
 }
 
 func logDirScanMatchRejection(
@@ -2493,7 +2062,6 @@ func (s *Service) recordRunInjection(
 		}
 	}
 
-	// Fallback: use the matched search result indexer name for display-name resolution.
 	indexerName := result.Indexer
 	trackerDisplayName := s.resolveTrackerDisplayName(ctx, trackerDomain, indexerName)
 
@@ -2584,8 +2152,6 @@ func shouldAcceptDirScanMatch(match *MatchResult, parsed *ParsedTorrent, setting
 		return decision
 	}
 
-	// If the torrent has extra files (not on disk), qBittorrent may need to download them.
-	// Optionally validate piece-boundary safety to avoid corrupting existing files.
 	if len(match.UnmatchedTorrentFiles) > 0 && !settings.SkipPieceBoundarySafetyCheck {
 		unsafe, res := hasUnsafeUnmatchedTorrentFiles(parsed, match)
 		if unsafe {
@@ -2617,8 +2183,6 @@ func refineDirScanMatchDecision(
 		return decision
 	}
 
-	// Size-only single-file matches are the riskiest false positives when scanning
-	// renamed movie libraries. Require corroborating title or ID evidence before inject.
 	if len(searchee.Files) != 1 || len(parsed.Files) != 1 {
 		return decision
 	}
@@ -3093,7 +2657,6 @@ func hasUnsafeUnmatchedTorrentFiles(parsed *ParsedTorrent, match *MatchResult) (
 		return true, crossseed.PieceBoundarySafetyResult{Safe: false, Reason: "invalid piece length"}
 	}
 
-	// If we have no unmatched torrent files, nothing can be downloaded, so it's safe.
 	if len(match.UnmatchedTorrentFiles) == 0 {
 		return false, crossseed.PieceBoundarySafetyResult{Safe: true, Reason: "no unmatched torrent files"}
 	}
@@ -3117,7 +2680,6 @@ func hasUnsafeUnmatchedTorrentFiles(parsed *ParsedTorrent, match *MatchResult) (
 	return !res.Safe, res
 }
 
-// downloadAndParseTorrent downloads and parses a torrent file.
 func (s *Service) downloadAndParseTorrent(ctx context.Context, result *jackett.SearchResult, l *zerolog.Logger) ([]byte, *ParsedTorrent) {
 	downloadCtx := jackett.WithSearchPriority(ctx, jackett.RateLimitPriorityBackground)
 	torrentData, err := s.jackettService.DownloadTorrent(downloadCtx, jackett.TorrentDownloadRequest{
@@ -3139,15 +2701,12 @@ func (s *Service) downloadAndParseTorrent(ctx context.Context, result *jackett.S
 	return torrentData, parsed
 }
 
-// markRunFailed marks a run as failed with the given error message.
-// Uses background context to ensure the status update completes even if the run context is canceled.
 func (s *Service) markRunFailed(_ context.Context, runID int64, errMsg string, instanceID int, l *zerolog.Logger) {
 	if err := s.store.UpdateRunFailed(context.Background(), runID, errMsg); err != nil {
 		l.Error().Err(err).Msg("dirscan: failed to mark run as failed")
 		return
 	}
 
-	// Run failed.
 	s.emitRunActivityForRun(context.Background(), runID, instanceID)
 
 	startedAt, completedAt := s.getRunTimes(context.Background(), runID)
@@ -3187,8 +2746,6 @@ func (s *Service) getRunTimes(ctx context.Context, runID int64) (*time.Time, *ti
 	return startedAt, run.CompletedAt
 }
 
-// getDirectoryMutex returns the mutex for one kind of run in a directory,
-// creating one if needed.
 func (s *Service) getDirectoryMutex(directoryID int, webhook bool) *sync.Mutex {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -3202,7 +2759,6 @@ func (s *Service) getDirectoryMutex(directoryID int, webhook bool) *sync.Mutex {
 	return mu
 }
 
-// GetSettings returns the global directory scanner settings.
 func (s *Service) GetSettings(ctx context.Context) (*models.DirScanSettings, error) {
 	settings, err := s.store.GetSettings(ctx)
 	if err != nil {
@@ -3211,7 +2767,6 @@ func (s *Service) GetSettings(ctx context.Context) (*models.DirScanSettings, err
 	return settings, nil
 }
 
-// UpdateSettings updates the global directory scanner settings.
 func (s *Service) UpdateSettings(ctx context.Context, settings *models.DirScanSettings) (*models.DirScanSettings, error) {
 	updated, err := s.store.UpdateSettings(ctx, settings)
 	if err != nil {
@@ -3220,7 +2775,6 @@ func (s *Service) UpdateSettings(ctx context.Context, settings *models.DirScanSe
 	return updated, nil
 }
 
-// ListDirectories returns all configured scan directories.
 func (s *Service) ListDirectories(ctx context.Context) ([]*models.DirScanDirectory, error) {
 	dirs, err := s.store.ListDirectories(ctx)
 	if err != nil {
@@ -3229,8 +2783,12 @@ func (s *Service) ListDirectories(ctx context.Context) ([]*models.DirScanDirecto
 	return dirs, nil
 }
 
-// CreateDirectory creates a new scan directory.
 func (s *Service) CreateDirectory(ctx context.Context, dir *models.DirScanDirectory) (*models.DirScanDirectory, error) {
+	s.directoryWriteMu.Lock()
+	defer s.directoryWriteMu.Unlock()
+	if err := s.ensureUniqueDirectoryPath(ctx, dir); err != nil {
+		return nil, fmt.Errorf("create directory: %w", err)
+	}
 	created, err := s.store.CreateDirectory(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("create directory: %w", err)
@@ -3238,7 +2796,6 @@ func (s *Service) CreateDirectory(ctx context.Context, dir *models.DirScanDirect
 	return created, nil
 }
 
-// GetDirectory returns a scan directory by ID.
 func (s *Service) GetDirectory(ctx context.Context, id int) (*models.DirScanDirectory, error) {
 	dir, err := s.store.GetDirectory(ctx, id)
 	if err != nil {
@@ -3247,8 +2804,25 @@ func (s *Service) GetDirectory(ctx context.Context, id int) (*models.DirScanDire
 	return dir, nil
 }
 
-// UpdateDirectory updates a scan directory.
 func (s *Service) UpdateDirectory(ctx context.Context, id int, params *models.DirScanDirectoryUpdateParams) (*models.DirScanDirectory, error) {
+	s.directoryWriteMu.Lock()
+	defer s.directoryWriteMu.Unlock()
+	if params != nil && (params.Path != nil || params.TargetInstanceID != nil) {
+		existing, err := s.store.GetDirectory(ctx, id)
+		if err != nil {
+			return nil, fmt.Errorf("get directory: %w", err)
+		}
+		candidate := &models.DirScanDirectory{ID: id, Path: existing.Path, TargetInstanceID: existing.TargetInstanceID}
+		if params.Path != nil {
+			candidate.Path = *params.Path
+		}
+		if params.TargetInstanceID != nil {
+			candidate.TargetInstanceID = *params.TargetInstanceID
+		}
+		if err := s.ensureUniqueDirectoryPath(ctx, candidate); err != nil {
+			return nil, fmt.Errorf("update directory: %w", err)
+		}
+	}
 	updated, err := s.store.UpdateDirectory(ctx, id, params)
 	if err != nil {
 		return nil, fmt.Errorf("update directory: %w", err)
@@ -3256,7 +2830,6 @@ func (s *Service) UpdateDirectory(ctx context.Context, id int, params *models.Di
 	return updated, nil
 }
 
-// DeleteDirectory deletes a scan directory.
 func (s *Service) DeleteDirectory(ctx context.Context, id int) error {
 	if err := s.store.DeleteDirectory(ctx, id); err != nil {
 		return fmt.Errorf("delete directory: %w", err)
@@ -3264,14 +2837,12 @@ func (s *Service) DeleteDirectory(ctx context.Context, id int) error {
 	return nil
 }
 
-// ListRuns returns recent scan runs for a directory.
 func (s *Service) ListRuns(ctx context.Context, directoryID, limit int) ([]*models.DirScanRun, error) {
 	runs, err := s.store.ListRuns(ctx, directoryID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("list runs: %w", err)
 	}
 
-	// Overlay live progress for the currently active run (if any) without requiring DB writes.
 	for i, run := range runs {
 		if run == nil {
 			continue
@@ -3293,7 +2864,6 @@ func (s *Service) ListRuns(ctx context.Context, directoryID, limit int) ([]*mode
 	return runs, nil
 }
 
-// ListRunInjections returns injection attempts (added/failed) for a run.
 func (s *Service) ListRunInjections(ctx context.Context, directoryID int, runID int64, limit, offset int) ([]*models.DirScanRunInjection, error) {
 	injections, err := s.store.ListRunInjections(ctx, directoryID, runID, limit, offset)
 	if err != nil {
@@ -3302,7 +2872,6 @@ func (s *Service) ListRunInjections(ctx context.Context, directoryID int, runID 
 	return injections, nil
 }
 
-// ListFiles returns scanned files for a directory.
 func (s *Service) ListFiles(ctx context.Context, directoryID int, status *models.DirScanFileStatus, limit, offset int) ([]*models.DirScanFile, error) {
 	files, err := s.store.ListFiles(ctx, directoryID, status, limit, offset)
 	if err != nil {
@@ -3311,7 +2880,6 @@ func (s *Service) ListFiles(ctx context.Context, directoryID int, status *models
 	return files, nil
 }
 
-// ResetFilesForDirectory deletes all tracked scan progress files for a directory.
 func (s *Service) ResetFilesForDirectory(ctx context.Context, directoryID int) error {
 	if err := s.store.DeleteFilesForDirectory(ctx, directoryID); err != nil {
 		return fmt.Errorf("reset tracked files: %w", err)
@@ -3319,8 +2887,6 @@ func (s *Service) ResetFilesForDirectory(ctx context.Context, directoryID int) e
 	return nil
 }
 
-// RequeueNoMatchFiles resets no_match files for a directory to pending so the
-// next scan searches them again.
 func (s *Service) RequeueNoMatchFiles(ctx context.Context, directoryID int) (int64, error) {
 	affected, err := s.store.RequeueNoMatchFiles(ctx, directoryID)
 	if err != nil {
@@ -3329,7 +2895,6 @@ func (s *Service) RequeueNoMatchFiles(ctx context.Context, directoryID int) (int
 	return affected, nil
 }
 
-// mapContentTypeToARR maps dirscan content type to ARR content type for ID lookup.
 func mapContentTypeToARR(contentType string) arr.ContentType {
 	switch contentType {
 	case "movie":
@@ -3337,14 +2902,10 @@ func mapContentTypeToARR(contentType string) arr.ContentType {
 	case "tv":
 		return arr.ContentTypeTV
 	default:
-		// No ARR lookup for music, books, games, adult, unknown, etc.
 		return ""
 	}
 }
 
-// lookupExternalIDs fills in external database IDs from the arr services and
-// returns the alternate titles they know for this content, which the search
-// retry uses when the primary title finds nothing.
 func (s *Service) lookupExternalIDs(
 	ctx context.Context,
 	meta *SearcheeMetadata,
@@ -3371,9 +2932,6 @@ func (s *Service) lookupExternalIDs(
 		return nil
 	}
 
-	// An arr can know the content by name without holding a usable ID. Keep its
-	// titles either way: they are what the alternate-title retry searches with,
-	// and that retry only runs when no ID was found.
 	if ids := result.IDs; ids != nil && !ids.IsEmpty() {
 		meta.SetExternalIDs(ids.IMDbID, ids.TMDbID, ids.TVDbID)
 		l.Debug().

@@ -16,8 +16,9 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/autobrr/qui/internal/models"
-	"github.com/autobrr/qui/internal/services/crossseed/gazellemusic"
+	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/services/jackett"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
 func mergeTorrentSearchResults(gazelleResults, torznabResults []TorrentSearchResult) []TorrentSearchResult {
@@ -47,16 +48,12 @@ func mergeTorrentSearchResults(gazelleResults, torznabResults []TorrentSearchRes
 		}
 	}
 
-	// Gazelle first: deterministic, low-volume matches from target trackers.
 	appendUnique(gazelleResults)
 	appendUnique(torznabResults)
 
 	return merged
 }
 
-// searchUsablePredicate reports whether the shared search classifier accepts a
-// primary-pass result. The main result loop classifies with the same base
-// input, so alternate-query scheduling cannot drift from it.
 func (s *Service) searchUsablePredicate(base searchCandidateInput) func(jackett.SearchResult) bool {
 	return func(r jackett.SearchResult) bool {
 		input := base
@@ -66,8 +63,23 @@ func (s *Service) searchUsablePredicate(base searchCandidateInput) func(jackett.
 	}
 }
 
-// SearchTorrentMatches queries Torznab indexers for candidate torrents that match an existing torrent.
-func (s *Service) SearchTorrentMatches(ctx context.Context, instanceID int, hash string, opts TorrentSearchOptions) (*TorrentSearchResponse, error) {
+func (s *Service) SearchTorrentMatches(ctx context.Context, instanceID int, hash infohash.Hash, opts TorrentSearchOptions) (*TorrentSearchResponse, error) {
+	search, err := s.prepareManualSearch(ctx, instanceID, hash, opts)
+	if err != nil {
+		return nil, err
+	}
+	return s.searchSourceMatches(ctx, search.instance, search.source, search.opts, search.scope, search.gazelleClients)
+}
+
+type manualSearch struct {
+	opts           TorrentSearchOptions
+	gazelleClients *gazelleClientSet
+	instance       *models.Instance
+	source         *qbt.Torrent
+	scope          searchScope
+}
+
+func (s *Service) prepareManualSearch(ctx context.Context, instanceID int, hash infohash.Hash, opts TorrentSearchOptions) (*manualSearch, error) {
 	settings, settingsErr := s.GetAutomationSettings(ctx)
 	opts.RescueTitleMismatches = false
 	if settingsErr != nil {
@@ -79,38 +91,31 @@ func (s *Service) SearchTorrentMatches(ctx context.Context, instanceID int, hash
 	gazelleClients, gazelleErr := s.buildGazelleClientSet(ctx, settings)
 	if gazelleErr != nil {
 		log.Warn().Err(gazelleErr).Msg("[CROSSSEED-SEARCH] Failed to initialize Gazelle clients; continuing without Gazelle")
-		gazelleClients = &gazelleClientSet{byHost: map[string]*gazellemusic.Client{}}
-	}
-	if gazelleClients == nil {
-		gazelleClients = &gazelleClientSet{byHost: map[string]*gazellemusic.Client{}}
 	}
 
 	instance, sourceTorrent, err := s.loadSearchSource(ctx, instanceID, hash)
 	if err != nil {
 		return nil, err
 	}
-	scope := s.collectSearchScope(ctx, instanceID, sourceTorrent, searchScopeFacts{
-		requestedIndexerIDs: opts.IndexerIDs,
-		picked:              len(uniquePositiveInts(opts.IndexerIDs)) > 0,
-		torznabOff:          opts.DisableTorznab,
-		skipGazelle:         opts.SkipGazelle,
-		gazelleKeys:         gazelleClients.hosts(),
-	}, true)
+	sites := s.resolveSitePick(ctx, opts.SitePick, gazelleClients.hosts())
+	scope := s.collectSearchScope(ctx, instanceID, sourceTorrent, sites, searchScopeFacts{
+		gazelleOnly:      redOpsOnlyPick(opts.SitePick),
+		skipGazelle:      opts.SkipGazelle,
+		gazelleOff:       gazelleClients.disabled(),
+		gazelleKeys:      gazelleClients.hosts(),
+		reuseLocalChecks: true,
+	})
 	if scope.err != nil {
 		return nil, scope.err
 	}
-
-	resp, _, _, err := s.searchSourceMatches(ctx, instance, sourceTorrent, opts, scope, gazelleClients)
-	return resp, err
+	return &manualSearch{opts: opts, gazelleClients: gazelleClients, instance: instance, source: sourceTorrent, scope: scope}, nil
 }
 
-// loadSearchSource loads the instance and the complete torrent that a search
-// starts from.
-func (s *Service) loadSearchSource(ctx context.Context, instanceID int, hash string) (*models.Instance, *qbt.Torrent, error) {
+func (s *Service) loadSearchSource(ctx context.Context, instanceID int, hash infohash.Hash) (*models.Instance, *qbt.Torrent, error) {
 	if instanceID <= 0 {
 		return nil, nil, fmt.Errorf("%w: invalid instance id %d", ErrInvalidRequest, instanceID)
 	}
-	if strings.TrimSpace(hash) == "" {
+	if hash.IsZero() {
 		return nil, nil, fmt.Errorf("%w: torrent hash is required", ErrInvalidRequest)
 	}
 
@@ -122,53 +127,44 @@ func (s *Service) loadSearchSource(ctx context.Context, instanceID int, hash str
 		return nil, nil, fmt.Errorf("%w: instance %d not found", ErrInvalidRequest, instanceID)
 	}
 
-	torrents, err := s.syncManager.GetTorrents(ctx, instanceID, qbt.TorrentFilterOptions{
-		Hashes: []string{hash},
-	})
+	torrents, err := s.syncManager.GetTorrentRefs(ctx, instanceID, qbittorrent.TorrentRefFilter{Hashes: []infohash.Hash{hash}})
 	if err != nil {
 		return nil, nil, fmt.Errorf("load torrents: %w", err)
 	}
-	if len(torrents) == 0 {
+	if len(torrents) == 0 || s.isHelper(instanceID, torrents[0].Hash) {
 		return nil, nil, fmt.Errorf("%w: torrent %s not found in instance %d", ErrTorrentNotFound, hash, instanceID)
 	}
-	sourceTorrent := &torrents[0]
+	sourceTorrent := torrents[0]
 	if err := s.requireSource(sourceTorrent); err != nil {
 		return nil, nil, err
 	}
 	return instance, sourceTorrent, nil
 }
 
-func (s *Service) searchTorrentMatches(ctx context.Context, instanceID int, hash string, opts TorrentSearchOptions, scope searchScope, gazelleClients *gazelleClientSet) (*TorrentSearchResponse, bool, bool, error) {
-	instance, sourceTorrent, err := s.loadSearchSource(ctx, instanceID, hash)
+func (s *Service) searchTorrentMatches(ctx context.Context, instanceID int, hash string, opts TorrentSearchOptions, scope searchScope, gazelleClients *gazelleClientSet) (*TorrentSearchResponse, error) {
+	instance, sourceTorrent, err := s.loadSearchSource(ctx, instanceID, parseHash(hash))
 	if err != nil {
-		return nil, false, false, err
+		return nil, err
 	}
 	return s.searchSourceMatches(ctx, instance, sourceTorrent, opts, scope, gazelleClients)
 }
 
-// searchSourceMatches searches for a source that loadSearchSource loaded.
-func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Instance, sourceTorrent *qbt.Torrent, opts TorrentSearchOptions, scope searchScope, gazelleClients *gazelleClientSet) (*TorrentSearchResponse, bool, bool, error) {
+func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Instance, sourceTorrent *qbt.Torrent, opts TorrentSearchOptions, scope searchScope, gazelleClients *gazelleClientSet) (*TorrentSearchResponse, error) {
 	instanceID := instance.ID
 	hash := sourceTorrent.Hash
-	normalizedHash := normalizeHash(hash)
 
-	// Get files to find the largest file for better content type detection
 	filesMap, err := s.syncManager.GetTorrentFilesBatch(ctx, instanceID, []string{hash})
 	if err != nil {
-		return nil, false, false, fmt.Errorf("failed to get torrent files: %w", err)
+		return nil, fmt.Errorf("failed to get torrent files: %w", err)
 	}
-	sourceFiles, ok := filesMap[normalizedHash]
+	sourceFiles, ok := filesMap[hash]
 	if !ok {
-		return nil, false, false, fmt.Errorf("torrent files not found for hash %s", hash)
+		return nil, fmt.Errorf("torrent files not found for hash %s", hash)
 	}
 
 	searchSource, contentInfo := s.readSearchSource(ctx, sourceTorrent, sourceFiles)
 	searchRelease := searchSource.release
-	// Keep contentInfo as the Torznab category decision; searchRelease is selected from it
-	// so later release matching follows the same search mode.
-	// Stops TV torznab searches from being miscategorized as movie when ARR/release matching.
 
-	// Detect disc layout for this torrent
 	isDiscLayout, discMarker := isDiscLayoutTorrent(sourceFiles)
 
 	sourceInfo := TorrentInfo{
@@ -191,8 +187,12 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 		applyContentFilterSnapshot(&sourceInfo, snapshot)
 	}
 
-	waitGazelle := s.startGazelleSearch(ctx, instanceID, sourceTorrent, sourceFiles, scope, gazelleClients)
-	remoteRequestsMade := false
+	scope.sourceInstanceID = instanceID
+	waitGazelle := s.startGazelleSearch(ctx, sourceTorrent, sourceFiles, scope, gazelleClients)
+	torznabRequested := false
+	failed := func(gazelle gazelleSearchOutcome, err error) (*TorrentSearchResponse, error) {
+		return &TorrentSearchResponse{GazelleLookups: gazelle.lookups, torznabRequested: torznabRequested}, err
+	}
 	tolerancePercent := defaultSizeMismatchTolerancePercent
 
 	if len(scope.torznabIndexerIDs) == 0 || s.jackettService == nil {
@@ -202,21 +202,20 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 			Msg("[CROSSSEED-SEARCH] Search scope asks no Torznab indexer")
 		gazelle := waitGazelle()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, gazelle.lookupCompleted, gazelle.remoteRequestsMade, wrapCrossSeedSearchError(ctxErr)
+			return failed(gazelle, wrapCrossSeedSearchError(ctxErr))
 		}
 		s.cacheSearchResults(instanceID, sourceTorrent.Hash, gazelle.results)
 		return &TorrentSearchResponse{
-			SourceTorrent:   sourceInfo,
-			Results:         gazelle.results,
-			Partial:         false,
-			TorznabFailed:   scope.torznabErr != nil,
-			torznabErr:      scope.torznabErr,
-			JobID:           0,
-			GazelleTimedOut: gazelle.timedOut,
-		}, gazelle.lookupCompleted, gazelle.remoteRequestsMade, nil
+			SourceTorrent:  sourceInfo,
+			Results:        gazelle.results,
+			Partial:        false,
+			TorznabFailed:  scope.torznabErr != nil,
+			torznabErr:     scope.torznabErr,
+			JobID:          0,
+			GazelleLookups: gazelle.lookups,
+		}, nil
 	}
 
-	// ARR-driven ID lookup for enhanced Torznab searching
 	var externalIDs *models.ExternalIDs
 	var arrTitles []string
 	var episodeMap *models.EpisodeMap
@@ -229,19 +228,11 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 		episodeMap = arrResult.EpisodeMap
 	}
 
-	// When the arr path yields no ID, fall back to the external ID embedded in
-	// the torrent's MKV metadata (cached per torrent in media_id_cache) and run
-	// the primary search ID-first through the same mixed-mode path as arr IDs.
-	// The tag is trusted blind: candidates are verified against the source name
-	// and size, so a wrong muxer tag cannot produce a wrong match, and the
-	// title rescue pass below re-covers any indexer a wrong tag leaves empty.
 	tagSourcedIDs := false
 	if externalIDs == nil {
 		if mediaIDs := s.lookupMediaFileIDs(ctx, instance, sourceTorrent, sourceFiles, contentInfo.ContentType); mediaIDs != nil {
 			externalIDs = mediaIDs
 			tagSourcedIDs = true
-			// The primary search now runs at ID quality, so the "searched by
-			// title only" degradation notice no longer holds.
 			queryDegraded = ""
 		}
 	}
@@ -259,9 +250,8 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 		limit:         opts.Limit,
 		cacheMode:     opts.CacheMode,
 	})
-	searchReq := gatherIn.req
+	searchReq := gatherIn.Req
 
-	// Apply category filtering to the search request with indexer-specific optimization
 	if len(searchReq.Categories) > 0 {
 		searchReq.Categories = s.jackettService.GetOptimalCategoriesForIndexers(ctx, searchReq.Categories, searchReq.IndexerIDs)
 		log.Debug().
@@ -287,19 +277,13 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 	waitCtx, waitCancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer waitCancel()
 
-	// torznabFailed degrades a fatal Torznab-leg error to a Gazelle-only
-	// partial response when Gazelle already produced matches; a failing
-	// tracker must not discard results the other source already returned.
-	// Caller cancellation is not a tracker failure: propagate it so a
-	// canceled candidate is never recorded as a partial success.
-	torznabFailed := func(err error) (*TorrentSearchResponse, bool, bool, error) {
+	torznabFailed := func(err error) (*TorrentSearchResponse, error) {
 		gazelle := waitGazelle()
-		remoteRequestsMade = remoteRequestsMade || gazelle.remoteRequestsMade
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, gazelle.lookupCompleted, remoteRequestsMade, wrapCrossSeedSearchError(ctxErr)
+			return failed(gazelle, wrapCrossSeedSearchError(ctxErr))
 		}
 		if len(gazelle.results) == 0 {
-			return nil, gazelle.lookupCompleted, remoteRequestsMade, wrapCrossSeedSearchError(err)
+			return failed(gazelle, wrapCrossSeedSearchError(err))
 		}
 		log.Warn().
 			Err(err).
@@ -308,19 +292,18 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 			Msg("[CROSSSEED-SEARCH] Torznab search failed; returning Gazelle matches only")
 		s.cacheSearchResults(instanceID, sourceTorrent.Hash, gazelle.results)
 		return &TorrentSearchResponse{
-			SourceTorrent:   sourceInfo,
-			Results:         gazelle.results,
-			Partial:         true,
-			TorznabFailed:   true,
-			torznabErr:      err,
-			JobID:           0,
-			QueryDegraded:   queryDegraded,
-			GazelleTimedOut: gazelle.timedOut,
-		}, gazelle.lookupCompleted, remoteRequestsMade, nil
+			SourceTorrent:    sourceInfo,
+			Results:          gazelle.results,
+			Partial:          true,
+			TorznabFailed:    true,
+			torznabErr:       err,
+			JobID:            0,
+			QueryDegraded:    queryDegraded,
+			GazelleLookups:   gazelle.lookups,
+			torznabRequested: torznabRequested,
+		}, nil
 	}
 
-	// Capture per-indexer failures for the decision trace. The callback is
-	// copied into every retry pass request, so later passes report here too.
 	traceIndexerErrs := &searchIndexerErrors{}
 	searchReq.OnComplete = traceIndexerErrs.record
 
@@ -335,9 +318,8 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 		RescueTitleMismatches:  opts.RescueTitleMismatches,
 	}
 	usable := s.searchUsablePredicate(searchBase)
-	gatherer := searchGatherer{search: s.searchOnce, idCapIndexers: s.jackettService.IndexerIDsWithIDSearchCaps, usable: usable}
-	remoteRequestsMade = true
-	searchResp, coveredIndexerIDs, torznabAnswered, err := gatherer.gather(ctx, waitCtx, gatherIn)
+	torznabRequested = true
+	searchResp, coveredIndexerIDs, torznabAnswered, err := s.newSearchGatherer(usable).Gather(ctx, waitCtx, gatherIn)
 	if err != nil {
 		return torznabFailed(err)
 	}
@@ -346,7 +328,6 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 	var lateFilterSnapshot *AsyncIndexerFilteringState
 	var lateExcludedCount int
 
-	// Count raw results before the late content filter drops any; the breakdown subtracts LateContentFiltered from this total.
 	totalResults := len(searchResults)
 	traceCandidateCounts := make(map[int]int)
 	for _, res := range searchResults {
@@ -369,10 +350,6 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 	traceRejections := &searchTraceRejections{}
 	for _, res := range searchResults {
 		candidateRelease := s.releaseCache.Parse(res.Title)
-		// Search has only the source torrent's full size and Torznab's advertised
-		// candidate size. Positive exact equality may replace a relaxable release
-		// or structure check; the downloaded torrent is inspected later by the
-		// normal apply pipeline.
 		input := searchBase
 		input.Candidate = namedRelease{release: candidateRelease, rawName: res.Title}
 		input.CandidateSize = res.Size
@@ -393,16 +370,7 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 				if reason == "" {
 					reason = "release mismatch"
 				}
-				recordReleaseRejection(
-					releaseFilterReasons,
-					reason,
-					sourceTorrent.Name,
-					res.Title,
-					opts.FindIndividualEpisodes,
-					releaseFilterDebugInfoFrom(searchRelease),
-					releaseFilterDebugInfoFrom(candidateRelease),
-					"[CROSSSEED-SEARCH] Candidate rejected by search classifier",
-				)
+				releaseFilterReasons[reason]++
 				traceRejections.add(res, reason, releaseFilterReasons[reason])
 			}
 			if decision.StrictMismatchReason != "" && decision.SizeEvidence == searchSizeEvidenceExact {
@@ -450,13 +418,9 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 		})
 	}
 
-	// Classify every result before deduplication, then use the existing evidence
-	// ordering so a rejected or tolerance-only occurrence cannot hide an exact-size
-	// occurrence with the same GUID/download URL. Keyless results remain distinct.
 	sortScoredTorrentSearchResults(scored)
 	scored = deduplicateScoredTorrentSearchResults(scored)
 
-	// Log filtering statistics
 	matchedResults := len(scored)
 	log.Debug().
 		Str("torrentName", sourceTorrent.Name).
@@ -505,7 +469,7 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 	if len(scored) == 0 {
 		gazelle := waitGazelle()
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, gazelle.lookupCompleted, remoteRequestsMade, wrapCrossSeedSearchError(ctxErr)
+			return failed(gazelle, wrapCrossSeedSearchError(ctxErr))
 		}
 		combined := mergeTorrentSearchResults(gazelle.results, nil)
 		s.cacheSearchResults(instanceID, sourceTorrent.Hash, combined)
@@ -518,9 +482,10 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 			CoveredIndexerIDs: coveredIndexerIDs,
 			TorznabAnswered:   torznabAnswered,
 			QueryDegraded:     queryDegraded,
-			GazelleTimedOut:   gazelle.timedOut,
+			GazelleLookups:    gazelle.lookups,
+			torznabRequested:  torznabRequested,
 			DecisionTrace:     buildDecisionTrace(0, 0),
-		}, gazelle.lookupCompleted, remoteRequestsMade, nil
+		}, nil
 	}
 
 	if len(sourceFiles) > 0 {
@@ -531,10 +496,10 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 	results, duplicateFilteredCount, err := s.buildTorrentSearchResults(ctx, instanceID, sourceTorrent.Hash, scored, searchReq.Limit)
 	gazelle := waitGazelle()
 	if err != nil {
-		return nil, gazelle.lookupCompleted, remoteRequestsMade, err
+		return failed(gazelle, err)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return nil, gazelle.lookupCompleted, remoteRequestsMade, wrapCrossSeedSearchError(ctxErr)
+		return failed(gazelle, wrapCrossSeedSearchError(ctxErr))
 	}
 	if duplicateFilteredCount > 0 {
 		log.Debug().
@@ -558,9 +523,10 @@ func (s *Service) searchSourceMatches(ctx context.Context, instance *models.Inst
 		CoveredIndexerIDs: coveredIndexerIDs,
 		TorznabAnswered:   torznabAnswered,
 		QueryDegraded:     queryDegraded,
-		GazelleTimedOut:   gazelle.timedOut,
+		GazelleLookups:    gazelle.lookups,
+		torznabRequested:  torznabRequested,
 		DecisionTrace:     buildDecisionTrace(len(results), duplicateFilteredCount),
-	}, gazelle.lookupCompleted, remoteRequestsMade, nil
+	}, nil
 }
 
 func sortScoredTorrentSearchResults(scored []scoredTorrentSearchResult) {
@@ -640,7 +606,7 @@ func searchCandidateClassPriority(class searchCandidateClass) int {
 		return 4
 	case searchCandidateClassWebSourceRelabel:
 		return 3
-	case searchCandidateClassExactSizeFallback, searchCandidateClassHybridTolerance:
+	case searchCandidateClassExactSizeFallback, searchCandidateClassHybridTolerance, searchCandidateClassFileEvidence:
 		return 2
 	case searchCandidateClassTitleRescue:
 		return 1
@@ -650,8 +616,6 @@ func searchCandidateClassPriority(class searchCandidateClass) int {
 	return 0
 }
 
-// applyContentFilterSnapshot copies a finished content filter into the source
-// torrent of a search response.
 func applyContentFilterSnapshot(info *TorrentInfo, snapshot *AsyncIndexerFilteringState) {
 	info.AvailableIndexers = snapshot.CapabilityIndexers
 	info.FilteredIndexers = snapshot.FilteredIndexers
@@ -749,7 +713,7 @@ func (s *Service) buildTorrentSearchResults(ctx context.Context, instanceID int,
 					Int("indexerID", res.IndexerID).
 					Str("indexer", res.Indexer).
 					Str("title", res.Title).
-					Strs("infoHashes", hashes).
+					Strs("infoHashes", hashStrings(hashes)).
 					Msg("[CROSSSEED-SEARCH] Failed duplicate infohash check; keeping result")
 			} else if exists {
 				if rejection, rejected := s.contentPrefilterRejectionForHashes(instanceID, sourceHash, res.IndexerID, hashes); item.provenance.Class != searchCandidateClassTitleRescue && rejected {
@@ -759,7 +723,7 @@ func (s *Service) buildTorrentSearchResults(ctx context.Context, instanceID int,
 						Int("indexerID", res.IndexerID).
 						Str("indexer", res.Indexer).
 						Str("title", res.Title).
-						Strs("infoHashes", hashes).
+						Strs("infoHashes", hashStrings(hashes)).
 						Str("rejectionReason", rejection.Reason)
 					if existing != nil {
 						event = event.
@@ -785,7 +749,7 @@ func (s *Service) buildTorrentSearchResults(ctx context.Context, instanceID int,
 					Int("indexerID", res.IndexerID).
 					Str("indexer", res.Indexer).
 					Str("title", res.Title).
-					Strs("infoHashes", hashes)
+					Strs("infoHashes", hashStrings(hashes))
 				if existing != nil {
 					event = event.
 						Str("existingHash", existing.Hash).

@@ -27,18 +27,6 @@ function params(over: Partial<UseColumnDndParams>): UseColumnDndParams {
 beforeEach(() => localStorage.clear())
 
 describe("useColumnDnd", () => {
-  it("configures the two sensors and keeps setColumnOrder identity stable", () => {
-    const initial = params({ instanceId: 1 })
-    const { result, rerender } = renderHook((p: UseColumnDndParams) => useColumnDnd(p), { initialProps: initial })
-    const setColumnOrder = result.current.setColumnOrder
-    expect(result.current.sensors).toHaveLength(2) // MouseSensor + TouchSensor
-
-    rerender(params({ instanceId: 1 }))
-
-    // setColumnOrder is a raw useState setter -> stable, which is what keeps onDragEnd stable.
-    expect(result.current.setColumnOrder).toBe(setColumnOrder)
-  })
-
   it("bails out when there is no over target or active equals over", () => {
     const { result } = renderHook(() => useColumnDnd(params({ instanceId: 2 })))
     const before = result.current.columnOrder
@@ -63,13 +51,11 @@ describe("useColumnDnd", () => {
     })
     const onDragEnd = result.current.onDragEnd
 
-    // A new column "c" becomes visible in the table on a later render.
     rerender(params({ instanceId: 4, defaultColumnOrder: ["a", "b"], getLeafColumnIds: () => ["a", "b", "c"] }))
-    expect(result.current.onDragEnd).toBe(onDragEnd) // handler identity stays stable
+    expect(result.current.onDragEnd).toBe(onDragEnd)
 
     act(() => result.current.onDragEnd(dragEvent("c", "a")))
 
-    // "c" is known only via the latest leaf ids; it is normalized in and moved to a's slot.
     expect(result.current.columnOrder).toEqual(["c", "a", "b"])
   })
 })

@@ -112,14 +112,15 @@ func (s *Service) Start(ctx context.Context) {
 	}
 
 	s.startOnce.Do(func() {
+		if _, err := s.store.ListEnabled(ctx); err != nil {
+			s.logger.Warn().Err(err).Msg("notifications: failed to read the targets at start")
+		}
 		for range defaultWorkers {
 			go s.worker(ctx)
 		}
 	})
 }
 
-// Listens reports whether an enabled target listens for the event type. On a
-// read error it reports true, so the event is queued and dispatch reads again.
 func (s *Service) Listens(ctx context.Context, eventType EventType) bool {
 	targets, err := s.store.ListEnabled(ctx)
 	return err != nil || slices.ContainsFunc(targets, func(target *models.NotificationTarget) bool {
@@ -135,7 +136,6 @@ func (s *Service) Notify(ctx context.Context, event Event) {
 		ctx = context.Background()
 	}
 
-	// An event that no target listens for would only fill the queue.
 	if !s.Listens(ctx, event.Type) {
 		return
 	}
@@ -206,8 +206,6 @@ func (s *Service) dispatch(ctx context.Context, event Event) {
 		}
 
 		if err := s.send(ctx, target, event, title, message); err != nil {
-			// Redact: shoutrrr errors embed the post URL, which carries the
-			// webhook token / bot token for most services.
 			s.logger.Error().Str("error", redact.String(err.Error())).Str("target", target.Name).Str("event", string(event.Type)).Msg("notifications: send failed")
 		}
 	}
@@ -449,6 +447,12 @@ func (s *Service) formatEvent(ctx context.Context, event Event, humanReadableMet
 	case EventAutomationsRunFailed:
 		title := "Automations run failed"
 		return formatAutomationsEvent(instanceLabel, title, event.Title, customMessage, humanReadableMetrics)
+	case EventTransferFailed:
+		return formatCustomEvent(instanceLabel, "Transfer failed", event.Title, customMessage)
+	case EventTransferFinished:
+		return formatCustomEvent(instanceLabel, "Transfer finished", event.Title, customMessage)
+	case EventSystemNotice:
+		return formatCustomEvent("", "System notice", event.Title, customMessage)
 	default:
 		return "", ""
 	}
@@ -475,7 +479,7 @@ func (s *Service) resolveInstanceLabel(ctx context.Context, event Event) string 
 
 func allowsEvent(eventTypes []string, eventType EventType) bool {
 	if len(eventTypes) == 0 {
-		return true
+		return !optIn(eventType)
 	}
 
 	return slices.Contains(eventTypes, string(eventType))
@@ -923,7 +927,9 @@ func discordEventColor(eventType EventType) int {
 		EventCrossSeedSearchFailed,
 		EventCrossSeedCompletionFailed,
 		EventCrossSeedWebhookFailed,
-		EventAutomationsRunFailed:
+		EventAutomationsRunFailed,
+		EventTransferFailed,
+		EventSystemNotice:
 		return discordColorError
 	case EventTorrentCompleted,
 		EventBackupSucceeded,
@@ -933,10 +939,9 @@ func discordEventColor(eventType EventType) int {
 		EventCrossSeedSearchSucceeded,
 		EventCrossSeedCompletionSucceeded,
 		EventCrossSeedWebhookSucceeded,
-		EventAutomationsActionsApplied:
+		EventAutomationsActionsApplied,
+		EventTransferFinished:
 		return discordColorSuccess
-	case EventTorrentAdded:
-		return discordColorInfo
 	default:
 		return discordColorInfo
 	}

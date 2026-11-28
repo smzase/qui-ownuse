@@ -1,18 +1,12 @@
 {
-  "userMenu": {
-    "title": "切换用户",
-    "description": "输入账号凭据。",
-    "addUser": "添加用户",
-    "username": "用户名",
-    "password": "密码",
-    "switch": "切换用户",
-    "switchFailed": "切换用户失败"
-  },
   "nav": {
     "dashboard": "仪表盘",
+    "statistics": "统计",
     "search": "搜索",
     "crossSeed": "辅种",
     "automations": "自动化",
+    "transfers": "传输",
+    "transfersQueued_other": "{{count}} 项正在运行或等待",
     "backups": "备份",
     "rss": "RSS",
     "settings": "设置",
@@ -36,8 +30,12 @@
     "rssRunning": "辅种 RSS 运行中",
     "rssEnabled": "辅种 RSS 已启用",
     "scanRunning": "扫描运行中",
-    "showSidebar": "显示侧边栏",
+    "collapseToIcons": "收起为图标",
+    "expandSidebar": "展开侧边栏",
     "hideSidebar": "隐藏侧边栏",
+    "showSidebar": "显示侧边栏",
+    "keepOpen": "固定侧边栏",
+    "menu": "菜单",
     "customize": "自定义侧边栏",
     "customizeTitle": "自定义侧边栏",
     "moveUp": "上移",
@@ -46,17 +44,11 @@
     "showItem": "显示{{item}}"
   },
   "header": {
-    "forceRefresh": "强制刷新",
-    "forceRefreshSuccess": "种子列表已刷新",
-    "forceRefreshError": "无法刷新种子列表，请检查实例连接后重试。",
     "currentInstance": "当前实例：{{name}}。点击切换实例。",
     "connected": "已连接",
     "disconnected": "已断开",
-    "noActiveInstances": "没有活动的实例",
     "showFilters": "显示筛选器",
     "hideFilters": "隐藏筛选器",
-    "showColumnFilters": "显示列筛选",
-    "hideColumnFilters": "隐藏列筛选",
     "addTorrent": "添加种子",
     "createTorrent": "创建种子",
     "torrentCreationTasks": "种子创建任务",
@@ -71,6 +63,8 @@
     "smartSearchTitle": "智能搜索功能：",
     "smartSearchGlob": "Glob 模式：",
     "smartSearchGlobExamples": "*.mkv, *1080p*, *S[0-9][0-9]E[0-9][0-9]*",
+    "smartSearchExclude": "隐藏匹配项：",
+    "smartSearchExcludeExamples": "-x265, -*.mkv",
     "smartSearchFuzzy": "模糊匹配：",
     "smartSearchFuzzyExample": "\"breaking bad\" 可匹配 \"Breaking.Bad\"",
     "smartSearchDots": "自动处理点号、下划线和方括号",
@@ -78,14 +72,15 @@
     "smartSearchEnter": "按回车键立即搜索",
     "smartSearchAuto": "暂停输入 500 毫秒后自动搜索",
     "smartSearchShortcut": "按 {{shortcutKey}} 跳转到搜索框",
+    "smartSearchPalette": "按 {{shortcutKey}} 打开命令面板",
     "torrentCreationTasksTitle": "种子创建任务",
-    "updateAvailable": "有可用更新",
-    "updateVersion": "版本 {{version}}",
-    "rssRunning": "辅种 RSS 运行中",
-    "rssEnabled": "辅种 RSS 已启用",
-    "scanRunning": "扫描运行中",
     "allScope": "全部",
-    "unified": "统一视图"
+    "unified": "统一视图",
+    "forceRefresh": "强制刷新",
+    "forceRefreshSuccess": "种子列表已刷新",
+    "forceRefreshError": "无法刷新种子列表，请检查实例连接后重试。",
+    "showColumnFilters": "显示列筛选",
+    "hideColumnFilters": "隐藏列筛选"
   },
   "titleBar": {
     "speeds": "下载：{{download}} 上传：{{upload}}"
@@ -96,15 +91,39 @@
     "expandScope": "展开统一视图",
     "allActive": "全部活动 ({{count}})"
   },
-  "expand": "展开",
-  "collapse": "折叠",
+  "commandPalette": {
+    "title": "命令面板",
+    "placeholder": "搜索页面、设置和种子...",
+    "placeholderIn": "在 {{name}} 中搜索...",
+    "groups": {
+      "pages": "页面",
+      "actions": "操作"
+    },
+    "current": "当前",
+    "statisticsNote": "实例的上传和下载历史",
+    "searchTorrentsFor": "搜索种子「{{query}}」",
+    "torrentMatches_other": "{{count}} 个种子匹配",
+    "noTorrentMatches": "没有匹配的种子",
+    "searching": "正在搜索...",
+    "searchFailed": "种子搜索失败",
+    "listFiltersApply": "已应用列表筛选器",
+    "noMatchIn": "{{name}} 中没有匹配项",
+    "moreOf": "{{name}} 的更多选项",
+    "hints": {
+      "navigate": "导航",
+      "open": "打开",
+      "more": "更多",
+      "searchTorrents": "搜索种子",
+      "back": "返回"
+    }
+  },
   "mobileNav": {
     "dashboard": "仪表盘",
+    "statistics": "统计",
     "clients": "客户端",
     "settings": "设置",
     "qbittorrentClients": "qBittorrent 客户端",
     "instances": "实例",
-    "noActiveInstances": "没有活动的实例",
     "loading": "加载中...",
     "noActiveClients": "没有活动的客户端",
     "updateAvailable": "有可用更新",
@@ -128,6 +147,9 @@
     "select": "选择",
     "copyValue": "复制 {{label}}"
   },
+  "featureNotice": {
+    "gotIt": "知道了"
+  },
   "placeholders": {
     "search": "搜索...",
     "selectItems": "选择项目..."
@@ -142,7 +164,9 @@
     "httpStatus": "HTTP 错误！状态：{{status}}",
     "httpStatusHtml": "HTTP 错误！状态：{{status}}（服务器返回了 HTML 错误页面）",
     "ssoHtmlResponse": "API 返回了 HTML 响应而不是 JSON。如果您位于 SSO 代理（Cloudflare Access、Pangolin 等）之后，请尝试刷新页面或在新标签页中重新打开该 URL。",
-    "torrentFileDownloadFailed": "下载种子文件失败：{{status}}"
+    "torrentFileDownloadFailed": "下载种子文件失败：{{status}}",
+    "altSpeedToggle": "更改备用速度限制失败：{{message}}",
+    "altSpeedToggleHidden": "更改备用速度限制失败。隐身模式隐藏了原因。"
   },
   "status": {
     "disabled": "已禁用",
@@ -151,6 +175,7 @@
     "updating": "更新中",
     "error": "错误",
     "unknown": "未知",
+    "unavailable": "不可用",
     "trackerError": "Tracker 错误",
     "unreachable": "无法连接"
   },
@@ -183,6 +208,105 @@
     "updateAvailable": "有可用更新",
     "versionAvailable": "版本 {{version}} 现已可用",
     "dismiss": "关闭"
+  },
+  "systemNotice": {
+    "needsAttention": "需要处理",
+    "since": "自 {{time}} 起，{{age}}",
+    "causeLabel": "原因",
+    "actionFallback": "前往修复",
+    "kinds": {
+      "recording_stopped": {
+        "short": "记录已停止",
+        "title": "记录已停止",
+        "effect": "qui 无法写入传输历史。它会在下次写入时重试。",
+        "fix": "请确认磁盘有可用空间，并且 qui 可以写入数据库文件。",
+        "menuFix": "为数据库释放磁盘空间"
+      },
+      "shrink_failed": {
+        "short": "压缩失败",
+        "title": "压缩失败",
+        "effect": "qui 无法缩小数据库文件。数据库没有变化，qui 照常运行。",
+        "fix": "详情请查看 qui 日志。",
+        "menuFix": "查看 qui 日志",
+        "reasons": {
+          "disk_full": {
+            "fix": "磁盘可用空间不足。压缩最多需要数据库文件大小的两倍空间。请释放磁盘空间后重试。",
+            "menuFix": "释放空间后重试"
+          },
+          "locked": {
+            "fix": "另一个程序占用了数据库文件。请关闭该程序（例如备份工具或数据库查看器）后重试。",
+            "menuFix": "关闭其他程序后重试"
+          }
+        }
+      },
+      "low_disk": {
+        "short": "磁盘空间不足",
+        "title": "磁盘空间不足",
+        "effect": "qui 数据库所在磁盘的可用空间很少。磁盘写满后，qui 的每次写入都会失败。",
+        "fix": "请释放磁盘空间，或在统计设置中缩短“保留每日详情”，或删除较早的历史。",
+        "menuFix": "为数据库释放磁盘空间",
+        "action": "打开统计设置"
+      },
+      "redacted_key_rejected": {
+        "short": "Redacted 密钥被拒绝",
+        "title": "Redacted 拒绝了 API 密钥",
+        "effect": "Redacted 拒绝了上一次搜索。qui 会在下一次搜索时再次查询。",
+        "fix": "如果密钥有误，请在您的 Redacted 个人资料设置中创建具有 Torrents 权限的 API 密钥，然后将其粘贴到 qui 的 Gazelle (OPS/RED) 设置中。如果 Redacted 封禁了 qui 的 IP，新密钥也无济于事：请联系 Redacted 的管理团队。",
+        "menuFix": "在设置中粘贴新密钥",
+        "action": "打开 Gazelle (OPS/RED) 设置"
+      },
+      "orpheus_key_rejected": {
+        "short": "Orpheus 密钥被拒绝",
+        "title": "Orpheus 拒绝了 API 密钥",
+        "effect": "Orpheus 拒绝了上一次搜索。qui 会在下一次搜索时再次查询。",
+        "fix": "如果密钥有误，请在您的 Orpheus 个人资料设置中创建具有 Torrents 权限的 API 密钥，然后将其粘贴到 qui 的 Gazelle (OPS/RED) 设置中。如果 Orpheus 封禁了 qui 的 IP，新密钥也无济于事：请联系 Orpheus 的管理团队。",
+        "menuFix": "在设置中粘贴新密钥",
+        "action": "打开 Gazelle (OPS/RED) 设置"
+      },
+      "library_scan_schedule_blocked": {
+        "short": "做种库扫描计划受阻",
+        "title": "做种库扫描计划无法运行",
+        "effect": "qui 无法启动做种库扫描的计划运行。它会每小时重试一次。",
+        "fix": "请检查做种库扫描设置。qui 会每小时重试一次。",
+        "menuFix": "检查做种库扫描设置",
+        "action": "打开做种库扫描设置",
+        "reasons": {
+          "torznab_pick_no_indexer": {
+            "fix": "做种库扫描设置只选择了 Torznab 索引器，且没有启用的 Torznab 索引器。请启用一个 Torznab 索引器，或在做种库扫描设置中选择其他站点。qui 会每小时重试一次。",
+            "menuFix": "启用一个 Torznab 索引器"
+          },
+          "gazelle_pick_no_key": {
+            "fix": "做种库扫描设置只选择了 RED 或 OPS，且所选站点都没有 API 密钥。请在 Gazelle (OPS/RED) 设置中添加密钥，或在做种库扫描设置中选择其他站点。qui 会每小时重试一次。",
+            "menuFix": "添加 RED 或 OPS 密钥"
+          },
+          "no_indexer": {
+            "fix": "没有启用的索引器。请启用一个 Torznab 索引器，或在 Gazelle (OPS/RED) 设置中添加 RED 或 OPS 密钥。qui 会每小时重试一次。",
+            "menuFix": "启用一个索引器"
+          },
+          "instance_missing": {
+            "fix": "已保存的做种库扫描设置中的实例不存在。请在做种库扫描设置中选择一个实例，然后保存。qui 会每小时重试一次。",
+            "menuFix": "选择一个实例，然后保存"
+          }
+        }
+      }
+    },
+    "actions": {
+      "tryAgain": "重试",
+      "dismiss": "忽略",
+      "openLog": "打开日志"
+    },
+    "unknown": {
+      "short": "系统通知",
+      "title": "系统通知",
+      "effect": "qui 发现了一个需要你处理的故障。",
+      "fix": "详情请查看 qui 日志。",
+      "menuFix": "查看 qui 日志"
+    }
+  },
+  "databaseShrink": {
+    "done": "数据库文件已从 {{before}} 压缩到 {{after}}",
+    "nextStart": "压缩将在 qui 下次启动时执行",
+    "failed": "无法请求压缩"
   },
   "pwaUpdate": {
     "reload": "重新加载",
@@ -254,6 +378,26 @@
     "valueWithUnit": "{{value}} {{unit}}"
   },
   "labels": {
-    "path": "路径"
-  }
+    "path": "路径",
+    "beta": "测试版"
+  },
+  "kit": {
+    "loadFailed": "此部分加载失败。",
+    "retry": "重试",
+    "edit": "编辑",
+    "moreActions": "更多操作",
+    "enabled": "已启用",
+    "clearSelection": "清除选择"
+  },
+  "userMenu": {
+    "title": "切换用户",
+    "description": "输入账号凭据。",
+    "addUser": "添加用户",
+    "username": "用户名",
+    "password": "密码",
+    "switch": "切换用户",
+    "switchFailed": "切换用户失败"
+  },
+  "expand": "展开",
+  "collapse": "折叠"
 }

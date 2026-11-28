@@ -14,6 +14,8 @@ import (
 
 	"github.com/autobrr/qui/internal/models"
 	internalqb "github.com/autobrr/qui/internal/qbittorrent"
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
+	"github.com/autobrr/qui/pkg/infohash"
 	"github.com/autobrr/qui/pkg/stringutils"
 )
 
@@ -23,21 +25,21 @@ type reflinkFallbackSafetySyncManager struct {
 	addTorrentOpts map[string]string
 }
 
-func (*reflinkFallbackSafetySyncManager) GetTorrents(_ context.Context, _ int, filter qbt.TorrentFilterOptions) ([]qbt.Torrent, error) {
+func (*reflinkFallbackSafetySyncManager) GetTorrentRefs(_ context.Context, _ int, filter internalqb.TorrentRefFilter) ([]*qbt.Torrent, error) {
 	torrents := make([]qbt.Torrent, 0, len(filter.Hashes))
 	for _, hash := range filter.Hashes {
-		torrents = append(torrents, qbt.Torrent{Hash: hash})
+		torrents = append(torrents, qbt.Torrent{Hash: hash.String()})
 	}
 	if len(torrents) == 0 {
 		torrents = append(torrents, qbt.Torrent{Hash: "dummy"})
 	}
-	return torrents, nil
+	return testTorrentRefs(torrents), nil
 }
 
 func (m *reflinkFallbackSafetySyncManager) GetTorrentFilesBatch(_ context.Context, _ int, hashes []string) (map[string]qbt.TorrentFiles, error) {
 	result := make(map[string]qbt.TorrentFiles, len(hashes))
 	for _, h := range hashes {
-		key := normalizeHash(h)
+		key := h
 		if files, ok := m.files[key]; ok {
 			cp := make(qbt.TorrentFiles, len(files))
 			copy(cp, files)
@@ -51,12 +53,12 @@ func (*reflinkFallbackSafetySyncManager) ExportTorrent(context.Context, int, str
 	return nil, "", "", errors.New("not implemented")
 }
 
-func (*reflinkFallbackSafetySyncManager) HasTorrentByAnyHash(context.Context, int, []string) (*qbt.Torrent, bool, error) {
+func (*reflinkFallbackSafetySyncManager) HasTorrentByAnyHash(context.Context, int, []infohash.Hash) (*qbt.Torrent, bool, error) {
 	return nil, false, nil
 }
 
 func (m *reflinkFallbackSafetySyncManager) GetTorrentProperties(_ context.Context, _ int, hash string) (*qbt.TorrentProperties, error) {
-	if props, ok := m.props[normalizeHash(hash)]; ok {
+	if props, ok := m.props[hash]; ok {
 		cp := *props
 		return &cp, nil
 	}
@@ -89,7 +91,7 @@ func (*reflinkFallbackSafetySyncManager) ExtractDomainFromURL(string) string {
 	return ""
 }
 
-func (*reflinkFallbackSafetySyncManager) GetQBittorrentSyncManager(context.Context, int) (*qbt.SyncManager, error) {
+func (*reflinkFallbackSafetySyncManager) GetSyncOwner(context.Context, int) (*syncowner.Owner, error) {
 	return nil, nil
 }
 
@@ -138,7 +140,7 @@ func TestProcessCrossSeedCandidate_ReflinkFallbackReEnablesSafetyChecks(t *testi
 	ctx := context.Background()
 	instanceID := 1
 	matchedHash := "matchedhash"
-	newHash := "newhash"
+	newHash := "feedfacefeedfacefeedfacefeedfacefeedface"
 	torrentName := "Movie.2024.1080p.WEB-DL-GROUP"
 
 	candidateFiles := qbt.TorrentFiles{{Name: "Movie.2024.mkv", Size: 1_000_000}}
@@ -154,10 +156,10 @@ func TestProcessCrossSeedCandidate_ReflinkFallbackReEnablesSafetyChecks(t *testi
 
 	sync := &reflinkFallbackSafetySyncManager{
 		files: map[string]qbt.TorrentFiles{
-			normalizeHash(matchedHash): candidateFiles,
+			matchedHash: candidateFiles,
 		},
 		props: map[string]*qbt.TorrentProperties{
-			normalizeHash(matchedHash): {SavePath: "/downloads/movies"},
+			matchedHash: {SavePath: "/downloads/movies"},
 		},
 	}
 
@@ -168,7 +170,7 @@ func TestProcessCrossSeedCandidate_ReflinkFallbackReEnablesSafetyChecks(t *testi
 				UseReflinks:              true,
 				FallbackToRegularMode:    true,
 				HasLocalFilesystemAccess: true,
-				HardlinkBaseDir:          "", // force reflink mode failure (fallback to regular)
+				HardlinkBaseDir:          "",
 			},
 		},
 	}
@@ -186,13 +188,13 @@ func TestProcessCrossSeedCandidate_ReflinkFallbackReEnablesSafetyChecks(t *testi
 	candidate := CrossSeedCandidate{
 		InstanceID:   instanceID,
 		InstanceName: "Test",
-		Torrents:     []qbt.Torrent{matchedTorrent},
+		Torrents:     []*qbt.Torrent{&matchedTorrent},
 	}
 
 	req := &CrossSeedRequest{}
 
 	withAdder(service)
-	result := service.processCrossSeedCandidate(ctx, candidate, []byte("torrent"), newHash, "", torrentName, req, service.releaseCache.Parse(torrentName), sourceFiles, nil, nil)
+	result := service.processCrossSeedCandidate(ctx, candidate, []byte("torrent"), mustParseHash(t, newHash), infohash.Hash{}, torrentName, req, service.releaseCache.Parse(torrentName), sourceFiles, nil, nil)
 	require.False(t, result.Success)
 	require.Equal(t, "rejected", result.Status)
 	require.Contains(t, result.Message, "Content file sizes do not match")
@@ -208,10 +210,10 @@ func TestProcessCrossSeedCandidate_ReflinkAddAllowsSizeMismatch(t *testing.T) {
 
 	sync := &reflinkFallbackSafetySyncManager{
 		files: map[string]qbt.TorrentFiles{
-			normalizeHash(matchedHash): {{Name: "Movie.2024.mkv", Size: 1_000_000}},
+			matchedHash: {{Name: "Movie.2024.mkv", Size: 1_000_000}},
 		},
 		props: map[string]*qbt.TorrentProperties{
-			normalizeHash(matchedHash): {SavePath: "/downloads/movies"},
+			matchedHash: {SavePath: "/downloads/movies"},
 		},
 	}
 	service := &Service{
@@ -230,7 +232,7 @@ func TestProcessCrossSeedCandidate_ReflinkAddAllowsSizeMismatch(t *testing.T) {
 	candidate := CrossSeedCandidate{
 		InstanceID:   instanceID,
 		InstanceName: "Test",
-		Torrents: []qbt.Torrent{{
+		Torrents: []*qbt.Torrent{{
 			Hash:        matchedHash,
 			Name:        torrentName,
 			Progress:    1.0,
@@ -241,9 +243,8 @@ func TestProcessCrossSeedCandidate_ReflinkAddAllowsSizeMismatch(t *testing.T) {
 	sourceFiles := qbt.TorrentFiles{{Name: "Movie.2024.mkv", Size: 1_000_001}}
 
 	withAdder(service)
-	result := service.processCrossSeedCandidate(t.Context(), candidate, []byte("torrent"), "newhash", "", torrentName, &CrossSeedRequest{}, service.releaseCache.Parse(torrentName), sourceFiles, nil, nil)
+	result := service.processCrossSeedCandidate(t.Context(), candidate, []byte("torrent"), mustParseHash(t, "feedfacefeedfacefeedfacefeedfacefeedface"), infohash.Hash{}, torrentName, &CrossSeedRequest{}, service.releaseCache.Parse(torrentName), sourceFiles, nil, nil)
 
-	// The rig has no reflink base directory, so the add reaches reflink mode and fails there.
 	require.Equal(t, "reflink_error", result.Status)
 }
 

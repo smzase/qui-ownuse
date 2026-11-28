@@ -69,6 +69,8 @@
     "externalPrograms": "Зовнішні програми",
     "exportTorrent": "Експорт торента",
     "exportTorrents": "Експорт торентів ({{count}})",
+    "transferToInstance": "Перенести до екземпляра…",
+    "shareWithSomeone": "Поділитися з кимось…",
     "copy": "Копіювати...",
     "copyName": "Копіювати назву",
     "copyHash": "Копіювати хеш",
@@ -187,14 +189,6 @@
     "renameTorrentSuccess": "Перейменовано торент на \"{{name}}\"",
     "renameTorrentFailed": "Не вдалося перейменувати торент: {{error}}",
     "renameTorrentEmpty": "Назва торента не може бути пустою",
-    "renameFileSuccess": "Файл перейменовано на \"{{name}}\"",
-    "renameFileFailed": "Не вдалося перейменувати файл: {{error}}",
-    "renameFilePathsRequired": "Потрібні і вихідний, і новий шлях до файлу",
-    "renameFileUnchanged": "Ім'я файлу без змін",
-    "renameFolderSuccess": "Папку перейменовано на \"{{name}}\"",
-    "renameFolderFailed": "Не вдалося перейменувати папку: {{error}}",
-    "renameFolderPathsRequired": "Потрібні і вихідний, і новий шлях до папки",
-    "renameFolderUnchanged": "Назва папки не змінена",
     "partialTags": {
       "title_one": "Частково оновлено теги для {{count}} торента",
       "title_other": "Частково оновлено теги для {{count}} торентів",
@@ -724,10 +718,7 @@
     "bottomPriorityBatch": "Нижній пріоритет ({{count}})"
   },
   "renameSubmenu": {
-    "rename": "Перейменувати",
-    "renameTorrent": "Перейменувати торент",
-    "renameFile": "Перейменувати файл",
-    "renameFolder": "Перейменувати папку"
+    "renameTorrent": "Перейменувати торент"
   },
   "tagCategoryManagement": {
     "createTag": {
@@ -837,40 +828,18 @@
   "crossSeedDialog": {
     "title": "Пошук Cross-Seeds",
     "torrentLabel": "торент",
-    "category": "Категорія: {{category}}",
-    "size": "Розмір: {{size}}",
-    "servedFromCache": "Подається з кеша",
-    "freshSearch": "Свіжий пошук",
-    "cached": "Кешовано {{time}}",
-    "expires": "Закінчується {{time}}",
-    "refreshFromIndexers": "Оновити з індексаторів",
     "partialResults": "Часткові результати - деякі індексатори не відповіли",
     "arrLookupFailed": "Не вдалося знайти ідентифікатори метаданих - пошук лише за назвою, результати можуть бути неповними",
     "arrNoIds": "Ідентифікатори метаданих для цього релізу не знайдено - пошук лише за назвою",
-    "gazelleTimedOut": "RED/OPS не відповів вчасно",
     "torznabFailed": "Пошук Torznab не вдався - показано лише результати RED/OPS",
-    "searchScope": "Область пошуку",
     "noIndexers": "Немає доступних індексаторів Torznab",
     "noIndexersHelp": "Додайте або ввімкніть індексатори Torznab у налаштуваннях для пошуку крос-сідів.",
-    "gazelleOnlySearch": "Пошук звертається лише до сайтів RED/OPS, для яких задано ключ API.",
-    "capabilityNote": "Примітка про можливості",
-    "capabilityDescription": "Цим індексаторам бракує потрібних можливостей/категорій для цього торента, тому сервер їх пропустить:",
-    "smartFilteringActive": "Інтелектуальна фільтрація активна",
-    "indexersFiltered_one": "{{count}} індексатор відфільтровано",
-    "indexersFiltered_few": "{{count}} індексатори відфільтровано",
-    "indexersFiltered_many": "{{count}} індексаторів відфільтровано",
-    "indexersFiltered_other": "{{count}} індексатора відфільтровано",
-    "excludedDescription": "Ви вже роздаєте цей реліз із цих трекерів, тому їх виключено з пошуку.",
     "searchingIndexers": "Пошук індексаторів...",
     "noMatchesFound": "У вашому пошуку не знайдено збігів.",
-    "selectReleasesToAdd": "Виберіть випуски, які ви хочете додати",
     "selectAll": "Вибрати все",
-    "clear": "Очистити",
     "tagAddedTorrents": "Позначати додані торенти тегом",
     "startPaused": "Запустити призупиненим",
-    "latestAddAttempt": "Остання спроба додавання",
     "close": "Закрити",
-    "addSelected": "Додати вибране",
     "adding": "Додавання...",
     "retry": "Повторити",
     "seeders": "{{count}} сідерів",
@@ -883,37 +852,54 @@
     "missingInstance": "Відсутній екземпляр для списку блокувань",
     "trace": {
       "title": "Деталі пошуку",
-      "summaryBadge": "{{total}} кандидатів, {{matches}} збігів",
-      "summary": "Повернуто {{total}} кандидатів. Відхилено: {{release}} невідповідність релізу, {{size}} невідповідність розміру, {{late}} фільтр вмісту, {{duplicates}} дублікати. Залишилось {{matches}} збігів.",
-      "indexersHeading": "Індексери",
       "status": {
-        "searched": "виконано пошук",
         "notCovered": "неповний",
-        "error": "помилка",
-        "excluded": "виключено"
+        "error": "помилка"
       },
-      "candidateCount": "{{count}} кандидатів",
       "rejectionsHeading": "Відхилені кандидати",
       "reasonCount": "{{reason}} · {{count}}",
       "moreCandidates": "+{{count}} ще з цієї причини",
       "copyReport": "Копіювати звіт",
       "copied": "Звіт скопійовано в буфер обміну",
-      "copyFailed": "Не вдалося скопіювати звіт"
+      "copyFailed": "Не вдалося скопіювати звіт",
+      "rejectedCount_one": "Відхилені кандидати: {{count}}",
+      "rejectedCount_few": "Відхилені кандидати: {{count}}",
+      "rejectedCount_many": "Відхилені кандидати: {{count}}",
+      "rejectedCount_other": "Відхилені кандидати: {{count}}",
+      "stats": {
+        "returned": "Кандидати Torznab",
+        "release": "Невідповідний реліз",
+        "size": "Невідповідний розмір",
+        "late": "Фільтр вмісту",
+        "duplicates": "Дублікати",
+        "matches": "Збіги Torznab"
+      }
     },
     "scope": {
-      "allIndexers": "Усі індексатори",
-      "selectCustom": "Вибрати власні",
-      "selectedCount": "Вибрано {{count}}",
-      "selectIndexers": "Виберіть індексатори",
-      "availableIndexers": "Доступні індексатори",
-      "selectAllIndexers": "Вибрати все",
-      "clearSelection": "Очистити вибір",
       "search": "Пошук",
       "searching": "Пошук",
-      "noneSelected": "Не вибрано",
-      "enabledIndexers": "{{count}} увімкнено {{suffix}}",
-      "selectedOfTotal": "Вибрано {{selected}} з {{total}}",
-      "indexersForSearch": "{{count}} {{suffix}} для пошуку"
+      "alreadySeeded": "не запитано: ви вже роздаєте його там",
+      "heading": "Індексатори",
+      "searchCount_one": "Шукати в {{count}} індексаторі",
+      "searchCount_few": "Шукати в {{count}} індексаторах",
+      "searchCount_many": "Шукати в {{count}} індексаторах",
+      "searchCount_other": "Шукати в {{count}} індексаторах",
+      "unsupported_one": "Ще {{count}} індексатор не підтримує цей тип вмісту",
+      "unsupported_few": "Ще {{count}} індексатори не підтримують цей тип вмісту",
+      "unsupported_many": "Ще {{count}} індексаторів не підтримують цей тип вмісту",
+      "unsupported_other": "Ще {{count}} індексатора не підтримують цей тип вмісту",
+      "matchCount_one": "{{count}} збіг",
+      "matchCount_few": "{{count}} збіги",
+      "matchCount_many": "{{count}} збігів",
+      "matchCount_other": "{{count}} збігу",
+      "selectNone": "Зняти вибір",
+      "checking": "Перевіряю, які індексатори підходять для цього торента…",
+      "nothingLeft": "Для цього торента не лишилося індексаторів для пошуку.",
+      "selectAll": "Вибрати все",
+      "change": "Змінити",
+      "searchAgain": "Шукати знову",
+      "done": "Готово",
+      "nonePicked": "Не вибрано жодного індексатора"
     },
     "status": {
       "added": "Додано",
@@ -934,15 +920,43 @@
       "belowThreshold": "Пропущено – нижче порогу"
     },
     "rateLimitHelp": {
-      "why": "Чому це відбувається:",
-      "whyDescription": "Трекери обмежують частоту запитів, щоб запобігти зловживанню та заборонам.",
-      "whatYouCanDo": "Що ви можете зробити:",
-      "wait": "Зачекайте 30-60 хвилин, перш ніж повторити спробу",
-      "fewerIndexers": "Спробуйте шукати з меншою кількістю вибраних індексаторів",
-      "useRss": "Використовуйте функцію автоматизації RSS для поточного перехресного роздавання",
-      "checkIndexers": "Перевірте сторінку індексаторів, щоб дізнатися, які з них обмежені"
+      "wait": "Зачекайте 30-60 хвилин, перш ніж повторити спробу"
     },
-    "routedTo": "Крос-сіди йдуть до екземпляра для крос-сідів {{instance}}."
+    "routedTo": "Крос-сіди йдуть до екземпляра для крос-сідів {{instance}}.",
+    "gazelle": {
+      "willAsk": "буде запитано",
+      "willAskRejected": "буде запитано: минулого разу сайт відхилив API-ключ",
+      "match": "збіг",
+      "noMatch": "немає збігу",
+      "openSettings": "Відкрити налаштування",
+      "noApiKeys": "RED/OPS увімкнено, але жодного API-ключа не задано",
+      "notAsked": {
+        "cooldown": "не запитано: нещодавно шукали",
+        "notSelected": "не запитано: не вибрано",
+        "sourceSite": "не запитано: торрент походить із {{site}}",
+        "alreadySeeded": "не запитано: ви вже роздаєте його там",
+        "notMusic": "не запитано: це не музика",
+        "other": "не запитано"
+      },
+      "failed": {
+        "keyRejected": "помилка: сайт відхилив API-ключ",
+        "timedOut": "помилка: час очікування минув",
+        "other": "помилка: {{detail}}"
+      }
+    },
+    "cachedAgo": "Результати з кешу · {{time}}",
+    "refresh": "Оновити",
+    "tag": "Тег",
+    "selectedOfTotal": "Вибрано {{selected}} з {{total}}",
+    "resultsSelectedOfTotal": "Вибрано {{selected}} з {{total}} збігів",
+    "addCount_one": "Додати {{count}} торент",
+    "addCount_few": "Додати {{count}} торенти",
+    "addCount_many": "Додати {{count}} торентів",
+    "addCount_other": "Додати {{count}} торента",
+    "openOnIndexer": "Відкрити на {{indexer}}",
+    "problem": "{{name}}: {{status}}",
+    "problemDetail": "{{name}}: {{status}} ({{detail}})",
+    "add": "Додати"
   },
   "columnFilter": {
     "filterColumn": "Фільтр {{column}}",
@@ -1128,10 +1142,6 @@
     }
   },
   "statusBar": {
-    "zoomIn": "Збільшити",
-    "zoomOut": "Зменшити",
-    "zoomReset": "Скинути масштаб",
-    "externalIpAddresses": "Зовнішні IP-адреси",
     "selected": "Вибрано {{count}}",
     "allSelected": "Усі вибрані",
     "selectionShortcuts": "Комбінації клавіш для вибору",
@@ -1143,7 +1153,7 @@
     "torrentCount_other": "{{count}} торенти",
     "torrentsLoaded": "Завантажено торенти {{loaded}} з {{total}}",
     "scrollForMore": "(прокрутіть, щоб дізнатися більше)",
-    "freeSpace": "Вільний простір",
+    "freeSpace": "Вільне місце (типовий шлях)",
     "switchToBits": "Перейти на біт в секунду (біт/с)",
     "switchToBytes": "Перейти до байтів за секунду (B/s)",
     "altSpeedOn": "Альтернативні обмеження швидкості: увімк",
@@ -1196,6 +1206,10 @@
     },
     "torrentCount_few": "{{count}} торенти",
     "torrentCount_many": "{{count}} торентів",
+    "zoomIn": "Збільшити",
+    "zoomOut": "Зменшити",
+    "zoomReset": "Скинути масштаб",
+    "externalIpAddresses": "Зовнішні IP-адреси",
     "dualStack": "IPv4 & IPv6"
   },
   "detailsPanel": {
@@ -1383,6 +1397,7 @@
     "status": "Стан",
     "tracker": "Трекер",
     "seeds": "Сіди",
+    "peers": "Піри",
     "leeches": "Лічі",
     "downloaded": "DLs",
     "message": "Повідомлення",
@@ -1504,10 +1519,6 @@
     "description": "Додайте торент-файл або магнітне посилання, щоб почати завантаження",
     "file": "Файл",
     "url": "URL",
-    "tabs": {
-      "basic": "Основні",
-      "advanced": "Розширені"
-    },
     "validation": {
       "selectTorrentFile": "Виберіть хоча б один торент-файл",
       "enterUrl": "Введіть принаймні одне посилання URL або magnet"
@@ -1521,7 +1532,12 @@
       "remove": "Видаліть дублікати",
       "matchesExisting": "Збігається з наявними: {{names}}",
       "selectionDetected_few": "Виявлено повторювані виділення {{count}}",
-      "selectionDetected_many": "Виявлено повторювані виділень {{count}}"
+      "selectionDetected_many": "Виявлено повторювані виділень {{count}}",
+      "existingTorrent": "Наявний торрент",
+      "more_one": "(ще {{count}})",
+      "more_few": "(ще {{count}})",
+      "more_many": "(ще {{count}})",
+      "more_other": "(ще {{count}})"
     },
     "fileInput": {
       "label": "торент файли",
@@ -1532,14 +1548,13 @@
       "selectedFiles_other": "Вибрані файли {{count}}",
       "duplicateFiles_one": "{{count}} дублікат файлу",
       "duplicateFiles_other": "{{count}} дублікати файлів",
-      "showFiles": "Показати файли",
-      "hideFiles": "Приховати файли",
-      "moreFiles": "... і ще {{count}}",
       "removeFile": "Видалити файл",
       "selectedFiles_few": "Вибрані файли {{count}}",
       "selectedFiles_many": "Вибрані файлів {{count}}",
       "duplicateFiles_few": "{{count}} дублікати файлів",
-      "duplicateFiles_many": "{{count}} дублікатів файлів"
+      "duplicateFiles_many": "{{count}} дублікатів файлів",
+      "addMore": "Додати ще файли",
+      "choose": "Вибрати torrent-файли"
     },
     "urlInput": {
       "label": "URLs / Магнітні посилання",
@@ -1550,31 +1565,22 @@
       "skipHashCheck": "Пропустити перевірку хешу",
       "category": "Категорія",
       "searchCategories": "Пошук категорій...",
-      "availableCategories": "Доступні категорії (натисніть, щоб вибрати)",
-      "availableCategoriesFiltered": "Доступні категорії (натисніть, щоб вибрати) - фільтрація: \"{{query}}\"",
       "noCategoriesMatch": "Жодна категорія не відповідає \"{{query}}\"",
       "tags": "Теги",
       "tagsPlaceholder": "Створіть новий тег або знайдіть доступні теги...",
-      "clearAll": "Очистити все",
-      "availableTags": "Доступні теги (клацніть, щоб вибрати/скасувати вибір)",
-      "availableTagsFiltered": "Доступні теги (клацніть, щоб вибрати/скасувати вибір) - фільтрація: \"{{query}}\"",
       "newTag": "(новий)",
-      "noTagsMatch": "Немає тегів, що відповідають \"{{query}}\"",
       "autoTmm": "Автоматичне керування торентами",
       "savePath": "Шлях збереження",
+      "freeSpaceAtDestination": "Вільне місце в призначенні: {{value}}",
       "savePathPlaceholder": "За замовчуванням залиште порожнім",
-      "manualSavePath": "Шлях збереження вручну (TMM вимкнено)",
       "useTemporaryPath": "Використовуйте тимчасовий шлях",
       "useTemporaryPathDescription": "Завантажувати до тимчасового шляху, перш ніж перейти до шляху збереження",
       "tempPath": "Тимчасовий шлях завантаження",
       "tempPathPlaceholder": "За замовчуванням залиште порожнім",
-      "tempPathDescription": "Торенти будуть завантажені сюди, перш ніж перейти до шляху збереження.",
-      "autoTmmSavePathDescription": "Увімкнено автоматичне керування торентами. Шлях збереження визначатиметься налаштуваннями категорії.",
-      "advancedOptions": "Додаткові параметри",
       "sequentialDownload": "Послідовне завантаження",
-      "sequentialDownloadDescription": "(корисно для медіафайлів)",
+      "sequentialDownloadDescription": "Корисно для медіафайлів",
       "firstLastPiecePriority": "Пріоритет першої/останньої частини",
-      "firstLastPiecePriorityDescription": "(почніть відтворення швидше)",
+      "firstLastPiecePriorityDescription": "Почніть відтворення швидше",
       "downloadLimit": "Ліміт завантаження (KB/s)",
       "uploadLimit": "Ліміт вивантаження (KB/s)",
       "unlimitedPlaceholder": "0 = без обмежень",
@@ -1590,12 +1596,42 @@
       "renamePlaceholder": "Залиште порожнім, щоб використовувати оригінальну назву",
       "autoAppliedTitle": "Автоматично застосовано:",
       "autoAddTrackers": "• Автоматичне додавання трекерів",
-      "fileExclusions": "• Виключення файлів: {{value}}"
+      "fileExclusions": "• Виключення файлів: {{value}}",
+      "noCategory": "Без категорії",
+      "removeTag": "Вилучити тег {{tag}}",
+      "addTags": "Додати теги",
+      "createTag": "Створити тег «{{tag}}»",
+      "noTagsYet": "Тегів ще немає. Введіть назву, щоб створити тег.",
+      "done": "Готово",
+      "moreOptions": "Більше параметрів",
+      "moreOptionsHint": "Шлях, структура, порядок завантаження, обмеження",
+      "saveLocation": "Місце збереження",
+      "downloadBehavior": "Порядок завантаження",
+      "limits": "Обмеження",
+      "changedCount_one": "Змінено {{count}}",
+      "changedCount_few": "Змінено {{count}}",
+      "changedCount_many": "Змінено {{count}}",
+      "changedCount_other": "Змінено {{count}}",
+      "clearAll": "Очистити все",
+      "tagsWithCount": "Теги ({{n}})",
+      "categorySavePath": "Зберігається в {{path}}",
+      "autoTmmStatus": "Шлях збереження бере категорія",
+      "addTypedTags": "Додати теги: {{tags}}",
+      "selectedState": "Вибрано",
+      "moreTags_one": "ще {{count}}",
+      "moreTags_few": "ще {{count}}",
+      "moreTags_many": "ще {{count}}",
+      "moreTags_other": "ще {{count}}"
     },
     "footer": {
       "adding": "Додавання...",
+      "addingBatch": "Додавання пакета {{current}} з {{total}}...",
       "add": "Додати торент",
-      "cancel": "Скасувати"
+      "cancel": "Скасувати",
+      "addCount_one": "Додати {{count}} торрент",
+      "addCount_few": "Додати {{count}} торренти",
+      "addCount_many": "Додати {{count}} торрентів",
+      "addCount_other": "Додати {{count}} торрента"
     },
     "toast": {
       "verifyInput": "Перевірте торент-файл або URL і повторіть спробу.",
@@ -1604,6 +1640,8 @@
       "addedMany": "{{count}} торентів успішно додано",
       "failedMany": "Не вдалося додати торент(и) {{count}}",
       "partialSuccess": "Додано {{added}}, не вдалося {{failed}}",
+      "batchFailed": "Додано {{added}} з {{total}} торентів",
+      "batchFailedDescription": "Пакет {{batch}} з {{batches}} не вдалося додати: {{error}}. Решта лишається у списку, тож їх можна додати знову.",
       "rejectedOne": "1 файл відхилено (не файл.torrent)",
       "rejectedMany": "Файли {{count}} відхилено (не файли.torrent)"
     }
@@ -1636,39 +1674,16 @@
     "incognito": "Інкогніто",
     "add": "Додати",
     "tasks": "Завдання",
-    "done": "Готово",
     "actionsForCount": "Дії для {{count}} торент(ів)",
     "actionsForAll": "Дії для всіх {{count}} торент(ів)",
     "selection": {
       "selectedCount": "Вибрано {{count}}",
       "allSelectedCount": "Вибрано усі {{count}}"
     },
-    "searchModal": {
-      "title": "Пошук торентів",
-      "description": "Пошук за назвою, категорією або тегами. Підтримує глобальні шаблони, як-от *.mkv або *1080p*.",
-      "placeholder": "Пошук торентів...",
-      "globExamples": "*.mkv, *1080p*, *S[0-9][0-9]E[0-9][0-9]*",
-      "autoSearches": "Автоматичний пошук після введення"
-    },
-    "ratio": "Співвідношення:"
+    "ratio": "Співвідношення:",
+    "added": "Додано {{time}}"
   },
-  "bulkAddTorrent": "Масове додавання торента",
-  "bulkAddTorrentDesc": "Додати той самий торент одразу до кількох екземплярів qBittorrent",
-  "bulkAddTorrentSuccess": "Додано {{count}} торентів до всіх вибраних екземплярів",
-  "bulkAddTorrentPartialSuccess": "Додано: {{added}}, не вдалося: {{failed}} у вибраних екземплярах",
-  "bulkAddTorrentFailed": "Не вдалося додати торент до всіх вибраних екземплярів",
-  "targetInstances": "Цільові екземпляри",
-  "selectedInstancesCount": "Вибрано екземплярів: {{count}}",
-  "selectAllInstances": "Вибрати все",
-  "selectAtLeastOneInstance": "Виберіть принаймні один екземпляр",
-  "noConnectedInstances": "Немає доступних підключених екземплярів",
-  "loadingCommonCategories": "Завантаження спільних категорій...",
-  "loadingMoreInstances": "Завантажено {{loaded}}/{{total}} екземплярів — завантаження триває...",
-  "noCommonCategories": "Немає спільних категорій для вибраних екземплярів",
   "tableView": {
-    "layoutSyncDisabled": "Синхронізацію макета вимкнено. Натисніть, щоб поширити макет стовпців цього екземпляра на всі екземпляри.",
-    "layoutSyncEnabled": "Синхронізацію макета ввімкнено. Ширина, видимість, порядок і сортування стовпців спільні для всіх екземплярів.",
-    "syncLayout": "Синхронізувати макет",
     "ascending": "висхідний",
     "changeSortField": "Змінити поле сортування",
     "clearAllColumnFilters": "Очистити усі фільтри стовпців ({{count}})",
@@ -1744,6 +1759,9 @@
     "trackerDown": "Трекер вимкнено",
     "unregistered": "Незареєстрований",
     "trackerError": "Помилка трекера",
+    "helperTransfer": "Помічник перенесення",
+    "helperShare": "Помічник спільного доступу",
+    "helperHint": "qui додав цей торрент для перенесення або спільного доступу. Його файли належать іншому торренту.",
     "now": "зараз",
     "yes": "Так",
     "no": "Ні"
@@ -1831,7 +1849,7 @@
       "dropped": "Пакет додано. Пропущені цілі: {{names}}",
       "rejected": "{{name}}: {{reason}}",
       "reasons": {
-        "no_filesystem_access": "Для складання пакета цьому екземпляру потрібен доступ до локальної файлової системи.",
+        "no_filesystem_access": "Цьому екземпляру потрібен доступ до файлової системи на запис, щоб зібрати пакет. Увімкніть «Доступ до локальної файлової системи» або налаштуйте доступ через SSH у налаштуваннях екземпляра.",
         "no_link_mode": "Увімкніть жорсткі посилання або reflink для цього екземпляра, щоб вибрати кілька цілей.",
         "no_base_directory": "Налаштуйте базовий каталог посилань для цього екземпляра.",
         "no_episode_files": "У пакеті не знайдено відтворюваних файлів епізодів.",
@@ -1853,5 +1871,183 @@
         "add_failed": "Не вдалося додати торрент."
       }
     }
-  }
+  },
+  "copyGroups": {
+    "copies_one": "Ще {{count}} копія торрента {{name}}",
+    "copies_few": "Ще {{count}} копії торрента {{name}}",
+    "copies_many": "Ще {{count}} копій торрента {{name}}",
+    "copies_other": "Ще {{count}} копії торрента {{name}}",
+    "labelWithProblem": "{{label}}. {{problem}}",
+    "hiddenProblem": {
+      "missingFiles": "У прихованої копії відсутні файли",
+      "error": "Прихована копія має помилку",
+      "unregistered": "Прихована копія незареєстрована",
+      "trackerError": "Прихована копія має помилку трекера",
+      "trackerDown": "Трекер прихованої копії вимкнено"
+    },
+    "badge": "+{{hidden}}",
+    "badgeTicked_one": "+{{hidden}} · вибрано {{count}}",
+    "badgeTicked_few": "+{{hidden}} · вибрано {{count}}",
+    "badgeTicked_many": "+{{hidden}} · вибрано {{count}}",
+    "badgeTicked_other": "+{{hidden}} · вибрано {{count}}",
+    "hiddenTicked_one": "Вибрано {{count}} приховану копію",
+    "hiddenTicked_few": "Вибрано {{count}} приховані копії",
+    "hiddenTicked_many": "Вибрано {{count}} прихованих копій",
+    "hiddenTicked_other": "Вибрано {{count}} прихованої копії",
+    "labelWithTicks": "{{label}}. {{ticks}}",
+    "groupCopies": "Групувати копії",
+    "ungroupCopies": "Розгрупувати копії",
+    "grouping": "Групування…"
+  },
+  "featureNotice": {
+    "groupCopies": {
+      "title": "Групуйте свої Cross-Seeds",
+      "description": "Показує копії одного торрента одним рядком.",
+      "action": "Спробувати"
+    },
+    "displayProfiles": {
+      "title": "Профілі відображення",
+      "description": "Дайте кожному екрану власні стовпці, щільність рядків і бічні панелі. Профіль цього браузера вибирайте тут.",
+      "action": "Створити профіль"
+    }
+  },
+  "displayProfiles": {
+    "chipAriaLabel": "Профіль відображення: {{name}}",
+    "menuLabel": "Профіль відображення",
+    "defaultName": "Типовий",
+    "manage": "Керувати профілями…",
+    "sheetDescription": "Кожен браузер вибирає власний профіль.",
+    "settings": {
+      "title": "Профілі відображення",
+      "holds": "Містить: стовпці · щільність рядків · бічні панелі · розділи фільтрів · дерева категорій · порожні фільтри",
+      "holdsHelp": "Профіль визначає вигляд списку торентів: які стовпці видно, їхній порядок і ширину, розтягування стовпця «Назва», щільність рядків, відкриті бічні панелі та розділи фільтрів, згорнуті дерева категорій і те, чи видно порожні фільтри. Також він визначає, які рядки екземплярів відкриті на сторінці «Панель керування». Кожен браузер використовує один профіль, і вибір пам’ятає лише цей браузер. Браузер, який ніколи не вибирав профіль, і приватне вікно використовують Default. Інші налаштування спільні для всіх профілів.",
+      "thisBrowser": "Цей браузер",
+      "use": "Використовувати в цьому браузері",
+      "makeProfile": "Створити профіль для ноутбука або телефона",
+      "themesSync": "Теми синхронізуються окремо: <sync>Синхронізація теми</sync>",
+      "renameAriaLabel": "Перейменувати {{name}}",
+      "saveName": "Зберегти назву",
+      "cancelRename": "Скасувати перейменування",
+      "editAriaLabel": "Редагувати {{name}}",
+      "editTitle": "Редагувати профіль",
+      "delete": "Видалити…",
+      "deleteTitle": "Видалити {{name}}?",
+      "deleteDescription": "Інші браузери, що його використовують, перейдуть на {{defaultName}}.",
+      "deleteConfirm": "Видалити",
+      "look": "{{density}} · {{filterSidebar}}",
+      "densities": {
+        "table": "Рядки таблиці",
+        "dense": "Щільні рядки",
+        "stacked": "Складені картки"
+      },
+      "filterSidebarOpen": "панель фільтрів відкрита",
+      "filterSidebarClosed": "панель фільтрів закрита"
+    },
+    "nameErrors": {
+      "empty": "Введіть назву.",
+      "tooLong": "Використайте не більше {{max}} символів.",
+      "duplicate": "Інший профіль уже має цю назву."
+    },
+    "ownSortAndFilters": {
+      "label": "Власне сортування й фільтри",
+      "help": "<lead>Коли це ввімкнено, цей профіль зберігає власні:</lead><list><item>порядок сортування списку торентів</item><item>фільтри стовпців і фільтри бічної панелі</item><item>екземпляри, які показує об'єднаний вигляд</item><item>Групувати копії, увімкнено чи ні</item><item>остання відкрита вкладка панелі деталей</item><item>екземпляр, який показують сторінки резервних копій і RSS</item></list><note>Зміна цих значень у цьому профілі не потрапляє до інших профілів. Коли це вимкнено, цей профіль ділить їх з усіма іншими профілями, які не мають власних. Якщо вимкнути це, власні значення цього профілю буде видалено.</note>",
+      "offWarning": "Якщо вимкнути це, власне сортування й фільтри профілю {{name}} буде видалено.",
+      "defaultShares": "Завжди ділить сортування й фільтри",
+      "defaultSharesHelp": "Default завжди ділить сортування, фільтри та інші параметри вигляду з усіма профілями, які не мають власних. Щоб мати власні, створіть інший профіль і ввімкніть Власне сортування й фільтри."
+    },
+    "deletedToast": "Профіль {{name}} видалено. Цей браузер тепер використовує {{defaultName}}.",
+    "newProfile": "Новий профіль із цього налаштування…",
+    "newDialog": {
+      "title": "Новий профіль",
+      "copies": "Копіює <profile>{{name}}</profile>: стовпці, щільність, бічні панелі й фільтри. Потім цей браузер використовує його.",
+      "name": "Назва",
+      "namePlaceholder": "Наприклад, Ноутбук",
+      "nameCount": "{{length}}/{{max}}",
+      "cancel": "Скасувати",
+      "create": "Створити"
+    },
+    "iconPicker": {
+      "trigger": "Значок: {{icon}}. Змінити значок і колір",
+      "letter": "Перша літера назви",
+      "color": "Колір"
+    },
+    "iconGroups": {
+      "devices": "Пристрої",
+      "places": "Місця",
+      "use": "Використання",
+      "mood": "Настрій"
+    },
+    "icons": {
+      "appWindow": "Вікно застосунку",
+      "monitor": "Монітор",
+      "laptop": "Ноутбук",
+      "tablet": "Планшет",
+      "smartphone": "Смартфон",
+      "tv": "TV",
+      "server": "Сервер",
+      "gamepad": "Геймпад",
+      "house": "Будинок",
+      "briefcase": "Портфель",
+      "building": "Будівля",
+      "sofa": "Диван",
+      "bed": "Ліжко",
+      "coffee": "Кава",
+      "plane": "Літак",
+      "train": "Потяг",
+      "rows": "Рядки",
+      "table": "Таблиця",
+      "list": "Список",
+      "eye": "Око",
+      "gauge": "Індикатор",
+      "zap": "Блискавка",
+      "download": "Завантаження",
+      "upload": "Вивантаження",
+      "sprout": "Паросток",
+      "bookmark": "Закладка",
+      "moon": "Місяць",
+      "sun": "Сонце",
+      "star": "Зірка",
+      "heart": "Серце",
+      "flame": "Полум’я",
+      "rocket": "Ракета"
+    },
+    "colors": {
+      "none": "Немає (колір тексту)",
+      "sky": "Небесний",
+      "emerald": "Смарагдовий",
+      "amber": "Бурштиновий",
+      "rose": "Рожевий",
+      "violet": "Фіолетовий",
+      "orange": "Помаранчевий",
+      "teal": "Бірюзовий",
+      "pink": "Яскраво-рожевий"
+    },
+    "columns": {
+      "headingEveryInstance": "Стовпці в {{profile}} · кожен екземпляр",
+      "headingOneInstance": "Стовпці в {{profile}} · лише {{instance}}",
+      "unifiedView": "Уніфікований режим перегляду",
+      "thisInstance": "цей екземпляр"
+    },
+    "sameColumns": {
+      "label": "Однакові стовпці на кожному екземплярі",
+      "menuHelp": "Сортування та фільтри стовпців лишаються окремими для кожного екземпляра.",
+      "helpOn": "Одне налаштування стовпців для {{instances}}.",
+      "helpOff": "Кожен екземпляр зберігає власне. Якщо ввімкнути, кожен екземпляр отримає стовпці {{instance}}.",
+      "helpOffNoInstance": "Кожен екземпляр зберігає власне.",
+      "unifiedViewInList": "уніфікованого режиму перегляду"
+    }
+  },
+  "bulkAddTorrent": "Масове додавання торента",
+  "bulkAddTorrentDesc": "Додати той самий торент одразу до кількох екземплярів qBittorrent",
+  "bulkAddTorrentSuccess": "Додано {{count}} торентів до всіх вибраних екземплярів",
+  "bulkAddTorrentPartialSuccess": "Додано: {{added}}, не вдалося: {{failed}} у вибраних екземплярах",
+  "bulkAddTorrentFailed": "Не вдалося додати торент до всіх вибраних екземплярів",
+  "targetInstances": "Цільові екземпляри",
+  "selectedInstancesCount": "Вибрано екземплярів: {{count}}",
+  "selectAllInstances": "Вибрати все",
+  "selectAtLeastOneInstance": "Виберіть принаймні один екземпляр",
+  "noConnectedInstances": "Немає доступних підключених екземплярів",
+  "loadingCommonCategories": "Завантаження спільних категорій...",
+  "loadingMoreInstances": "Завантажено {{loaded}}/{{total}} екземплярів — завантаження триває...",
+  "noCommonCategories": "Немає спільних категорій для вибраних екземплярів"
 }

@@ -20,9 +20,9 @@ import (
 
 	"github.com/autobrr/qui/internal/api/ctxkeys"
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/qbittorrent"
 )
 
-// changeStream is an open stream that also takes subscription changes.
 type changeStream struct {
 	*sseReader
 	connectionID string
@@ -30,15 +30,11 @@ type changeStream struct {
 	close        func()
 }
 
-// openChangeStream serves the manager inside the bubble, opens one stream, and
-// reads its connection event. go-sse can still be writing the inits of the
-// stream and has not subscribed the session yet.
 func openChangeStream(t *testing.T, manager *StreamManager, payload []map[string]any) *changeStream {
 	t.Helper()
 	return openChangeStreamAs(t, manager, nil, payload)
 }
 
-// withAPIKey makes the request look authenticated by the key. A nil key is a session.
 func withAPIKey(r *http.Request, key *models.APIKey) *http.Request {
 	if key == nil {
 		return r
@@ -69,11 +65,7 @@ func openChangeStreamAs(t *testing.T, manager *StreamManager, key *models.APIKey
 	resp, err := transport.RoundTrip(req)
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	closeStream := func() {
-		cancel()
-		_ = resp.Body.Close()
-	}
-	t.Cleanup(closeStream)
+	t.Cleanup(cancel)
 
 	reader := newSSEReader(resp.Body)
 	first := <-reader.events
@@ -81,10 +73,9 @@ func openChangeStreamAs(t *testing.T, manager *StreamManager, key *models.APIKey
 	id := decodeStreamPayloadData(t, first.data).ConnectionID
 	require.NotEmpty(t, id)
 
-	return &changeStream{sseReader: reader, connectionID: id, transport: transport, close: closeStream}
+	return &changeStream{sseReader: reader, connectionID: id, transport: transport, close: cancel}
 }
 
-// change sends a subscription change and returns the status code.
 func (s *changeStream) change(t *testing.T, body map[string]any) int {
 	t.Helper()
 	status, err := s.post(t.Context(), body)
@@ -92,7 +83,6 @@ func (s *changeStream) change(t *testing.T, body map[string]any) int {
 	return status
 }
 
-// post sends a subscription change. It makes no assertions, so a goroutine can call it.
 func (s *changeStream) post(ctx context.Context, body map[string]any) (int, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
@@ -110,8 +100,6 @@ func (s *changeStream) post(ctx context.Context, body map[string]any) (int, erro
 	return resp.StatusCode, nil
 }
 
-// dataFrames reads the stream for d and returns the event types of the data
-// frames for each stream key, in the order they came.
 func (s *changeStream) dataFrames(t *testing.T, d time.Duration) map[string][]string {
 	t.Helper()
 	frames := make(map[string][]string)
@@ -148,17 +136,15 @@ func TestSubscriptionChangeOnOpenStream(t *testing.T) {
 		stream := openChangeStream(t, manager, streamPayload(instanceID, "main"))
 		stream.waitForEvent(t, streamEventInit, time.Second)
 
-		// A tick that races the change must not reach the new subscription first.
 		require.Equal(t, http.StatusNoContent, stream.change(t, map[string]any{
 			"connectionId": stream.connectionID,
 			"add":          []map[string]any{detailsStream(instanceID, "details-a", "aaa")},
 		}))
-		manager.HandleMainData(instanceID, &qbt.MainData{Rid: 1})
+		manager.HandleSyncUpdate(instanceID, qbt.SyncUpdate{})
 		frames := stream.dataFrames(t, time.Second)
 		require.Equal(t, streamEventInit, frames["details-a"][0], "the init comes first")
 		require.NotContains(t, frames["main"], streamEventInit)
 
-		// A switch from one torrent to another is one change.
 		require.Equal(t, http.StatusNoContent, stream.change(t, map[string]any{
 			"connectionId": stream.connectionID,
 			"remove":       []string{"details-a"},
@@ -167,7 +153,7 @@ func TestSubscriptionChangeOnOpenStream(t *testing.T) {
 		frames = stream.dataFrames(t, time.Second)
 		require.Equal(t, map[string][]string{"details-b": {streamEventInit}}, frames)
 
-		manager.HandleMainData(instanceID, &qbt.MainData{Rid: 2})
+		manager.HandleSyncUpdate(instanceID, qbt.SyncUpdate{})
 		frames = stream.dataFrames(t, time.Second)
 		require.NotEmpty(t, frames["main"])
 		require.NotEmpty(t, frames["details-b"])
@@ -177,7 +163,6 @@ func TestSubscriptionChangeOnOpenStream(t *testing.T) {
 	})
 }
 
-// regression: #3845
 func TestSubscriptionChangeOnlyFromTheOpener(t *testing.T) {
 	logsRead := &models.APIKey{ID: 7, Permissions: []models.Permission{{Area: models.AreaLogs, Level: models.LevelRead}}}
 	torrentsRead := &models.APIKey{ID: 8, Permissions: []models.Permission{{Area: models.AreaTorrents, Level: models.LevelRead}}}
@@ -206,7 +191,7 @@ func TestSubscriptionChangeOnlyFromTheOpener(t *testing.T) {
 				require.Equal(t, tc.wantStatus, w.Code)
 				synctest.Wait()
 
-				manager.HandleMainData(1, &qbt.MainData{Rid: 1})
+				manager.HandleSyncUpdate(1, qbt.SyncUpdate{})
 				frames := stream.dataFrames(t, time.Second)
 				if tc.wantStatus == http.StatusNotFound {
 					require.NotEmpty(t, frames["main"], "the opener keeps its subscription")
@@ -269,9 +254,8 @@ func TestRemovedSubscriptionGetsNoFrameFromBuildInFlight(t *testing.T) {
 		}))
 		stream.dataFrames(t, time.Second)
 
-		// The tick of the details view is in its build when the view leaves.
 		release := provider.gateTorrentBuilds()
-		manager.HandleMainData(instanceID, &qbt.MainData{Rid: 1})
+		manager.HandleSyncUpdate(instanceID, qbt.SyncUpdate{})
 		synctest.Wait()
 		require.Equal(t, http.StatusNoContent, stream.change(t, map[string]any{
 			"connectionId": stream.connectionID,
@@ -291,8 +275,6 @@ func TestSubscriptionChangeBeforeSessionSubscribes(t *testing.T) {
 		manager := newIdleTestManager(t, provider)
 		instanceID := 1
 
-		// Hold the init build of the main view, so go-sse does not subscribe the
-		// session while the change runs. Later builds do not wait.
 		builds := provider.signalBuilds()
 		gate := make(chan struct{})
 		provider.mu.Lock()
@@ -325,4 +307,68 @@ func TestSubscriptionChangeBeforeSessionSubscribes(t *testing.T) {
 		frames := stream.dataFrames(t, time.Second)
 		require.Equal(t, []string{streamEventInit}, frames["details"])
 	})
+}
+
+func TestStreamFrameReadsTheCacheWithThePasskeyAccessOfItsSubscriber(t *testing.T) {
+	torrentsRead := &models.APIKey{ID: 8, Permissions: []models.Permission{{Area: models.AreaTorrents, Level: models.LevelRead}}}
+	torrentsWrite := &models.APIKey{ID: 9, Permissions: []models.Permission{{Area: models.AreaTorrents, Level: models.LevelWrite}}}
+
+	for _, tc := range []struct {
+		name     string
+		key      *models.APIKey
+		wantFull bool
+	}{
+		{"a browser session", nil, true},
+		{"a key with Torrents: read", torrentsRead, false},
+		{"a key with Torrents: write", torrentsWrite, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				provider := &fakeSyncProvider{torrentsResponse: cannedResponse()}
+				manager := newIdleTestManager(t, provider)
+				stream := openChangeStreamAs(t, manager, tc.key, streamPayload(1, "main"))
+				stream.waitForEvent(t, streamEventInit, time.Second)
+				synctest.Wait()
+				frameView := func() qbittorrent.TorrentListView {
+					provider.mu.Lock()
+					defer provider.mu.Unlock()
+					return provider.torrentsView
+				}
+				require.True(t, frameView().CacheOnly, "the init frame")
+				require.Equal(t, tc.wantFull, frameView().FullPasskeyAccess, "the init frame")
+				builds := provider.torrentsCallCount()
+
+				manager.HandleSyncUpdate(1, qbt.SyncUpdate{})
+				require.NotEmpty(t, stream.dataFrames(t, time.Second)["main"])
+				require.Greater(t, provider.torrentsCallCount(), builds)
+				require.True(t, frameView().CacheOnly, "the tick frame")
+				require.Equal(t, tc.wantFull, frameView().FullPasskeyAccess, "the tick frame")
+			})
+		})
+	}
+}
+
+func TestServeRejectsASummaryThatCannotBeRead(t *testing.T) {
+	manager := NewStreamManager(nil, &fakeSyncProvider{}, &fakeSyncProvider{}, fakeInstanceStore{})
+	t.Cleanup(func() { _ = manager.Shutdown(context.Background()) })
+
+	for _, tc := range []struct {
+		name  string
+		entry map[string]any
+		want  string
+	}{
+		{"the Unified view", map[string]any{"instanceIds": []int{1, 2}, "summary": true}, "summary needs a single instance"},
+		{"Copy groups", map[string]any{"instanceId": 1, "summary": true, "groupCopies": true}, "summary has no rows to group"},
+		{"both rules apply and the Copy groups text wins, as before", map[string]any{"instanceIds": []int{1, 2}, "summary": true, "groupCopies": true}, "summary has no rows to group"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/stream?streams="+streamsQuery(t, []map[string]any{tc.entry}), nil)
+
+			manager.Serve(recorder, request)
+
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Equal(t, tc.want+"\n", recorder.Body.String())
+		})
+	}
 }

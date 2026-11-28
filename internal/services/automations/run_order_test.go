@@ -23,8 +23,6 @@ const (
 	missingTargetInstanceID = 999
 )
 
-// writeActionKeys maps each write request path to its actionRunOrder key. Where go-qbittorrent
-// picks the endpoint by Web API version, every spelling is listed.
 var writeActionKeys = map[string]string{
 	"torrents/setUploadLimit":    "speedLimits",
 	"torrents/setDownloadLimit":  "speedLimits",
@@ -61,14 +59,13 @@ var activityActionKeys = map[string]string{
 	externalprograms.ActivityActionExternalProgram: "externalProgram",
 	models.ActivityActionExportedToInstance:        "exportToInstance",
 	models.ActivityActionDeletedCondition:          "delete",
+	models.ActivityActionTransferredToInstance:     "transferToInstance",
 }
 
-// collapse drops consecutive repeats, so several requests or rows from one step count once.
 func collapse(keys []string) []string {
 	return slices.Compact(slices.Clone(keys))
 }
 
-// everyActionTorrents holds a running torrent (it pauses), a stopped one (it resumes) and one to delete.
 func everyActionTorrents() string {
 	torrent := func(name, state string) string {
 		return `{"name":"` + name + `","state":"` + state + `","progress":1,"size":10,"ratio":1,"up_limit":0,"dl_limit":0,"ratio_limit":-2,"seeding_time_limit":-2,"auto_tmm":false,"tags":"","category":"","save_path":"/data","content_path":"/data/` + name + `"}`
@@ -82,9 +79,6 @@ func nameIs(name string) *models.RuleCondition {
 	return &models.RuleCondition{Field: models.FieldName, Operator: models.OperatorEqual, Value: name}
 }
 
-// everyActionRules gives one run every action. Delete sits in its own rule because validation keeps it
-// standalone. The export targets a missing instance and no external program service is set, so both
-// record their rows synchronously when dispatched.
 func everyActionRules() []*models.Automation {
 	upload := int64(100)
 	download := int64(200)
@@ -101,7 +95,7 @@ func everyActionRules() []*models.Automation {
 				AutoManagement:   &models.AutoManagementAction{Enabled: true},
 				Tags:             []*models.TagAction{{Enabled: true, Tags: []string{"ordered"}, Mode: models.TagModeAdd}},
 				Category:         &models.CategoryAction{Enabled: true, Category: "sorted"},
-				Move:             &models.MoveAction{Enabled: true, Path: "/moved"},
+				Move:             &models.MoveAction{Enabled: true, Path: "/moved", Condition: nameIs("running")},
 				ExternalProgram:  &models.ExternalProgramAction{Enabled: true, ProgramID: 1},
 				ExportToInstance: &models.ExportToInstanceAction{Enabled: true, TargetInstanceID: missingTargetInstanceID},
 			},
@@ -114,10 +108,15 @@ func everyActionRules() []*models.Automation {
 			ID: 3, Name: "delete", TrackerPattern: "*", Enabled: true, SortOrder: 2,
 			Conditions: &models.ActionConditions{Delete: &models.DeleteAction{Enabled: true, Mode: DeleteModeKeepFiles, Condition: nameIs("doomed")}},
 		},
+		{
+			ID: 4, Name: "transfer", TrackerPattern: "*", Enabled: true, SortOrder: 3,
+			Conditions: &models.ActionConditions{TransferToInstance: &models.TransferToInstanceAction{
+				Enabled: true, TargetInstanceID: missingTargetInstanceID, SavePath: "/archive", Condition: nameIs("stopped"),
+			}},
+		},
 	}
 }
 
-// activityKeysByID returns the run's activity rows in insertion order, as actionRunOrder keys.
 func activityKeysByID(t *testing.T, db *database.DB, instanceID int) []string {
 	t.Helper()
 	rows, err := db.QueryContext(t.Context(), `SELECT action FROM automation_activity WHERE instance_id = ? ORDER BY id`, instanceID)
@@ -136,14 +135,15 @@ func activityKeysByID(t *testing.T, db *database.DB, instanceID int) []string {
 	return keys
 }
 
-// A live run sends its actions in actionRunOrder: the synchronous steps by request arrival,
-// and the steps it dispatches to the background by the rows they record at dispatch.
 func TestApplyRules_SendsActionsInRunOrder(t *testing.T) {
 	stub := newStubQbt(t, everyActionTorrents())
 	svc, db, instanceIDs := newStubService(t, nil, stub)
+	runner := &transfers{}
+	svc.SetTransferRunner(runner)
 
 	_, err := svc.applyRulesForInstance(t.Context(), instanceIDs[0], true, everyActionRules(), false)
 	require.NoError(t, err)
+	require.Equal(t, []string{stoppedHash}, runner.hashes(), "only the torrent of the Transfer rule starts a Transfer")
 
 	writes := stub.recordedWrites()
 	requestKeys := make([]string, 0, len(writes))
@@ -153,21 +153,24 @@ func TestApplyRules_SendsActionsInRunOrder(t *testing.T) {
 		requestKeys = append(requestKeys, key)
 	}
 	synchronous := slices.DeleteFunc(slices.Clone(actionRunOrder), func(key string) bool {
-		return key == "externalProgram" || key == "exportToInstance"
+		return key == "externalProgram" || key == "exportToInstance" || key == "transferToInstance"
 	})
 	require.Equal(t, synchronous, collapse(requestKeys), "write requests out of run order")
 
 	require.Equal(t, actionRunOrder, collapse(activityKeysByID(t, db, instanceIDs[0])), "activity rows out of run order")
 }
 
-// A dry run reports its actions in actionRunOrder.
 func TestApplyRulesDryRun_ReportsActionsInRunOrder(t *testing.T) {
 	stub := newStubQbt(t, everyActionTorrents())
 	svc, _, instanceIDs := newStubService(t, nil, stub)
+	runner := &transfers{}
+	svc.SetTransferRunner(runner)
 
 	activities, err := svc.applyRulesForInstance(t.Context(), instanceIDs[0], true, everyActionRules(), true)
 	require.NoError(t, err)
 	require.Empty(t, stub.recordedWrites(), "a dry run sends no writes")
+	require.Len(t, runner.previews, 1, "only the torrent of the Transfer rule gets a preview")
+	require.Equal(t, stoppedHash, runner.previews[0].Hash)
 
 	keys := make([]string, 0, len(activities))
 	for _, activity := range activities {
@@ -178,7 +181,6 @@ func TestApplyRulesDryRun_ReportsActionsInRunOrder(t *testing.T) {
 	require.Equal(t, actionRunOrder, collapse(keys))
 }
 
-// A torrent a rule chooses for delete loses the actions earlier rules chose for it.
 func TestApplyRules_DeleteDropsTheTorrentsOwnActions(t *testing.T) {
 	stub := newStubQbt(t, everyActionTorrents())
 	svc, _, instanceIDs := newStubService(t, nil, stub)
@@ -213,11 +215,8 @@ func TestApplyRules_DeleteDropsTheTorrentsOwnActions(t *testing.T) {
 	require.False(t, tagged[doomedHash], "the deleted torrent must not be tagged")
 }
 
-// snapshotTorrent sits in category "old" before the run.
 const snapshotTorrent = `{"` + runningHash + `":{"name":"running","state":"stalledUP","progress":1,"size":10,"category":"old","tags":"","save_path":"/data","content_path":"/data/running"}}`
 
-// Every rule in a run sees the torrent as it was when the run started, even after an earlier
-// rule changed it.
 func TestApplyRulesDryRun_RulesSeeStartOfRunTorrent(t *testing.T) {
 	stub := newStubQbt(t, snapshotTorrent)
 	svc, _, instanceIDs := newStubService(t, nil, stub)
@@ -256,12 +255,12 @@ func TestApplyRulesDryRun_RulesSeeStartOfRunTorrent(t *testing.T) {
 	require.JSONEq(t, `{"/data/old":1}`, string(details[models.ActivityActionMoved]["paths"]), "the move path uses the old category")
 }
 
-// An export in the same run as a category change resolves its save path with the old category.
 func TestApplyRules_ExportSeesStartOfRunTorrent(t *testing.T) {
 	source := newStubQbt(t, snapshotTorrent)
 	target := newStubQbt(t, `{}`)
 	target.torrentsAfterAdd = `{"` + runningHash + `":{"name":"running","state":"stalledUP","progress":1,"size":10,"save_path":"/target/old"}}`
-	svc, _, instanceIDs := newStubService(t, nil, source, target)
+	svc, db, instanceIDs := newStubService(t, nil, source, target)
+	exportOnTransfers(t, svc, db)
 	rules := []*models.Automation{{
 		ID: 1, Name: "recategorise and export", TrackerPattern: "*", Enabled: true,
 		Conditions: &models.ActionConditions{

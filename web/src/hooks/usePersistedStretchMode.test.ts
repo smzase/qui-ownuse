@@ -4,8 +4,13 @@
  */
 
 import { act, cleanup, renderHook } from "@testing-library/react"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, beforeEach, describe, expect, it } from "vitest"
+
+import { setDisplayProfileSameColumns } from "@/lib/client-settings"
+import { DEFAULT_DISPLAY_PROFILE_ID } from "@/lib/display-profiles"
 import { usePersistedStretchMode } from "./usePersistedStretchMode"
+
+beforeEach(() => setDisplayProfileSameColumns(DEFAULT_DISPLAY_PROFILE_ID, false))
 
 afterEach(() => {
   cleanup()

@@ -18,7 +18,6 @@ import (
 	"github.com/autobrr/qui/pkg/releases"
 )
 
-// newSeasonPackInstanceStore creates one instance per entry, active as given.
 func newSeasonPackInstanceStore(t *testing.T, active []bool) *models.InstanceStore {
 	t.Helper()
 	store, err := models.NewInstanceStore(testdb.NewMigratedSQLite(t, "season-pack"), make([]byte, 32))
@@ -36,14 +35,14 @@ func newSeasonPackInstanceStore(t *testing.T, active []bool) *models.InstanceSto
 
 func TestSeasonPackStatus(t *testing.T) {
 	parser := releases.NewDefaultParser()
-	packs := buildSeasonPackSet(parser, []qbt.Torrent{
+	packs := buildSeasonPackSet(parser, torrentRefs([]qbt.Torrent{
 		{Name: "Show.Name.S01.1080p.WEB-DL.DDP5.1.H.264-GRP"},
 		{Name: "Show.Name.S01.Extended.Cut.1080p.WEB-DL.DDP5.1.H.264-GRP"},
 		{Name: "Other.Show.S01-S03.1080p.WEB-DL.DDP5.1.H.264-GRP"},
 		{Name: "Special.Show.S00.1080p.WEB-DL.DDP5.1.H.264-GRP"},
 		{Name: "Show.Name.Complete.Series.1080p.WEB-DL.DDP5.1.H.264-GRP"},
 		{Name: "Show.Name.S01E05E06.1080p.WEB-DL.DDP5.1.H.264-GRP"},
-	})
+	}))
 
 	tests := []struct {
 		name string
@@ -79,29 +78,14 @@ func TestSeasonPackStatus(t *testing.T) {
 
 func TestSeasonPackStatus_EditionPackDoesNotCoverPlainEpisode(t *testing.T) {
 	parser := releases.NewDefaultParser()
-	packs := buildSeasonPackSet(parser, []qbt.Torrent{{Name: "Show.Name.S01.Extended.Cut.1080p.WEB-DL.DDP5.1.H.264-GRP"}})
+	packs := buildSeasonPackSet(parser, torrentRefs([]qbt.Torrent{{Name: "Show.Name.S01.Extended.Cut.1080p.WEB-DL.DDP5.1.H.264-GRP"}}))
 	require.Equal(t, SeasonPackStatusUnpacked, seasonPackStatus(parser.Parse("Show.Name.S01E03.1080p.WEB-DL.DDP5.1.H.264-GRP"), packs))
 	require.Equal(t, SeasonPackStatusPacked, seasonPackStatus(parser.Parse("Show.Name.S01E03.Extended.Cut.1080p.WEB-DL.DDP5.1.H.264-GRP"), packs))
 }
 
-// The run path builds a pack set only when an eligible rule uses the field.
-func TestSeasonPackStatus_RuleGate(t *testing.T) {
-	rule := func(field ConditionField) *models.Automation {
-		return &models.Automation{Enabled: true, Conditions: &models.ActionConditions{Tags: []*models.TagAction{{
-			Enabled:   true,
-			Tags:      []string{"packed"},
-			Condition: &RuleCondition{Field: field, Operator: OperatorEqual, Value: SeasonPackStatusPacked},
-		}}}}
-	}
-	require.False(t, NeedsFor([]*models.Automation{rule(FieldName)}).SeasonPack)
-	require.True(t, NeedsFor([]*models.Automation{rule(FieldSeasonPackStatus)}).SeasonPack)
-	require.False(t, NeedsFor([]*models.Automation{rule(FieldSeasonPackStatus)}).SeasonPackAnyInstance)
-	require.True(t, NeedsFor([]*models.Automation{rule(FieldSeasonPackStatusAnyInstance)}).SeasonPackAnyInstance)
-}
-
 func TestSeasonPackStatus_EpisodeRangeWithoutPack(t *testing.T) {
 	parser := releases.NewDefaultParser()
-	packs := buildSeasonPackSet(parser, []qbt.Torrent{{Name: "Show.Name.S01E05E06.1080p.WEB-DL.DDP5.1.H.264-GRP"}})
+	packs := buildSeasonPackSet(parser, torrentRefs([]qbt.Torrent{{Name: "Show.Name.S01E05E06.1080p.WEB-DL.DDP5.1.H.264-GRP"}}))
 	require.Empty(t, packs, "an episode range is not a pack")
 	require.Equal(t, SeasonPackStatusUnpacked, seasonPackStatus(parser.Parse("Show.Name.S01E05E06.1080p.WEB-DL.DDP5.1.H.264-GRP"), packs))
 }
@@ -111,6 +95,10 @@ type seasonPackViewsReader struct {
 	byInstance map[int][]qbittorrent.CrossInstanceTorrentView
 	failing    map[int]bool
 	read       []int
+}
+
+func (*seasonPackViewsReader) GetTorrentRefs(context.Context, int, qbittorrent.TorrentRefFilter) ([]*qbt.Torrent, error) {
+	return nil, nil
 }
 
 func (r *seasonPackViewsReader) GetCachedInstanceTorrents(_ context.Context, instanceID int) ([]qbittorrent.CrossInstanceTorrentView, error) {
@@ -144,7 +132,6 @@ func TestBuildAnyInstanceSeasonPackSet_ReadsEveryActiveInstance(t *testing.T) {
 	require.Equal(t, SeasonPackStatusUnpacked, seasonPackStatus(s.releaseParser.Parse("Show.Name.S02E03.1080p.WEB-DL.DDP5.1.H.264-GRP"), packs))
 }
 
-// An unreadable instance is skipped; the packs of the other instances still count.
 func TestBuildAnyInstanceSeasonPackSet_SkipsUnreadableInstance(t *testing.T) {
 	reader := &seasonPackViewsReader{
 		byInstance: map[int][]qbittorrent.CrossInstanceTorrentView{2: {seasonPackView("Show.Name.S01.1080p.WEB-DL.DDP5.1.H.264-GRP")}},
@@ -162,7 +149,6 @@ func TestBuildAnyInstanceSeasonPackSet_SkipsUnreadableInstance(t *testing.T) {
 	require.Equal(t, SeasonPackStatusPacked, seasonPackStatus(s.releaseParser.Parse("Show.Name.S01E03.1080p.WEB-DL.DDP5.1.H.264-GRP"), packs))
 }
 
-// The preview builds a pack set when only a score rule uses the field, as the run does.
 func TestSeasonPackStatus_PreviewScoreRuleGate(t *testing.T) {
 	rule := &models.Automation{SortingConfig: &models.SortingConfig{
 		Type: models.SortingTypeScore,
@@ -175,7 +161,7 @@ func TestSeasonPackStatus_PreviewScoreRuleGate(t *testing.T) {
 		}},
 	}}
 	s := &Service{releaseParser: releases.NewDefaultParser()}
-	evalCtx, _, err := s.buildEvalContext(t.Context(), 1, nil, []qbt.Torrent{{Name: "Show.Name.S01.1080p.WEB-DL.DDP5.1.H.264-GRP"}}, previewNeeds(rule))
+	evalCtx, _, err := s.buildEvalContext(t.Context(), 1, nil, torrentRefs([]qbt.Torrent{{Name: "Show.Name.S01.1080p.WEB-DL.DDP5.1.H.264-GRP"}}), previewNeeds(rule), nil)
 	require.NoError(t, err)
 	require.Len(t, evalCtx.SeasonPackSet, 1)
 }

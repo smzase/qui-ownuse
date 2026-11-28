@@ -15,8 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// testInfo is a 3-piece multi-file torrent: file a spans pieces 0-1, file b
-// spans pieces 1-2 (piece length 16384, total 42000 bytes)
 func testInfo() metainfo.Info {
 	return metainfo.Info{
 		Name:        "Test.Torrent.2024.1080p.WEB-TEST",
@@ -202,7 +200,6 @@ func TestTransmissionPieces(t *testing.T) {
 func TestTransmissionPiecesMultiBlockPieces(t *testing.T) {
 	t.Parallel()
 
-	// 32 KiB pieces over a 48 KiB file: piece 0 = blocks 0-1, piece 1 = block 2
 	info := metainfo.Info{
 		Name:        "Test.Torrent.2024.1080p.WEB-TEST.mkv",
 		PieceLength: 32768,
@@ -215,7 +212,6 @@ func TestTransmissionPiecesMultiBlockPieces(t *testing.T) {
 	assert.True(t, complete)
 	assert.Equal(t, "\x01\x01", pieces)
 
-	// blocks 0 and 2 present, block 1 missing: piece 0 incomplete
 	resume = TransmissionResumeFile{Progress: TransmissionResumeFileProgress{Blocks: "\xa0"}}
 	pieces, complete = transmissionPieces(&resume, &info)
 	assert.False(t, complete)
@@ -231,7 +227,6 @@ func TestTransmissionFilePriorities(t *testing.T) {
 	}
 
 	assert.Equal(t, []int{0, 6}, transmissionFilePriorities(&resume, 2))
-	// mismatched lengths fall back to all-normal
 	assert.Equal(t, []int{1, 1, 1}, transmissionFilePriorities(&resume, 3))
 }
 
@@ -308,7 +303,6 @@ func TestRTorrentFilePriorities(t *testing.T) {
 	}
 
 	assert.Equal(t, []int{0, 1, 6}, rtorrentFilePriorities(entries, 3))
-	// length mismatch falls back to all-normal
 	assert.Equal(t, []int{1, 1}, rtorrentFilePriorities(entries, 2))
 	assert.Equal(t, []int{1}, rtorrentFilePriorities(nil, 1))
 }
@@ -430,7 +424,6 @@ func TestReadDelugeLabels(t *testing.T) {
 	labels := readDelugeLabels(stateDir)
 	assert.Equal(t, map[string]string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "tv"}, labels)
 
-	// absent file means no labels
 	assert.Nil(t, readDelugeLabels(t.TempDir()))
 }
 
@@ -487,7 +480,6 @@ func TestDelugeMigrateSkipsMismatchedInfoHash(t *testing.T) {
 
 	opts := Options{Source: "deluge", SourceDir: stateDir, QbitDir: qbitDir}
 
-	// valid length but belonging to different content: nothing is written
 	writeResume(bytes.Repeat([]byte{0xaa}, 20))
 	if err := NewDelugeImporter(opts).Migrate(); err != nil {
 		t.Fatal(err)
@@ -498,7 +490,6 @@ func TestDelugeMigrateSkipsMismatchedInfoHash(t *testing.T) {
 	}
 	assert.Empty(t, entries)
 
-	// control: the matching hash imports the torrent
 	writeResume(mi.HashInfoBytes().Bytes())
 	if err := NewDelugeImporter(opts).Migrate(); err != nil {
 		t.Fatal(err)
@@ -513,8 +504,6 @@ func TestDelugeMigrateSkipsMismatchedInfoHash(t *testing.T) {
 func TestArchiveDirExcludesOwnArchive(t *testing.T) {
 	t.Parallel()
 
-	// --source-dir . puts qbt_backup inside the walked tree; the archive must
-	// not be written into itself
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "torrents.fastresume"), []byte("data"), 0o600); err != nil {
 		t.Fatal(err)
@@ -561,8 +550,6 @@ func TestFirstNonZero(t *testing.T) {
 }
 
 func TestDecodeTransmissionResumeFileStructuredPeers(t *testing.T) {
-	// newer Transmission writes peers2 as structured entries instead of a
-	// compact byte string; the importer must not fail on either form
 	for name, peers := range map[string]any{
 		"compact": "\x7f\x00\x00\x01\x1a\xe1",
 		"dict":    map[string]any{"address": "127.0.0.1", "port": 6881},
@@ -691,8 +678,6 @@ func TestCopyFile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "d4:infod4:name4:testee", string(got))
 
-	// a read error mid-copy (src is a directory) must leave neither dst nor
-	// a temp file behind, or the next run would skip the torrent as imported
 	failDst := filepath.Join(dir, "fail.torrent")
 	require.Error(t, CopyFile(t.TempDir(), failDst))
 

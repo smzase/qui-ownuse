@@ -29,8 +29,6 @@ export function useAuth() {
       const authenticatedUser = currentUser ?? data.user
       saveSwitchUser(authenticatedUser, variables.password)
       queryClient.setQueryData(["auth", "user"], authenticatedUser)
-      // Refetch the theme catalog now that the session can unlock the full
-      // premium CSS: the pre-login fetch only carried the selected theme.
       queryClient.invalidateQueries({ queryKey: ["builtin-themes"] })
       navigateAfterAuth(navigate)
     },
@@ -66,8 +64,6 @@ export function useAuth() {
     mutationFn: (savedUser: SavedSwitchUser) =>
       api.addSwitchUser(savedUser.username, savedUser.password, true),
     onError: (error, savedUser) => {
-      // A changed password invalidates the local record. The switcher will
-      // prompt for the credentials again on the next selection.
       if (error instanceof APIError && error.status === 401) {
         removeSavedSwitchUser(savedUser.id)
       }
@@ -93,7 +89,6 @@ export function useAuth() {
 
   const setIsAuthenticated = (authenticated: boolean) => {
     if (authenticated) {
-      // Force refetch of user data
       queryClient.invalidateQueries({ queryKey: ["auth", "user"] })
     } else {
       queryClient.setQueryData(["auth", "user"], null)

@@ -24,12 +24,11 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/autobrr/qui/internal/qbittorrent/syncowner"
 	"github.com/autobrr/qui/internal/transmission"
+	"github.com/autobrr/qui/pkg/infohash"
 )
 
-// splitHostUserinfo strips userinfo credentials from a host URL, returning the
-// clean host plus the extracted username and password. Hosts without userinfo
-// (the normal case) are returned unchanged.
 func splitHostUserinfo(host string) (cleanHost, user, pass string) {
 	u, err := url.Parse(host)
 	if err != nil || u.User == nil {
@@ -41,10 +40,6 @@ func splitHostUserinfo(host string) (cleanHost, user, pass string) {
 	return u.String(), user, pass
 }
 
-// errInvalidWebAPIVersion marks a session whose webapiVersion endpoint answered
-// with something other than a qBittorrent version (e.g. a reverse-proxy login
-// page whose cookies were accepted during login), as opposed to a transient
-// fetch failure against a real qBittorrent.
 var errInvalidWebAPIVersion = errors.New("invalid qBittorrent WebAPI version")
 
 const peerSyncIdleTimeout = 5 * time.Minute
@@ -57,16 +52,14 @@ type peerSyncEntry struct {
 
 type Client struct {
 	*qbt.Client
-	instanceID int
-	// version is nil while the Web API version is unknown.
-	version         *semver.Version
-	lastHealthCheck time.Time
-	isHealthy       bool
-	syncManager     *qbt.SyncManager
-	peerSyncManager map[string]*peerSyncEntry
-	// optimisticUpdates stores temporary optimistic state changes for this instance
+	instanceID           int
+	version              *semver.Version
+	lastHealthCheck      time.Time
+	isHealthy            bool
+	syncManager          *syncowner.Owner
+	peerSyncManager      map[infohash.Hash]*peerSyncEntry
 	optimisticUpdates    *ttlcache.Cache[string, *OptimisticTorrentUpdate]
-	trackerExclusions    map[string]map[string]struct{} // Domains to hide hashes from until fresh sync arrives
+	trackerExclusions    map[string]map[string]struct{}
 	lastServerState      *qbt.ServerState
 	appInfoCache         *AppInfo
 	appInfoFetchedAt     time.Time
@@ -81,13 +74,10 @@ type Client struct {
 	preferencesMu        sync.RWMutex
 	syncEventSink        SyncEventSink
 
-	// countsGen versions every client-owned input of the sidebar counts: it
-	// moves on each sync that changes more than the server state and on
-	// tracker-exclusion changes, so the
-	// countsCache entry stays valid exactly while the generations it recorded
-	// hold.
 	countsGen   atomic.Uint64
 	countsCache atomic.Pointer[cachedInstanceCounts]
+
+	fullList atomic.Pointer[qbt.SyncSnapshot]
 
 	completionMu      sync.Mutex
 	completionState   map[string]bool
@@ -101,10 +91,6 @@ type Client struct {
 	completionQueue   handlerQueue
 	addedQueue        handlerQueue
 
-	// activeTaskCount caches the number of running/queued torrent-creation tasks.
-	// It is refreshed at most once per activeTaskCountTTL with single-flight, so the
-	// per-tick SSE fan-out reuses one result instead of issuing an uncached HTTP
-	// request per stream group.
 	activeTaskCount      int
 	activeTaskCountAt    time.Time
 	activeTaskRefreshing bool
@@ -122,15 +108,13 @@ func (c *Client) TransmissionBridge() *transmission.Bridge {
 	return c.transmissionBridge
 }
 
-// NewClientWithTimeout builds a pooled client. loginTimeout bounds only the
-// initial login and capability fetch; transportTimeout becomes the HTTP client
-// timeout for every request the client ever makes. Keeping them separate stops
-// a short creation budget (e.g. the 3s login warm) from being baked into the
-// transport for the life of the client.
 func NewClientWithTimeout(instanceID int, instanceHost, username, password, apiKey string, basicUsername, basicPassword *string, tlsSkipVerify bool, loginTimeout, transportTimeout time.Duration) (*Client, error) {
-	// Strip credentials embedded in the host URL (user:pass@host) so they never
-	// reach go-qbt request URLs, whose error strings get logged verbatim all
-	// over qui. They move to basic auth, which is what URL userinfo means.
+	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout)
+	defer cancel()
+	return newClient(ctx, instanceID, instanceHost, username, password, apiKey, basicUsername, basicPassword, tlsSkipVerify, transportTimeout)
+}
+
+func newClient(ctx context.Context, instanceID int, instanceHost, username, password, apiKey string, basicUsername, basicPassword *string, tlsSkipVerify bool, transportTimeout time.Duration) (*Client, error) {
 	instanceHost, hostUser, hostPass := splitHostUserinfo(instanceHost)
 
 	cfg := qbt.Config{
@@ -153,9 +137,6 @@ func NewClientWithTimeout(instanceID int, instanceHost, username, password, apiK
 	}
 
 	qbtClient := qbt.NewClient(cfg)
-
-	ctx, cancel := context.WithTimeout(context.Background(), loginTimeout)
-	defer cancel()
 
 	if err := qbtClient.LoginCtx(ctx); err != nil {
 		return nil, fmt.Errorf("failed to connect to qBittorrent instance: %w", err)
@@ -215,9 +196,9 @@ func initClient(ctx context.Context, qbtClient *qbt.Client, bridge *transmission
 		lastHealthCheck:    time.Now(),
 		isHealthy:          true,
 		optimisticUpdates: ttlcache.New[string, *OptimisticTorrentUpdate](
-			ttlcache.SetDefaultTTL(30 * time.Second)), // Updates expire after 30 seconds
+			ttlcache.SetDefaultTTL(30 * time.Second)),
 		trackerExclusions: make(map[string]map[string]struct{}),
-		peerSyncManager:   make(map[string]*peerSyncEntry),
+		peerSyncManager:   make(map[infohash.Hash]*peerSyncEntry),
 		completionState:   make(map[string]bool),
 		addedState:        make(map[string]struct{}),
 	}
@@ -227,9 +208,6 @@ func initClient(ctx context.Context, qbtClient *qbt.Client, bridge *transmission
 			client.updateHealthStatus(false)
 			return nil, fmt.Errorf("failed to verify qBittorrent session: %w", err)
 		}
-		// A transient fetch failure (e.g. timeout against a saturated-but-alive
-		// WebUI) must not block client creation; capabilities refresh on the next
-		// health check. Only a positively invalid session is terminal.
 		log.Warn().
 			Err(err).
 			Int("instanceID", instanceID).
@@ -243,14 +221,13 @@ func initClient(ctx context.Context, qbtClient *qbt.Client, bridge *transmission
 	syncOpts := qbt.DefaultSyncOptions()
 	syncOpts.DynamicSync = true
 
-	// Set up health check callbacks
-	syncOpts.OnUpdate = client.handleSyncUpdate
+	syncOpts.OnSyncUpdate = client.handleSyncUpdate
 
 	syncOpts.OnError = client.handleSyncManagerError
 	syncOpts.BeforeFullUpdate = client.refreshCapabilitiesBeforeFullUpdate
+	syncOpts.OnTorrentsLeftOut = client.handleTorrentsLeftOut
 
-	client.syncManager = qbtClient.NewSyncManager(syncOpts)
-	// The tracker manager did not exist during the capability refresh above.
+	client.syncManager = syncowner.New(qbtClient, syncOpts)
 	client.syncManager.Trackers().SetUseIncludeTrackers(client.Supports(CapTrackerHealth))
 
 	log.Debug().
@@ -272,12 +249,8 @@ func (c *Client) GetLastHealthCheck() time.Time {
 	return c.lastHealthCheck
 }
 
-// GetLastSyncUpdate returns the time the cached data last actually updated, i.e.
-// the last SUCCESSFUL sync. It deliberately does not use LastSyncTime, which
-// advances on failed sync attempts too and would mask a stalled instance from
-// readiness/staleness checks.
 func (c *Client) GetLastSyncUpdate() time.Time {
-	syncManager := c.GetSyncManager()
+	syncManager := c.SyncOwner()
 	if syncManager == nil {
 		return time.Time{}
 	}
@@ -298,24 +271,21 @@ func (c *Client) IsHealthy() bool {
 	return c.isHealthy
 }
 
-func (c *Client) handleSyncUpdate(data *qbt.MainData) {
-	c.prunePeerSyncManagers(data)
-	if !ServerStateOnly(data.Changes) {
+func (c *Client) handleSyncUpdate(update qbt.SyncUpdate) {
+	if len(update.Changes.TorrentsLeftOut) == 0 {
+		c.fullList.Store(update.Snapshot)
+	}
+	c.prunePeerSyncManagers(update.Snapshot)
+	if !ServerStateOnly(update.Changes) {
 		c.countsGen.Add(1)
 	}
 	c.updateHealthStatus(true)
-	c.updateServerState(data)
-	c.handleCompletionUpdates(data)
-	c.handleAddedUpdates(data)
-	log.Trace().Int("instanceID", c.instanceID).Int("torrentCount", len(data.Torrents)).Msg("Sync manager update received, marking client as healthy")
-
-	c.dispatchMainData(data)
+	c.updateServerState(update.ServerState)
+	c.handleCompletionUpdates(update)
+	c.handleAddedUpdates(update)
+	c.dispatchSyncUpdate(update)
 }
 
-// handleSyncManagerError records qBittorrent sync failures while ignoring explicit caller cancellation.
-// Deadline expiry keeps the client healthy: it is treated as slow by design (see IsDeadlineExpired),
-// and flipping it unhealthy sends every caller into the probe/backoff path (502 storms).
-// The error is still dispatched so the SSE loop backs off and escalates to the full sync budget.
 func (c *Client) handleSyncManagerError(err error) {
 	if err == nil {
 		return
@@ -346,9 +316,13 @@ func (c *Client) handleSyncManagerError(err error) {
 	c.dispatchSyncError(err)
 }
 
-// isContextStopped recognizes explicit context cancellation even after retry wrappers flatten the sentinel.
-// It deliberately excludes deadline expiry, which means the qBittorrent request
-// timed out rather than the caller intentionally stopped the sync attempt.
+func (c *Client) handleTorrentsLeftOut(hashes []string) {
+	log.Warn().
+		Int("instanceID", c.instanceID).
+		Int("torrents", len(hashes)).
+		Msg("qBittorrent sent new torrents with missing fields, waiting for the next full sync update")
+}
+
 func isContextStopped(err error) bool {
 	if err == nil {
 		return false
@@ -361,14 +335,6 @@ func isContextStopped(err error) bool {
 	return strings.Contains(msg, "context canceled")
 }
 
-// IsDeadlineExpired recognizes request timeouts even after wrappers flatten the sentinel.
-// A deadline is ambiguous: usually a saturated instance working through its
-// queue, but it can also be a dial that never completed (a blackholed host).
-// A caller deadline firing before the 30s dial timeout yields the same
-// "context deadline exceeded" text either way. We deliberately classify both
-// as slow: stale data with a staleness badge beats backoff and 502s.
-// Hard failures (refused, DNS, EOF, a bare "dial tcp: i/o timeout") are
-// unambiguous evidence of a dead instance and stay unmatched here.
 func IsDeadlineExpired(err error) bool {
 	if err == nil {
 		return false
@@ -393,17 +359,12 @@ func IsDeadlineExpired(err error) bool {
 		strings.Contains(msg, "client.timeout exceeded")
 }
 
-// SetSyncEventSink registers the sink that should receive sync notifications.
 func (c *Client) SetSyncEventSink(sink SyncEventSink) {
 	c.mu.Lock()
 	c.syncEventSink = sink
 	c.mu.Unlock()
 }
 
-// truncateWebAPIVersion bounds error text when a proxy answers the webapiVersion
-// endpoint with a full HTML page instead of a version string; the raw body would
-// otherwise flood logs, SSE error payloads, and stored instance errors on every
-// retry.
 func truncateWebAPIVersion(s string) string {
 	const maxLen = 64
 	s = strings.Join(strings.Fields(s), " ")
@@ -413,11 +374,6 @@ func truncateWebAPIVersion(s string) string {
 	return strings.ToValidUTF8(s[:maxLen], "") + "..."
 }
 
-// RefreshCapabilities reads the Web API version again. A failed read, or an
-// answer that is not a version, leaves the version unknown, and Supports
-// answers no until a read succeeds. A timed-out or cancelled read keeps the
-// last version: a saturated WebUI is slow, not changed, and a caller that
-// stops says nothing about the instance.
 func (c *Client) RefreshCapabilities(ctx context.Context) error {
 	version, err := c.fetchWebAPIVersion(ctx)
 	if IsDeadlineExpired(err) || isContextStopped(err) {
@@ -436,7 +392,6 @@ func (c *Client) RefreshCapabilities(ctx context.Context) error {
 	return err
 }
 
-// setVersion stores version, nil while unknown, and returns the previous one.
 func (c *Client) setVersion(version *semver.Version) *semver.Version {
 	c.mu.Lock()
 	previous := c.version
@@ -466,19 +421,11 @@ func (c *Client) fetchWebAPIVersion(ctx context.Context) (*semver.Version, error
 	return version, nil
 }
 
-// refreshCapabilitiesBeforeFullUpdate reads the Web API version before a full
-// sync update reaches any consumer. qBittorrent sends one after each restart,
-// so an upgrade or a downgrade takes effect before the new list does. A failed
-// read leaves the version unknown and does not fail the sync, which succeeded:
-// OnError would mark the instance down and send the stream an error.
 func (c *Client) refreshCapabilitiesBeforeFullUpdate(ctx context.Context, _ *qbt.MainData) error {
 	err := c.RefreshCapabilities(ctx)
-	// A stopped sync, as at shutdown, is no failure of the instance.
 	if err == nil || isContextStopped(err) {
 		return nil
 	}
-	// RefreshCapabilities keeps the version on a timeout, for a health check.
-	// A full update can come from a restarted qBittorrent with another version.
 	if IsDeadlineExpired(err) {
 		c.setVersion(nil)
 	}
@@ -486,8 +433,6 @@ func (c *Client) refreshCapabilitiesBeforeFullUpdate(ctx context.Context, _ *qbt
 	return nil
 }
 
-// EnsureCapabilities reads the Web API version only when it is unknown. A
-// healthy client can still have an unknown version.
 func (c *Client) EnsureCapabilities(ctx context.Context) error {
 	if c.GetWebAPIVersion() != "" {
 		return nil
@@ -495,9 +440,6 @@ func (c *Client) EnsureCapabilities(ctx context.Context) error {
 	return c.RefreshCapabilities(ctx)
 }
 
-// Supports reports whether the instance provides the capability. Transmission's
-// bridge exposes a synthetic Web API version, so its translated surface is
-// independent of qBittorrent's version gates.
 func (c *Client) Supports(capability Capability) bool {
 	if c.transmissionBridge != nil {
 		switch capability {
@@ -513,17 +455,16 @@ func (c *Client) Supports(capability Capability) bool {
 	return versionSupports(c.version, capability)
 }
 
-func (c *Client) updateServerState(data *qbt.MainData) {
+func (c *Client) updateServerState(state qbt.ServerState) {
 	c.serverStateMu.Lock()
 	defer c.serverStateMu.Unlock()
 
-	if data == nil || data.ServerState == (qbt.ServerState{}) {
+	if state == (qbt.ServerState{}) {
 		c.lastServerState = nil
 		return
 	}
 
-	stateCopy := data.ServerState
-	c.lastServerState = &stateCopy
+	c.lastServerState = &state
 }
 
 func (c *Client) clearServerState() {
@@ -545,37 +486,36 @@ func (c *Client) GetCachedServerState() *qbt.ServerState {
 	return &stateCopy
 }
 
-// hasAnyTorrent reports whether at least one of hashes is in the cache. It stops
-// at the first hit and copies no torrents.
-func (c *Client) hasAnyTorrent(hashes []string) bool {
-	syncManager := c.GetSyncManager()
+func (c *Client) hasAnyTorrent(hashes []infohash.Hash) bool {
+	syncManager := c.SyncOwner()
 	if syncManager == nil {
 		return false
 	}
-	return slices.ContainsFunc(hashes, func(hash string) bool {
-		_, ok := syncManager.GetTorrent(hash)
-		return ok
-	})
+	return slices.ContainsFunc(snapshotIndex(syncManager.Snapshot()).Torrents(hashes), func(t *qbt.Torrent) bool { return t != nil })
 }
 
-// getTorrentsByHashes returns multiple torrents by their hashes (O(n) where n is number of requested hashes)
-func (c *Client) getTorrentsByHashes(hashes []string) []qbt.Torrent {
-	syncManager := c.GetSyncManager()
+func (c *Client) getTorrentsByHashes(hashes []infohash.Hash) []*qbt.Torrent {
+	syncManager := c.SyncOwner()
 	if syncManager == nil {
 		return nil
 	}
+	return foundTorrents(snapshotIndex(syncManager.Snapshot()).Torrents(hashes))
+}
 
-	return syncManager.GetTorrents(qbt.TorrentFilterOptions{Hashes: hashes})
+func (c *Client) getTorrentsByHashesUnchecked(hashes []infohash.Hash) []*qbt.Torrent {
+	syncManager := c.SyncOwner()
+	if syncManager == nil {
+		return nil
+	}
+	return foundTorrents(snapshotIndex(syncManager.SnapshotUnchecked()).Torrents(hashes))
 }
 
 func (c *Client) HealthCheck(ctx context.Context) error {
-	// While the version is unknown, keep probing: sync updates stamp health.
 	if c.GetWebAPIVersion() != "" && c.IsHealthy() && time.Since(c.GetLastHealthCheck()) < minHealthCheckInterval {
 		return nil
 	}
 
 	if err := c.RefreshCapabilities(ctx); err != nil {
-		// Slow, not down: a timed-out probe keeps the current health state.
 		if !IsDeadlineExpired(err) {
 			c.updateHealthStatus(false)
 		}
@@ -586,8 +526,6 @@ func (c *Client) HealthCheck(ctx context.Context) error {
 	return nil
 }
 
-// GetWebAPIVersion returns the Web API version as qBittorrent reported it, or
-// "" while it is unknown. Ask Supports for a capability.
 func (c *Client) GetWebAPIVersion() string {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -597,41 +535,46 @@ func (c *Client) GetWebAPIVersion() string {
 	return c.version.Original()
 }
 
-func (c *Client) GetSyncManager() *qbt.SyncManager {
+func (c *Client) SyncOwner() *syncowner.Owner {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.syncManager
 }
 
 func (c *Client) trackerManager() *qbt.TrackerManager {
-	syncManager := c.GetSyncManager()
+	syncManager := c.SyncOwner()
 	if syncManager == nil {
 		return nil
 	}
 	return syncManager.Trackers()
 }
 
-func (c *Client) hydrateTorrentsWithTrackers(ctx context.Context, torrents []qbt.Torrent) ([]qbt.Torrent, map[string][]qbt.TorrentTracker, []string, error) {
+func (c *Client) trackerDetails(ctx context.Context, torrents []qbt.Torrent) (TrackerLookup, error) {
 	tm := c.trackerManager()
 	if tm == nil {
-		return torrents, nil, nil, errors.New("tracker manager unavailable")
+		return nil, errors.New("tracker manager unavailable")
 	}
 
-	enriched, trackerData := tm.HydrateTorrents(ctx, torrents)
-	return enriched, trackerData, nil, nil
+	_, lookup := tm.HydrateTorrents(ctx, torrents)
+	return lookup, nil
 }
 
-// refreshTrackers fetches tracker data for every torrent in one request, bypassing
-// the tracker cache. A torrent that the fetch does not return keeps no tracker data:
-// cached MainData can still hold a torrent that qBittorrent already deleted, and
-// that torrent must not block every pass.
-func (c *Client) refreshTrackers(ctx context.Context, torrents []qbt.Torrent) ([]qbt.Torrent, error) {
+func (c *Client) refreshTrackers(ctx context.Context, torrents []*qbt.Torrent) (TrackerLookup, error) {
 	tm := c.trackerManager()
 	if tm == nil {
-		return torrents, errors.New("tracker manager unavailable")
+		return nil, errors.New("tracker manager unavailable")
 	}
-	torrents, _, err := tm.Refresh(ctx, torrents)
-	return torrents, err
+	_, lookup, err := tm.Refresh(ctx, trackerManagerInput(torrents))
+	return lookup, err
+}
+
+func trackerManagerInput(torrents []*qbt.Torrent) []qbt.Torrent {
+	input := make([]qbt.Torrent, len(torrents))
+	for i, torrent := range torrents {
+		input[i].Hash = torrent.Hash
+		input[i].Trackers = torrent.Trackers
+	}
+	return input
 }
 
 func (c *Client) invalidateTrackerCache(hashes ...string) {
@@ -646,13 +589,9 @@ func (c *Client) getSyncEventSink() SyncEventSink {
 	return c.syncEventSink
 }
 
-func (c *Client) dispatchMainData(data *qbt.MainData) {
-	if data == nil {
-		return
-	}
-
+func (c *Client) dispatchSyncUpdate(update qbt.SyncUpdate) {
 	if sink := c.getSyncEventSink(); sink != nil {
-		sink.HandleMainData(c.instanceID, data)
+		sink.HandleSyncUpdate(c.instanceID, update)
 	}
 }
 
@@ -666,9 +605,6 @@ func (c *Client) dispatchSyncError(err error) {
 	}
 }
 
-// SetTorrentCompletionHandler registers the callbacks to be invoked when torrents
-// finish downloading. notify runs in the sync callback and must not block.
-// handler runs on the completion queue.
 func (c *Client) SetTorrentCompletionHandler(notify, handler TorrentCompletionHandler) {
 	c.completionMu.Lock()
 	c.completionNotify = notify
@@ -679,7 +615,6 @@ func (c *Client) SetTorrentCompletionHandler(notify, handler TorrentCompletionHa
 	c.completionMu.Unlock()
 }
 
-// SetTorrentAddedHandler registers a callback to be invoked when torrents are first seen as new.
 func (c *Client) SetTorrentAddedHandler(handler TorrentAddedHandler) {
 	c.addedMu.Lock()
 	c.addedHandler = handler
@@ -698,21 +633,13 @@ func (c *Client) StartSyncManager(ctx context.Context) error {
 		return errors.New("sync manager not initialized")
 	}
 
-	return syncManager.Start(ctx)
+	return syncManager.Sync(ctx)
 }
 
 const torrentAddedGraceWindow = 60 * time.Second
 
-// handlerQueueWorkers caps the goroutines each handlerQueue runs, so a burst
-// of 10k events opens at most this many SQLite readers at once.
-// ponytail: fixed cap, so a completion delay runs for 16 torrents at a time;
-// count the delay from detection if bursts with a delay get slow.
 const handlerQueueWorkers = 16
 
-// handlerQueue runs queued handler calls in order on at most
-// handlerQueueWorkers goroutines. A worker exits when the queue is empty.
-// push runs in the sync callback and returns at once; a semaphore would park
-// one goroutine per waiting event.
 type handlerQueue struct {
 	mu      sync.Mutex
 	pending []func()
@@ -745,11 +672,7 @@ func (q *handlerQueue) run() {
 	}
 }
 
-func (c *Client) handleCompletionUpdates(data *qbt.MainData) {
-	if data == nil {
-		return
-	}
-
+func (c *Client) handleCompletionUpdates(update qbt.SyncUpdate) {
 	c.completionMu.Lock()
 	if c.completionState == nil {
 		c.completionState = make(map[string]bool)
@@ -758,25 +681,20 @@ func (c *Client) handleCompletionUpdates(data *qbt.MainData) {
 	notify := c.completionNotify
 	handler := c.completionHandler
 
-	pruneRemovedTorrents(c.completionState, data.Torrents)
+	for _, hash := range update.Changes.TorrentsRemoved {
+		delete(c.completionState, hash)
+	}
 
 	if !c.completionInit {
-		if len(data.Torrents) == 0 {
+		if update.Snapshot.Len() == 0 {
 			c.completionMu.Unlock()
 			return
 		}
-		for hash, torrent := range data.Torrents {
-			// Mirror the steady-state trust model: while checking/moving or
-			// stopped, byte counts can be verification fractions, so a
-			// completed torrent observed there must baseline on the stamp
-			// alone or the end of a recheck looks like a fresh completion.
-			// In active states the bytes are trustworthy; a torrent
-			// re-downloading after a failed recheck keeps its stamp but must
-			// not baseline as complete, or its real completion never fires.
+		for _, torrent := range update.Snapshot.Torrents() {
 			if isCheckingState(torrent.State) || isStoppedOrErrorState(torrent.State) {
-				c.completionState[hash] = hasCompletionStamp(&torrent)
+				c.completionState[torrent.Hash] = hasCompletionStamp(torrent)
 			} else {
-				c.completionState[hash] = isTorrentComplete(&torrent)
+				c.completionState[torrent.Hash] = isTorrentComplete(torrent)
 			}
 		}
 		c.completionInit = true
@@ -785,32 +703,27 @@ func (c *Client) handleCompletionUpdates(data *qbt.MainData) {
 	}
 
 	ready := make([]qbt.Torrent, 0)
-	for hash, torrent := range data.Torrents {
-		if isCheckingState(torrent.State) {
-			// Progress is verification progress while checking/moving; keep
-			// the last known state instead of misreading it.
+	for _, torrent := range snapshotIndex(update.Snapshot).Torrents(infohash.ParseAll(update.Changes.Torrents)) {
+		if torrent == nil {
 			continue
 		}
-		isComplete := isTorrentComplete(&torrent)
+		hash := torrent.Hash
+		if isCheckingState(torrent.State) {
+			continue
+		}
+		isComplete := isTorrentComplete(torrent)
 		if !isComplete && isStoppedOrErrorState(torrent.State) {
-			// One-way door for stopped/error states: qbit can serialize a
-			// stale verification fraction as progress there, so completeness
-			// may mark a torrent handled but never un-mark one.
 			continue
 		}
 		alreadyHandled := c.completionState[hash]
-		// Track current completeness rather than latching: if qbit knocks a
-		// completed torrent back to downloading (failed recheck-on-completion),
-		// this re-arms so the eventual real completion fires again.
 		c.completionState[hash] = isComplete
 
 		if !alreadyHandled && isComplete {
-			ready = append(ready, torrent)
+			ready = append(ready, *torrent)
 		}
 	}
 	c.completionMu.Unlock()
 
-	// Notify outside the queue: a handler can wait minutes for its search lane.
 	if notify != nil {
 		for _, torrent := range ready {
 			notify(context.Background(), c.instanceID, torrent)
@@ -827,20 +740,7 @@ func (c *Client) handleCompletionUpdates(data *qbt.MainData) {
 	c.completionQueue.push(calls...)
 }
 
-// pruneRemovedTorrents drops hashes missing from the merged torrent map.
-// go-qbittorrent never forwards TorrentsRemoved to OnUpdate.
-func pruneRemovedTorrents[V any](state map[string]V, torrents map[string]qbt.Torrent) {
-	maps.DeleteFunc(state, func(hash string, _ V) bool {
-		_, exists := torrents[hash]
-		return !exists
-	})
-}
-
-func (c *Client) handleAddedUpdates(data *qbt.MainData) {
-	if data == nil {
-		return
-	}
-
+func (c *Client) handleAddedUpdates(update qbt.SyncUpdate) {
 	c.addedMu.Lock()
 	if c.addedState == nil {
 		c.addedState = make(map[string]struct{})
@@ -848,27 +748,32 @@ func (c *Client) handleAddedUpdates(data *qbt.MainData) {
 
 	handler := c.addedHandler
 
-	pruneRemovedTorrents(c.addedState, data.Torrents)
+	for _, hash := range update.Changes.TorrentsRemoved {
+		delete(c.addedState, hash)
+	}
 
 	if !c.addedInit {
-		if len(data.Torrents) == 0 {
+		if update.Snapshot.Len() == 0 {
 			c.addedMu.Unlock()
 			return
 		}
-		for hash := range data.Torrents {
-			c.addedState[hash] = struct{}{}
+		for _, torrent := range update.Snapshot.Torrents() {
+			c.addedState[torrent.Hash] = struct{}{}
 		}
 		c.addedInit = true
 		c.addedMu.Unlock()
 		return
 	}
 
-	ready := make([]qbt.Torrent, 0)
-	for hash, torrent := range data.Torrents {
-		if _, ok := c.addedState[hash]; ok {
+	ready := make([]*qbt.Torrent, 0)
+	for _, torrent := range snapshotIndex(update.Snapshot).Torrents(infohash.ParseAll(update.Changes.Torrents)) {
+		if torrent == nil {
 			continue
 		}
-		c.addedState[hash] = struct{}{}
+		if _, ok := c.addedState[torrent.Hash]; ok {
+			continue
+		}
+		c.addedState[torrent.Hash] = struct{}{}
 		ready = append(ready, torrent)
 	}
 	c.addedMu.Unlock()
@@ -878,7 +783,7 @@ func (c *Client) handleAddedUpdates(data *qbt.MainData) {
 	}
 
 	now := time.Now()
-	ready = slices.DeleteFunc(ready, func(torrent qbt.Torrent) bool {
+	ready = slices.DeleteFunc(ready, func(torrent *qbt.Torrent) bool {
 		return torrent.AddedOn > 0 && now.Sub(time.Unix(torrent.AddedOn, 0)) > torrentAddedGraceWindow
 	})
 	if len(ready) == 0 {
@@ -887,12 +792,6 @@ func (c *Client) handleAddedUpdates(data *qbt.MainData) {
 	c.addedQueue.push(func() { handler(context.Background(), c.instanceID, ready) })
 }
 
-// NormalizeCompletionTimestamp returns ts when it holds a real completion
-// timestamp (completion_on / seen_complete) and 0 when it holds a
-// never-completed sentinel. The sentinel differs per qbit version: 5.x emits
-// -1, 4.2-4.6 emit minus the host's 1970 UTC offset, which is POSITIVE west
-// of UTC (+28800 on US Pacific, worst real case +43200), and 4.1 emits
-// uint32(-1). Real timestamps all sit far above a day.
 func NormalizeCompletionTimestamp(ts int64) int64 {
 	if ts > 86400 && ts != math.MaxUint32 {
 		return ts
@@ -909,19 +808,9 @@ func isTorrentComplete(t *qbt.Torrent) bool {
 		return false
 	}
 
-	// completion_on survives a failed post-completion recheck (libtorrent
-	// clears completed_time only on priority-change knock-backs, never on the
-	// recheck path, and finished() re-stamps only a zeroed stamp), so the
-	// stamp alone can't mean "data is complete"; require zero bytes left.
-	// amount_left, unlike progress, ignores verification fractions and the
-	// progress==0 short-circuit when all files are deselected. <= because
-	// qbit can transiently serialize a negative amount_left on wanted-size
-	// overshoot.
 	return hasCompletionStamp(t) && t.AmountLeft <= 0
 }
 
-// isCheckingState reports states where progress is verification progress
-// rather than download progress, so completion detection must not read it.
 func isCheckingState(state qbt.TorrentState) bool {
 	return state == qbt.TorrentStateCheckingDl ||
 		state == qbt.TorrentStateCheckingUp ||
@@ -929,11 +818,6 @@ func isCheckingState(state qbt.TorrentState) bool {
 		state == qbt.TorrentStateMoving
 }
 
-// isStoppedOrErrorState reports inactive states where progress can still be
-// a leftover verification fraction (qbit gates the checking short-circuit on
-// the raw libtorrent state, which leaks under these state strings, e.g. a
-// force-recheck on a stopped torrent). Completion detection may accept
-// positive evidence here but must ignore negative evidence.
 func isStoppedOrErrorState(state qbt.TorrentState) bool {
 	return state == qbt.TorrentStatePausedDl ||
 		state == qbt.TorrentStatePausedUp ||
@@ -943,25 +827,12 @@ func isStoppedOrErrorState(state qbt.TorrentState) bool {
 		state == qbt.TorrentStateError
 }
 
-// peerSyncFetchTimeout bounds a peer fetch that outlives the reader which started it.
 const peerSyncFetchTimeout = 30 * time.Second
 
-// SyncPeers fetches peer updates for a torrent, merges them and returns the merged
-// list. Readers of the same hash share one fetch, so the rid a request carries is
-// always the rid the previous merge produced: an older snapshot can no longer land
-// on top of a newer one and restore a peer the server already removed.
-// Callers must not mutate the returned response, it is shared by every reader that
-// joined the same fetch.
-func (c *Client) SyncPeers(ctx context.Context, hash string) (*qbt.TorrentPeersResponse, error) {
-	// The manager is keyed on the lowered hash, so the fetch must be too:
-	// otherwise two spellings of one hash share a manager but not a fetch.
-	hash = strings.ToLower(hash)
+func (c *Client) SyncPeers(ctx context.Context, hash infohash.Hash) (*qbt.TorrentPeersResponse, error) {
 	peerSync := c.GetOrCreatePeerSyncManager(hash)
 
-	// Joiners share the leader's result, so the fetch must not die with the
-	// leader's context; peerSyncFetchTimeout still bounds it. DoChan lets a
-	// caller whose own request went away leave without waiting for the fetch.
-	ch := c.peerSyncGroup.DoChan(hash, func() (any, error) {
+	ch := c.peerSyncGroup.DoChan(hash.String(), func() (any, error) {
 		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), peerSyncFetchTimeout)
 		defer cancel()
 
@@ -982,9 +853,7 @@ func (c *Client) SyncPeers(ctx context.Context, hash string) (*qbt.TorrentPeersR
 	}
 }
 
-// GetOrCreatePeerSyncManager gets or creates a PeerSyncManager for a specific torrent
-func (c *Client) GetOrCreatePeerSyncManager(hash string) *qbt.PeerSyncManager {
-	hash = strings.ToLower(hash)
+func (c *Client) GetOrCreatePeerSyncManager(hash infohash.Hash) *qbt.PeerSyncManager {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -995,15 +864,14 @@ func (c *Client) GetOrCreatePeerSyncManager(hash string) *qbt.PeerSyncManager {
 	}
 
 	peerSyncOpts := qbt.DefaultPeerSyncOptions()
-	peerSyncOpts.AutoSync = false // We'll sync manually when requested
+	peerSyncOpts.AutoSync = false
 	entry := &peerSyncEntry{
-		manager:  c.NewPeerSyncManager(hash, peerSyncOpts),
+		manager:  c.NewPeerSyncManager(hash.String(), peerSyncOpts),
 		lastUsed: time.Now(),
 	}
 	entry.timer = time.AfterFunc(peerSyncIdleTimeout, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		// A callback queued before Reset must not remove a renewed or replaced entry.
 		if c.peerSyncManager[hash] == entry && time.Since(entry.lastUsed) >= peerSyncIdleTimeout {
 			delete(c.peerSyncManager, hash)
 		}
@@ -1013,36 +881,37 @@ func (c *Client) GetOrCreatePeerSyncManager(hash string) *qbt.PeerSyncManager {
 	return entry.manager
 }
 
-func (c *Client) prunePeerSyncManagers(data *qbt.MainData) {
+func (c *Client) prunePeerSyncManagers(snapshot *qbt.SyncSnapshot) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// OnUpdate supplies the complete merged torrent map, including after a delta.
-	maps.DeleteFunc(c.peerSyncManager, func(hash string, entry *peerSyncEntry) bool {
-		if _, exists := data.Torrents[hash]; exists {
-			return false
+	hashes := slices.Collect(maps.Keys(c.peerSyncManager))
+	for i, torrent := range snapshotIndex(snapshot).Torrents(hashes) {
+		if torrent == nil {
+			c.peerSyncManager[hashes[i]].timer.Stop()
+			delete(c.peerSyncManager, hashes[i])
 		}
-		entry.timer.Stop()
-		return true
-	})
+	}
 }
 
-// applyOptimisticCacheUpdate applies optimistic updates for the given hashes and action
-func (c *Client) applyOptimisticCacheUpdate(hashes []string, action string, _ map[string]any) {
-	log.Debug().Int("instanceID", c.instanceID).Str("action", action).Int("hashCount", len(hashes)).Msg("Starting optimistic cache update")
-
+func (c *Client) applyOptimisticCacheUpdate(hashes []infohash.Hash, action string, _ map[string]any) {
 	now := time.Now()
-	syncManager := c.GetSyncManager()
+	var snapshot *qbt.SyncSnapshot
+	if syncManager := c.SyncOwner(); syncManager != nil {
+		snapshot = syncManager.Snapshot()
+	}
 
-	// Apply optimistic updates based on action using sync manager data
-	for _, hash := range hashes {
+	for i, torrent := range snapshotIndex(snapshot).Torrents(hashes) {
+		if hashes[i].IsZero() {
+			continue
+		}
+		hash := hashes[i].String()
 		var originalState qbt.TorrentState
 		var progress float64
 
-		if syncManager != nil {
-			if torrent, exists := syncManager.GetTorrent(hash); exists {
-				originalState = torrent.State
-				progress = torrent.Progress
-			}
+		if torrent != nil {
+			hash = torrent.Hash
+			originalState = torrent.State
+			progress = torrent.Progress
 		}
 
 		state := getTargetState(action, progress)
@@ -1053,21 +922,19 @@ func (c *Client) applyOptimisticCacheUpdate(hashes []string, action string, _ ma
 				UpdatedAt:     now,
 				Action:        action,
 			}, 30*time.Second)
-			log.Debug().Int("instanceID", c.instanceID).Str("hash", hash).Str("action", action).Msg("Created optimistic update for " + action)
+			log.Trace().Int("instanceID", c.instanceID).Str("hash", hash).Str("action", action).Msg("Created optimistic update for " + action)
 		}
 	}
 
 	log.Debug().Int("instanceID", c.instanceID).Str("action", action).Int("hashCount", len(hashes)).Msg("Completed optimistic cache update")
 }
 
-// addTrackerExclusions records hashes that should be temporarily excluded from a tracker domain.
 func (c *Client) addTrackerExclusions(domain string, hashes []string) {
 	if domain == "" || len(hashes) == 0 {
 		return
 	}
 
 	c.mu.Lock()
-	// LIFO: the bump runs after the unlock; the counts path loads the generation before the data it guards.
 	defer c.countsGen.Add(1)
 	defer c.mu.Unlock()
 
@@ -1085,15 +952,12 @@ func (c *Client) addTrackerExclusions(domain string, hashes []string) {
 	}
 }
 
-// removeTrackerExclusions removes specific hashes from the exclusion map for a domain.
-// If no hashes are provided, the entire domain entry is cleared.
 func (c *Client) removeTrackerExclusions(domain string, hashes []string) {
 	if domain == "" {
 		return
 	}
 
 	c.mu.Lock()
-	// LIFO: the bump runs after the unlock; the counts path loads the generation before the data it guards.
 	defer c.countsGen.Add(1)
 	defer c.mu.Unlock()
 
@@ -1116,7 +980,6 @@ func (c *Client) removeTrackerExclusions(domain string, hashes []string) {
 	}
 }
 
-// getTrackerExclusionsCopy returns a deep copy of tracker exclusions for safe iteration.
 func (c *Client) getTrackerExclusionsCopy() map[string]map[string]struct{} {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -1136,14 +999,12 @@ func (c *Client) getTrackerExclusionsCopy() map[string]map[string]struct{} {
 	return copyMap
 }
 
-// clearTrackerExclusions removes domains from the temporary exclusion map.
 func (c *Client) clearTrackerExclusions(domains []string) {
 	if len(domains) == 0 {
 		return
 	}
 
 	c.mu.Lock()
-	// LIFO: the bump runs after the unlock; the counts path loads the generation before the data it guards.
 	defer c.countsGen.Add(1)
 	defer c.mu.Unlock()
 
@@ -1152,18 +1013,15 @@ func (c *Client) clearTrackerExclusions(domains []string) {
 	}
 }
 
-// getOptimisticUpdates returns all current optimistic updates
 func (c *Client) getOptimisticUpdates() map[string]*OptimisticTorrentUpdate {
 	return maps.Collect(c.optimisticUpdates.All())
 }
 
-// clearOptimisticUpdate removes an optimistic update for a specific torrent
 func (c *Client) clearOptimisticUpdate(hash string) {
 	c.optimisticUpdates.Delete(hash)
-	log.Debug().Int("instanceID", c.instanceID).Str("hash", hash).Msg("Cleared optimistic update")
+	log.Trace().Int("instanceID", c.instanceID).Str("hash", hash).Msg("Cleared optimistic update")
 }
 
-// getTargetState returns the target state for the given action and progress
 func getTargetState(action string, progress float64) qbt.TorrentState {
 	switch action {
 	case "resume":
@@ -1189,4 +1047,18 @@ func getTargetState(action string, progress float64) qbt.TorrentState {
 	default:
 		return ""
 	}
+}
+
+func (c *Client) torrentIDs(hashes []string) []string {
+	ids := slices.Clone(hashes)
+	syncManager := c.SyncOwner()
+	if syncManager == nil {
+		return ids
+	}
+	for i, torrent := range snapshotIndex(syncManager.Snapshot()).Torrents(infohash.ParseAll(hashes)) {
+		if torrent != nil {
+			ids[i] = torrent.Hash
+		}
+	}
+	return ids
 }

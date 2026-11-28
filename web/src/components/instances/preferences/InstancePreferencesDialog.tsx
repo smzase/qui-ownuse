@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+import { DeleteHistoryCheckbox } from "@/components/instances/DeleteHistoryCheckbox"
 import { CrossSeedDeleteNotice, useCrossSeedDeleteCheck } from "@/components/cross-seed/RouteProtectionConfirm"
 import {
   AlertDialog,
@@ -24,21 +25,22 @@ import {
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { TruncatedText } from "@/components/ui/truncated-text"
 import { useInstances } from "@/hooks/useInstances"
 import { formatErrorMessage } from "@/lib/format-error-message"
 import { cn } from "@/lib/utils"
 import type { Instance, PreferenceField } from "@/types"
-import { Cog, Download, Gauge, Globe, MoreVertical, Power, Radar, RefreshCw, Rss, Server, Settings, SlidersHorizontal, Trash2, Users, Wifi, type LucideIcon } from "lucide-react"
+import { Cog, Download, Gauge, Globe, KeyRound, MoreVertical, Power, Radar, RefreshCw, Rss, Server, Settings, SlidersHorizontal, Trash2, Users, Wifi, type LucideIcon } from "lucide-react"
 import { lazy, Suspense, useState } from "react"
 
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
 import { InstanceSettingsPanel } from "./InstanceSettingsPanel"
+import { InstanceSSHPanel } from "./InstanceSSHPanel"
 import { preferenceTabLabels } from "./labels"
 import { preferenceTabsOf, usePreferenceView } from "./preferenceView"
 
-// Loaded on demand: the widgets and their UI share a chunk that the first page load does not need.
 const PreferencesForm = lazy(() => import("./PreferencesForm").then(m => ({ default: m.PreferencesForm })))
 
 const TransmissionPreferencesForm = lazy(() => import("./TransmissionPreferencesForm").then(m => ({ default: m.TransmissionPreferencesForm })))
@@ -101,7 +103,6 @@ interface InstancePreferencesDialogProps {
   defaultTab?: string
 }
 
-// Mounts with the dialog content, so that the view is fetched each time the dialog opens.
 function PreferenceTabs({ instanceId, instance, defaultTab }: { instanceId: number; instance?: Instance; defaultTab?: string }) {
   const { t } = useTranslation("instances")
   const view = usePreferenceView(instanceId)
@@ -115,6 +116,10 @@ function PreferenceTabs({ instanceId, instance, defaultTab }: { instanceId: numb
           <TabsTrigger value="instance" className="flex items-center gap-1.5 shrink-0">
             <Server className="h-4 w-4" />
             <span className="text-xs sm:text-sm">{t("preferences.dialog.tabs.instance")}</span>
+          </TabsTrigger>
+          <TabsTrigger value="ssh" className="flex items-center gap-1.5 shrink-0">
+            <KeyRound className="h-4 w-4" />
+            <span className="text-xs sm:text-sm">{t("preferences.dialog.tabs.ssh")}</span>
           </TabsTrigger>
           <div className="h-6 w-px bg-muted-foreground/50 mx-1 sm:mx-2 self-center shrink-0" />
           {tabs.map(tab => {
@@ -158,6 +163,22 @@ function PreferenceTabs({ instanceId, instance, defaultTab }: { instanceId: numb
         </div>
       </TabsContent>
 
+      <TabsContent value="ssh" className="mt-6 flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div className="space-y-1 mb-6 shrink-0">
+          <h3 className="text-lg font-medium">{t("preferences.dialog.sections.ssh.title")}</h3>
+          <p className="text-sm text-muted-foreground">{t("preferences.dialog.sections.ssh.description")}</p>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          {instance ? (
+            <InstanceSSHPanel key={instance.id} instance={instance} />
+          ) : (
+            <p className="text-sm text-muted-foreground py-8 text-center">
+              {t("preferences.dialog.instanceNotAvailable")}
+            </p>
+          )}
+        </div>
+      </TabsContent>
+
       {fields && (
         <Suspense>
           <PreferencesForm key={instanceId} instanceId={instanceId} fields={fields} />
@@ -188,9 +209,9 @@ export function InstancePreferencesDialog({
   const displayInstanceName = currentInstance?.name ?? instanceName
   const isTransmission = currentInstance?.clientType === "transmission"
   const [showDeleteDialog, setShowDeleteDialog] = useState(false)
+  const [deleteHistory, setDeleteHistory] = useState(false)
   const deleteCheck = useCrossSeedDeleteCheck(instanceId, showDeleteDialog)
   const handleDeleted = () => {
-    // Close dialog when instance is deleted
     onOpenChange(false)
   }
 
@@ -213,7 +234,7 @@ export function InstancePreferencesDialog({
 
   const handleDelete = () => {
     if (!currentInstance) return
-    deleteInstance({ id: currentInstance.id, name: currentInstance.name }, {
+    deleteInstance({ id: currentInstance.id, name: currentInstance.name, deleteHistory }, {
       onSuccess: () => {
         toast.success(t("card.toast.instanceDeletedTitle"), {
           description: t("card.toast.instanceDeletedDescription", { name: currentInstance.name }),
@@ -275,7 +296,10 @@ export function InstancePreferencesDialog({
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
                     <DropdownMenuItem
-                      onClick={() => setShowDeleteDialog(true)}
+                      onClick={() => {
+                        setDeleteHistory(false)
+                        setShowDeleteDialog(true)
+                      }}
                       disabled={isDeleting}
                       className="text-destructive"
                     >
@@ -287,7 +311,7 @@ export function InstancePreferencesDialog({
               )}
             </DialogTitle>
             <DialogDescription>
-              {t("preferences.dialog.configureDescription")} <strong className="truncate max-w-xs inline-block align-bottom" title={displayInstanceName}>{displayInstanceName}</strong>
+              {t("preferences.dialog.configureDescription")} <strong><TruncatedText className="max-w-xs inline-block align-bottom">{displayInstanceName}</TruncatedText></strong>
             </DialogDescription>
           </DialogHeader>
 
@@ -308,11 +332,12 @@ export function InstancePreferencesDialog({
             </AlertDialogDescription>
           </AlertDialogHeader>
           <CrossSeedDeleteNotice check={deleteCheck} />
+          <DeleteHistoryCheckbox checked={deleteHistory} onCheckedChange={setDeleteHistory} disabled={isDeleting} />
           <AlertDialogFooter>
             <AlertDialogCancel>{t("preferences.dialog.deleteDialog.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               onClick={handleDelete}
-              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              variant="destructive"
               disabled={isDeleting || deleteCheck.pending}
             >
               {t("preferences.dialog.deleteDialog.confirm")}

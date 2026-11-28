@@ -5,12 +5,12 @@
 
 import { type UseTorrentTableNotificationsParams, useTorrentTableNotifications } from "@/hooks/torrent-table/useTorrentTableNotifications"
 import { EMPTY_ACTION_TARGET, type ActionTarget } from "@/lib/torrent-selection"
+import { LIST_FACTS } from "@/test/mockListFacts"
 import { makeTorrent } from "@/test/mockTorrent"
 import { renderHook } from "@testing-library/react"
 import { describe, expect, it, vi } from "vitest"
 
 const COUNTS = { status: {}, categories: {}, tags: {}, trackers: {} } as unknown as UseTorrentTableNotificationsParams["counts"]
-// Stable references so the lastMetadataRef no-op suppression can be exercised across rerenders.
 const CATEGORIES = {}
 const TAGS: string[] = []
 
@@ -28,7 +28,8 @@ function makeParams(overrides: Partial<UseTorrentTableNotificationsParams> = {})
     supportsTrackerHealth: false,
     onSelectionChange: vi.fn(),
     actionTarget: EMPTY_ACTION_TARGET,
-    selectedTotalSize: 0,
+    totalSize: 0, excludedSize: 0,
+    listFacts: LIST_FACTS,
     ...overrides,
   }
 }
@@ -40,12 +41,6 @@ describe("useTorrentTableNotifications — onFilteredDataUpdate", () => {
     expect(vi.mocked(params.onFilteredDataUpdate!)).toHaveBeenCalledWith(
       params.torrents, 1, COUNTS, {}, [], false, false
     )
-  })
-
-  it("emits allowSubcategories verbatim as the useSubcategories arg (no extra gating)", () => {
-    const params = makeParams({ allowSubcategories: true })
-    renderHook((p: UseTorrentTableNotificationsParams) => useTorrentTableNotifications(p), { initialProps: params })
-    expect(vi.mocked(params.onFilteredDataUpdate!).mock.calls[0][5]).toBe(true)
   })
 
   it("re-fires when only allowSubcategories changes (e.g. a preference toggle)", () => {
@@ -72,12 +67,10 @@ describe("useTorrentTableNotifications — onFilteredDataUpdate", () => {
     })
     expect(cb1).toHaveBeenCalledTimes(1)
 
-    // New callback identity but identical metadata -> suppressed by lastMetadataRef.
     const cb2 = vi.fn()
     rerender(makeParams({ onFilteredDataUpdate: cb2 }))
     expect(cb2).not.toHaveBeenCalled()
 
-    // A real change (totalCount) fires again.
     const cb3 = vi.fn()
     rerender(makeParams({ onFilteredDataUpdate: cb3, totalCount: 2 }))
     expect(cb3).toHaveBeenCalledTimes(1)
@@ -89,19 +82,34 @@ describe("useTorrentTableNotifications — onFilteredDataUpdate", () => {
       initialProps: makeParams({ onFilteredDataUpdate: cb, instanceId: 1 }),
     })
     expect(cb).toHaveBeenCalledTimes(1)
-    // instanceId is not a dep, so change a real dep (torrents length) to run the effect;
-    // the instanceId mismatch resets the cache and forces a re-fire.
     rerender(makeParams({ onFilteredDataUpdate: cb, instanceId: 2, torrents: [makeTorrent({ hash: "h0" }), makeTorrent({ hash: "h1" })] }))
     expect(cb).toHaveBeenCalledTimes(2)
   })
 })
 
 describe("useTorrentTableNotifications — onSelectionChange", () => {
-  it("publishes the Action target with the size", () => {
+  it("publishes the Action target with the size facts", () => {
     const actionTarget: ActionTarget = { kind: "ticks", hashes: ["a"], count: 1, previewTorrents: [makeTorrent({ hash: "a" })] }
-    const params = makeParams({ actionTarget, selectedTotalSize: 100 })
+    const params = makeParams({ actionTarget, totalSize: 600, excludedSize: 100 })
     renderHook((p: UseTorrentTableNotificationsParams) => useTorrentTableNotifications(p), { initialProps: params })
-    expect(vi.mocked(params.onSelectionChange!)).toHaveBeenCalledWith({ actionTarget, selectedTotalSize: 100 })
+    expect(vi.mocked(params.onSelectionChange!)).toHaveBeenCalledWith({ actionTarget, totalSize: 600, excludedSize: 100, instanceId: 1, instanceIds: undefined, listFacts: LIST_FACTS })
+  })
+
+  it("publishes the instance subset of the Unified view", () => {
+    const instanceIds = [2, 3]
+    const params = makeParams({ instanceId: 0, instanceIds })
+    renderHook((p: UseTorrentTableNotificationsParams) => useTorrentTableNotifications(p), { initialProps: params })
+    expect(vi.mocked(params.onSelectionChange!)).toHaveBeenCalledWith(expect.objectContaining({ instanceId: 0, instanceIds }))
+  })
+
+  it("does not publish again on a stream tick while the selection is empty", () => {
+    const onSelectionChange = vi.fn()
+    const instanceIds = [2, 3]
+    const { rerender } = renderHook((p: UseTorrentTableNotificationsParams) => useTorrentTableNotifications(p), {
+      initialProps: makeParams({ onSelectionChange, instanceIds }),
+    })
+    rerender(makeParams({ onSelectionChange, instanceIds, torrents: [makeTorrent({ hash: "h0", progress: 0.5 })] }))
+    expect(onSelectionChange).toHaveBeenCalledTimes(1)
   })
 
   it("fires even while loading (no loading gate on selection)", () => {

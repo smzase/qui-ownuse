@@ -4,13 +4,27 @@
  */
 
 import { EMPTY_SELECTION, selectionReducer, type ActionTarget, type TorrentSelectionEvent, type TorrentSelectionState } from "@/lib/torrent-selection"
+import type { Category, InstanceCapabilities } from "@/types"
 import type { Dispatch, ReactNode } from "react"
 import { createContext, useContext, useMemo, useReducer, useState } from "react"
 
-// What the desktop table resolves from the selection for the header management bar.
+export interface ListFacts {
+  isCrossInstance: boolean
+  categories?: Record<string, Category>
+  tags?: string[]
+  allowSubcategories: boolean
+  capabilities?: InstanceCapabilities
+  sortField: string
+  sortOrder: "asc" | "desc"
+}
+
 export interface TorrentSelectionSummary {
   actionTarget: ActionTarget
-  selectedTotalSize: number
+  totalSize: number
+  excludedSize: number
+  instanceId: number
+  instanceIds?: number[]
+  listFacts: ListFacts
 }
 
 interface TorrentSelectionContextType {
@@ -20,7 +34,6 @@ interface TorrentSelectionContextType {
 }
 
 const TorrentSelectionContext = createContext<TorrentSelectionContextType | undefined>(undefined)
-// A separate context, so a new summary does not re-render the table that publishes it.
 const TorrentSelectionSummaryContext = createContext<TorrentSelectionSummary | null>(null)
 
 export function TorrentSelectionProvider({ children }: { children: ReactNode }) {

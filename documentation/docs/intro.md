@@ -13,9 +13,9 @@ Most people run qui with one qBittorrent instance. Multi-instance support is opt
 
 ## Where to run qui
 
-qui can run on any machine that can reach the qBittorrent Web API. A few features read files on disk and need [local filesystem access](./features/instance-settings.md#local-filesystem-access). For those, qui must run on the same host as qBittorrent, or see the same files through a shared mount.
+qui can run on any machine that can reach the qBittorrent Web API. A few features read files on disk. For those, qui needs access to the files of the instance. With [local filesystem access](./features/instance-settings.md#local-filesystem-access), qui runs on the same host as qBittorrent, or sees the same files through a shared mount. With [SSH access](./features/ssh-access.md), qui reaches the files on another machine over SSH.
 
-If you have one server, run qui on that server. Some seedbox providers install qui for you, see [Seedbox installers](./getting-started/seedbox-installers.md). If your provider gives you no shell, run qui at home and add the seedbox as a remote instance. A remote instance gets the interface, the automations that do not read the disk, and cross-seed in default mode or hardlink mode.
+If you have one server, run qui on that server. Some seedbox providers install qui for you, see [Seedbox installers](./getting-started/seedbox-installers.md). If your provider gives you no way to run qui, run qui on another machine and add the seedbox as an instance. Everything that uses the Web API works: the interface, the automations that do not read the disk, and cross-seed in default mode. If the provider gives you an SSH login, set up [SSH access](./features/ssh-access.md) for the features that read files, such as orphan scan and cross-seed hardlink mode.
 
 ## Features
 
@@ -23,7 +23,7 @@ If you have one server, run qui on that server. Some seedbox providers install q
 - **Multi-Instance Support**: Manage all your qBittorrent instances from one place
 - **Transmission Support**: Manage [Transmission daemons](./features/transmission.md) alongside qBittorrent with the same torrent management surface
 - **Large Collections**: Handles thousands of torrents
-- **Themeable**: Multiple built-in color themes, including the themes from [qui-community-themes](https://github.com/autobrr/qui-community-themes) (license required), plus sideloadable [custom themes](./features/custom-themes.md) (license required)
+- **Themeable**: Multiple built-in color themes, including the community themes (license required), plus sideloadable [custom themes](./features/custom-themes.md) (license required)
 - **Base URL Support**: Serve from a subdirectory (for example `/qui/`) behind a reverse proxy
 - **OIDC Single Sign-On**: Authenticate through your [OpenID Connect provider](./configuration/oidc.md)
 - **External Programs**: Launch [custom scripts](./features/external-programs.md) from the torrent context menu
@@ -31,9 +31,9 @@ If you have one server, run qui on that server. Some seedbox providers install q
 - **Automations**: [Rule-based torrent management](./features/automations.md) with conditions, actions (delete, pause, tag, limit speeds), and cross-seed awareness
 - **Orphan Scan**: [Find and remove files](./features/orphan-scan.md) that no torrent uses
 - **Backups & Restore**: [Scheduled snapshots](./features/backups.md) with incremental, overwrite, and complete restore modes
-- **Cross-Seed**: [Find and add matching torrents](./features/cross-seed/overview.md) across trackers, with autobrr webhook integration
+- **Cross-Seed**: Find and add matching torrents across trackers, with autobrr webhook integration — see [how to cross-seed qBittorrent](./features/cross-seed/overview.md)
 - **Torrent Management**: [Tags, categories, saved filter views, torrent creation, and export](./features/torrent-management.md)
-- **Dashboard**: [Per-instance statistics](./features/dashboard.md) with live updates over SSE
+- **Dashboard**: [The transfer of the last 24 hours](./features/dashboard.md), the live speed, and each instance, with live updates over SSE
 - **Search**: [Search your Torznab indexers](./features/search.md) and send results to an instance
 - **RSS**: [qBittorrent RSS feeds and auto-download rules](./features/rss.md)
 - **Magnet Links**: Register qui as your browser's handler for magnet links from **Settings → Security**
@@ -48,7 +48,7 @@ Right-click a magnet or torrent link to add it to your qBittorrent instances:
 - [Chrome Extension](https://chromewebstore.google.com/detail/kbjnjgihepmcoilegnghgpmijbecoili)
 - [Firefox Add-on](https://addons.mozilla.org/en-US/firefox/addon/qui/)
 
-To register qui as your browser handler for magnet links, open **Settings → Security** and click **Register as Handler**. The button shows only when you open qui over HTTPS or on localhost, in a browser that supports protocol handlers.
+To register qui as your browser handler for magnet links, open **Settings → Security** and click **Register as handler**. The button shows only when you open qui over HTTPS or on localhost, in a browser that supports protocol handlers.
 
 ## Languages
 
@@ -56,7 +56,7 @@ qui is available in English, German, French, Italian, Czech, Ukrainian, Korean, 
 
 Sizes and speeds follow the language: French shows `1,5 Gio` where English shows `1.5 GiB`. If a unit reads wrong in yours, say so in a Discussion.
 
-To change the language, click the globe icon at the bottom of the sidebar. If the sidebar is collapsed, use the globe submenu in the top-right menu. On a phone, use the globe submenu under **Settings** in the footer bar.
+To change the language, click the globe icon at the bottom of the sidebar. If the sidebar shows only icons, click **More actions** (the three dots) at the bottom of the sidebar, then **Language**. On a phone, use the globe submenu under **Settings** in the footer bar.
 
 The team does not take new translations at this time. To report a wrong translation, start a [Discussion](https://github.com/autobrr/qui/discussions/new/choose) or contact the team on [Discord](https://discord.autobrr.com/qui). The file [`web/AGENTS.md`](https://github.com/autobrr/qui/blob/develop/web/AGENTS.md) documents the translation workflow.
 

@@ -11,17 +11,19 @@ interface UseInstanceTrackersOptions {
   staleTimeMs?: number
 }
 
-/**
- * Fetches and caches the active tracker domains for an instance.
- * This hook centralizes the query so multiple consumers share the same cache entry.
- */
-export function useInstanceTrackers(instanceId: number, options: UseInstanceTrackersOptions = {}) {
-  const { enabled = true, staleTimeMs = 1000 * 60 * 5 } = options
-
-  return useQuery({
+export function instanceTrackersQueryOptions(instanceId: number, staleTimeMs = 1000 * 60 * 5) {
+  return {
     queryKey: ["instance-trackers", instanceId],
     queryFn: () => api.getActiveTrackers(instanceId),
     staleTime: staleTimeMs,
+  }
+}
+
+export function useInstanceTrackers(instanceId: number, options: UseInstanceTrackersOptions = {}) {
+  const { enabled = true, staleTimeMs } = options
+
+  return useQuery({
+    ...instanceTrackersQueryOptions(instanceId, staleTimeMs),
     enabled: Boolean(enabled && instanceId),
   })
 }

@@ -12,14 +12,12 @@ import type { TFunction } from "i18next"
 import { useMemo } from "react"
 
 export interface UseTorrentTableColumnsParams {
-  // Selection (from useTorrentSelection)
   handleSelectAll: () => void
   isSelectAllChecked: boolean
   isSelectAllIndeterminate: boolean
   isTorrentSelected: (torrent: Torrent) => boolean
   handleCheckboxPointerDown: (event: React.PointerEvent<HTMLElement>) => void
   handleCheckboxChange: (torrent: Torrent, rowId: string, checked: boolean) => void
-  // Display / format
   incognitoMode: boolean
   speedUnit: SpeedUnit
   trackerIcons?: Record<string, string>
@@ -31,11 +29,9 @@ export interface UseTorrentTableColumnsParams {
   desktopViewMode: string
   trackerCustomizationLookup?: TrackerCustomizationLookup
   isReadOnly: boolean
-  /** Columns whose values are not meaningful for the selected client. */
   hiddenColumnIds?: ReadonlySet<string>
   shouldShowCategory?: (torrent: Torrent) => boolean
   t: TFunction
-  // Data (for the duplicate-identity counts that feed the table's getRowId)
   sortedTorrents: Torrent[]
 }
 
@@ -44,12 +40,6 @@ export interface TorrentTableColumns {
   torrentIdentityCounts: Map<string, number>
 }
 
-/**
- * Builds the table column definitions (via createColumns) and the per-identity
- * duplicate counts the table's getRowId uses. Kept as a hook so the heavy
- * createColumns call stays memoized over its exact inputs and the torrent table
- * orchestrator only consumes the result.
- */
 export function useTorrentTableColumns({
   handleSelectAll,
   isSelectAllChecked,
@@ -73,7 +63,6 @@ export function useTorrentTableColumns({
   t,
   sortedTorrents,
 }: UseTorrentTableColumnsParams): TorrentTableColumns {
-  // Memoize columns to avoid unnecessary recalculations
   const columns = useMemo(
     () => {
       const allColumns = createColumns({

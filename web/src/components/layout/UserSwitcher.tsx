@@ -24,11 +24,11 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { useAuth } from "@/hooks/useAuth"
 import { APIError, api } from "@/lib/api"
-import { readSavedSwitchUsers, type SavedSwitchUser } from "@/lib/saved-switch-users"
+import { readSavedSwitchUsers, subscribeSavedSwitchUsers } from "@/lib/saved-switch-users"
 import type { SwitchUser } from "@/types"
 import { useQuery } from "@tanstack/react-query"
 import { Check, Loader2, UserPlus, Users } from "lucide-react"
-import { type FormEvent, useEffect, useMemo, useState } from "react"
+import { type FormEvent, useMemo, useState, useSyncExternalStore } from "react"
 import { useTranslation } from "react-i18next"
 import { toast } from "sonner"
 
@@ -40,18 +40,10 @@ export function UserSwitcher() {
     queryFn: () => api.listSwitchUsers(),
     enabled: Boolean(user && user.auth_method !== "none"),
   })
-  const [savedUsers, setSavedUsers] = useState<SavedSwitchUser[]>(() => readSavedSwitchUsers())
+  const savedUsers = useSyncExternalStore(subscribeSavedSwitchUsers, readSavedSwitchUsers, readSavedSwitchUsers)
   const [dialogOpen, setDialogOpen] = useState(false)
   const [username, setUsername] = useState("")
   const [password, setPassword] = useState("")
-
-  const refreshSavedUsers = () => setSavedUsers(readSavedSwitchUsers())
-
-  useEffect(() => {
-    const handleStorageChange = () => setSavedUsers(readSavedSwitchUsers())
-    window.addEventListener("storage", handleStorageChange)
-    return () => window.removeEventListener("storage", handleStorageChange)
-  }, [])
 
   const openCredentialsDialog = (account?: SwitchUser) => {
     setUsername(account?.username ?? "")
@@ -117,9 +109,7 @@ export function UserSwitcher() {
     }
     try {
       await switchSavedUserAsync(savedAccount)
-      refreshSavedUsers()
     } catch (error) {
-      refreshSavedUsers()
       if (error instanceof APIError && error.status === 401) {
         openCredentialsDialog(account)
         return
@@ -132,7 +122,6 @@ export function UserSwitcher() {
     event.preventDefault()
     try {
       await switchUserAsync({ username, password })
-      refreshSavedUsers()
       setDialogOpen(false)
       setPassword("")
     } catch (error) {

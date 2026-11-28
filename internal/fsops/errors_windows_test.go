@@ -14,8 +14,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// A localized Windows words ERROR_DIR_NOT_EMPTY in its own language, so the
-// code has to match on its own. The German text below holds no "not empty".
 func TestIsDirNotEmptyMatchesWindowsCodeInAnyLanguage(t *testing.T) {
 	t.Parallel()
 	err := fmt.Errorf("cleanup: %w", &fs.PathError{Op: "remove", Path: `D:\data\x`, Err: windows.ERROR_DIR_NOT_EMPTY})
@@ -24,8 +22,6 @@ func TestIsDirNotEmptyMatchesWindowsCodeInAnyLanguage(t *testing.T) {
 	require.False(t, IsDirNotEmpty(&fs.PathError{Op: "remove", Path: `D:\data\Not Empty`, Err: windows.ERROR_ACCESS_DENIED}))
 }
 
-// localizedErrnoError is an error whose message is not English but which unwraps
-// to the Windows code, the shape a translated system message takes.
 type localizedErrnoError struct {
 	errno windows.Errno
 	msg   string

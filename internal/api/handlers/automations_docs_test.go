@@ -15,9 +15,6 @@ import (
 	"github.com/autobrr/qui/internal/models"
 )
 
-// TestAutomationDocsExamples runs each json block on the automations docs page through the rule check, so a docs example cannot drift from the code.
-// The instance has local filesystem access, so the check does not reject fields that need it.
-// The check does not look up programs or target instances.
 func TestAutomationDocsExamples(t *testing.T) {
 	doc, err := os.ReadFile("../../../documentation/docs/features/automations.md")
 	if err != nil {
@@ -41,7 +38,7 @@ func TestAutomationDocsExamples(t *testing.T) {
 	}
 	instance := &models.Instance{ID: 1, HasLocalFilesystemAccess: true}
 	for i, block := range blocks {
-		if _, err := decodeAutomationPayload(bytes.NewReader(block), instance.ID, instance, nil); err != nil {
+		if _, err := decodeAutomationPayload(bytes.NewReader(block), instance.ID, instance, nil, true); err != nil {
 			t.Errorf("json block %d:\n%s\n%v", i+1, block, err)
 		}
 	}

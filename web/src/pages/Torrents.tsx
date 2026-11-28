@@ -26,13 +26,16 @@ import { usePersistedTitleBarSpeeds } from "@/hooks/usePersistedTitleBarSpeeds"
 import { usePersistedUnifiedInstanceFilter } from "@/hooks/usePersistedUnifiedInstanceFilter"
 import { usePersistedZoomLevel } from "@/hooks/usePersistedZoomLevel"
 import { useSwipeToClose } from "@/hooks/useSwipeToClose"
+import { usePageTitle } from "@/hooks/usePageTitle"
 import { useTitleBarSpeeds } from "@/hooks/useTitleBarSpeeds"
+import { useTorrentListEscape } from "@/hooks/useTorrentListEscape"
 import { api } from "@/lib/api"
 import { isAllInstancesScope, normalizeUnifiedInstanceIds } from "@/lib/instances"
 import { useSpreadsheetDisguise } from "@/lib/spreadsheet-disguise"
-import { selectionScope } from "@/lib/torrent-selection"
+import { navigateWithSearch } from "@/lib/router-search"
+import { hasSelection, selectionScope } from "@/lib/torrent-selection"
 import { cn } from "@/lib/utils"
-import type { Category, CrossInstanceTorrent, Torrent, TorrentCounts } from "@/types"
+import type { Category, Torrent, TorrentCounts } from "@/types"
 import { useNavigate, useSearch } from "@tanstack/react-router"
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { useTranslation } from "react-i18next"
@@ -59,12 +62,16 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
   const [filters, setFilters] = usePersistedFilters(instanceId)
   const [filterSidebarCollapsed] = usePersistedFilterSidebarState(false)
   const { viewMode } = usePersistedCompactViewState("desktop")
-  const { dispatch: dispatchSelection } = useTorrentSelectionContext()
+  const { selection, dispatch: dispatchSelection } = useTorrentSelectionContext()
   const routeSearch = useSearch({ strict: false }) as { q?: string }
 
   const { zoomLevel } = usePersistedZoomLevel(100)
   const { torrentListRevision } = useLayoutRoute()
   const { instances } = useInstances()
+  const instance = useMemo(
+    () => instances?.find(item => item.id === instanceId),
+    [instances, instanceId]
+  )
   const spreadsheetDisguise = useSpreadsheetDisguise()
   const [persistedUnifiedFilter] = usePersistedUnifiedInstanceFilter()
   const activeInstanceIds = useMemo(
@@ -80,41 +87,38 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     return normalized.length > 0 ? normalized : undefined
   }, [isAllInstances, persistedUnifiedFilter, activeInstanceIds])
 
-  // Mobile detection for responsive layout
   const isMobile = useIsMobile()
   const [columnFilters] = usePersistedColumnFilters(instanceId)
 
-  // A change of instance, instance subset, filters, column filters, search, or
-  // layout clears the selection, and so does leaving the page. The page renders
-  // a separate list for each layout, so neither list can own this.
   const selectionScopeKey = selectionScope(instanceId, unifiedScopeInstanceIds, filters, (routeSearch?.q ?? "").trim(), columnFilters, isMobile)
   useEffect(() => {
     dispatchSelection({ type: "scope", scope: selectionScopeKey })
   }, [dispatchSelection, selectionScopeKey])
   useEffect(() => () => dispatchSelection({ type: "clear" }), [dispatchSelection])
-  const instance = useMemo(() => {
-    if (isAllInstances) {
-      return undefined
-    }
-    return instances?.find(i => i.id === instanceId)
-  }, [instances, instanceId, isAllInstances])
   const [titleBarSpeedsEnabled] = usePersistedTitleBarSpeeds(false)
 
-  useTitleBarSpeeds({
-    mode: "instance",
+  const titleBarSpeeds = useTitleBarSpeeds({
     enabled: titleBarSpeedsEnabled && !isAllInstances,
     instanceId,
-    instanceName: instance?.name ?? instanceName,
-    // Foreground speeds come from the SSE stream inside useTitleBarSpeeds itself,
-    // so no page-level serverState plumbing is needed here.
   })
+  usePageTitle({ detail: isAllInstances ? undefined : instanceName, speeds: titleBarSpeeds })
 
-  // Sidebar width: 320px normal, 260px dense (fixed px to avoid issues with non-16px root font size)
   const sidebarWidth = viewMode === "dense" ? "260px" : "320px"
   const [selectedTorrent, setSelectedTorrent] = useState<Torrent | null>(null)
+  const [selectionInstanceId, setSelectionInstanceId] = useState(instanceId)
+  if (selectionInstanceId !== instanceId) {
+    setSelectionInstanceId(instanceId)
+    setSelectedTorrent(null)
+  }
   const [initialDetailsTab, setInitialDetailsTab] = useState<string | undefined>(undefined)
+  const [revealTorrent, setRevealTorrent] = useState<Torrent | null>(null)
+  const handleRevealDone = useCallback(() => setRevealTorrent(null), [])
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false)
-  const [detailsCollapsed, setDetailsCollapsed] = useState(false)
+  const [collapsedTorrentHash, setCollapsedTorrentHash] = useState<string | null>(null)
+  const detailsCollapsed = collapsedTorrentHash !== null && collapsedTorrentHash === selectedTorrent?.hash
+  const handleDetailsCollapsedChange = useCallback((collapsed: boolean) => {
+    setCollapsedTorrentHash(collapsed ? (selectedTorrent?.hash ?? null) : null)
+  }, [selectedTorrent?.hash])
   const [filterHoverOpen, setFilterHoverOpen] = useState(false)
   const [filterHoverClosing, setFilterHoverClosing] = useState(false)
   const [filterHoverPosition, setFilterHoverPosition] = useState({ x: 0, y: 0 })
@@ -127,7 +131,7 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
       return instanceId
     }
 
-    const crossInstanceId = (torrent as Partial<CrossInstanceTorrent>).instanceId
+    const crossInstanceId = "instanceId" in torrent ? torrent.instanceId : undefined
     if (typeof crossInstanceId === "number" && crossInstanceId > 0) {
       return crossInstanceId
     }
@@ -135,8 +139,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     return instanceId
   }, [instanceId])
   const selectedTorrentInstanceId = getTorrentInstanceId(selectedTorrent)
-  // Route changes can render once before the cleanup effect runs. Do not keep
-  // the previous instance's details panel in that transition frame.
   const renderedSelectedTorrent = selectedTorrent &&
     (isAllInstances || selectedTorrentInstanceId === instanceId)
     ? selectedTorrent
@@ -153,9 +155,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     onClosed: hideMobileDetails,
   })
 
-  // Push a history entry for the sheet so mobile Back closes it instead of
-  // leaving the page. The unified view also records the owning instance, since
-  // the same hash can exist on several instances.
   const pushMobileDetailsEntry = useCallback((torrent: Torrent, initialTab?: string) => {
     openMobileDetails(torrent.hash, (prev) => ({
       ...prev,
@@ -165,22 +164,25 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     }))
   }, [getTorrentInstanceId, isAllInstances, openMobileDetails])
 
-  // Handle deep link to a specific torrent (from cross-seed navigation)
   useEffect(() => {
     if (!search.torrent) return
-    // Already selected (mobile keeps the hash in the URL); nothing to fetch
+    const clearDeepLinkParams = () => onSearchChange({ ...search, torrent: undefined, tab: undefined, instance: undefined })
     if (
       selectedTorrent?.hash === search.torrent &&
       (!search.instance || getTorrentInstanceId(selectedTorrent) === search.instance)
-    ) return
+    ) {
+      if (!isMobile) {
+        setRevealTorrent(selectedTorrent)
+        clearDeepLinkParams()
+      }
+      return
+    }
     let cancelled = false
 
-    const clearDeepLinkParams = () => onSearchChange({ ...search, torrent: undefined, tab: undefined, instance: undefined })
     const hash = search.torrent
     const tab = search.tab
     const escapedHash = hash.replaceAll("\"", "\\\"")
 
-    // Fetch the torrent by hash and select it
     const fetchTorrentByHash = isAllInstances? api.getCrossInstanceTorrents({
       filters: {
         expr: `Hash == "${escapedHash}"`,
@@ -194,7 +196,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         excludeTrackers: [],
       },
       limit: 1,
-      // Deep links should resolve even when the saved unified scope excludes the owning instance.
       instanceIds: search.instance? [search.instance]: activeInstanceIds.length > 0 ? activeInstanceIds : undefined,
     }).then((response) => response.crossInstanceTorrents?.[0] ?? response.cross_instance_torrents?.[0] ?? null): api.getTorrents(instanceId, {
       filters: {
@@ -217,19 +218,17 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
       }
       if (torrent) {
         setSelectedTorrent(torrent)
+        setRevealTorrent(torrent)
         if (tab) {
           setInitialDetailsTab(tab)
         }
       }
-      // Mobile keeps the params: Back closes the sheet and refresh restores it
       if (torrent && isMobile) return
-      // Clear the search params after consuming
       clearDeepLinkParams()
     }).catch(() => {
       if (cancelled) {
         return
       }
-      // Silently fail - torrent might not exist
       clearDeepLinkParams()
     })
 
@@ -238,10 +237,8 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     }
   }, [activeInstanceIds, getTorrentInstanceId, instanceId, isAllInstances, isMobile, onSearchChange, search, selectedTorrent])
 
-  // Navigate to a cross-seed match torrent
   const handleNavigateToTorrent = useCallback((targetInstanceId: number, torrentHash: string) => {
     if (!isAllInstances && targetInstanceId === instanceId) {
-      // Same instance - fetch and select the torrent directly
       api.getTorrents(instanceId, {
         filters: {
           expr: `Hash == "${torrentHash}"`,
@@ -266,7 +263,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         }
       })
     } else {
-      // Different instance - navigate with search params
       navigate({
         to: "/instances/$instanceId",
         params: { instanceId: String(targetInstanceId) },
@@ -286,12 +282,8 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     panelIds,
   })
 
-  // Ref for controlling the details panel imperatively (auto-expand/collapse)
   const detailsPanelRef = usePanelRef()
 
-  // Navigation is handled by parent component via onSearchChange prop
-
-  // Check if add torrent modal should be open
   const isAddTorrentModalOpen = !isAllInstances && search?.modal === "add-torrent"
 
   const handleAddTorrentModalChange = (open: boolean) => {
@@ -305,7 +297,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     }
   }
 
-  // Check if create torrent modal should be open
   const isCreateTorrentModalOpen =
     !isAllInstances &&
     instance?.clientType === "qbittorrent" &&
@@ -322,7 +313,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     }
   }
 
-  // Check if tasks modal should be open
   const isTasksModalOpen = !isAllInstances && search?.modal === "tasks"
 
   const handleTasksModalChange = (open: boolean) => {
@@ -336,7 +326,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     }
   }
 
-  // Store counts from torrent response
   const [torrentCounts, setTorrentCounts] = useState<Record<string, number> | undefined>(undefined)
   const [categorySizes, setCategorySizes] = useState<Record<string, number> | undefined>(undefined)
   const [tagSizes, setTagSizes] = useState<Record<string, number> | undefined>(undefined)
@@ -353,37 +342,73 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
 
     return left.hash === right.hash && getTorrentInstanceId(left) === getTorrentInstanceId(right)
   }, [getTorrentInstanceId])
+  if (revealTorrent && !isSameTorrent(revealTorrent, selectedTorrent)) setRevealTorrent(null)
 
-  const handleTorrentSelect = useCallback((torrent: Torrent | null, initialTab?: string) => {
-    // Toggle selection: if the same torrent is clicked without a tab override, deselect it
-    if (torrent && isSameTorrent(selectedTorrent, torrent) && !initialTab) {
+  const handleTorrentSelect = useCallback((torrent: Torrent | null) => {
+    if (torrent && isSameTorrent(selectedTorrent, torrent)) {
       closeMobileDetails()
     } else {
       setSelectedTorrent(torrent)
-      setInitialDetailsTab(initialTab)
+      setInitialDetailsTab(undefined)
       if (isMobile && torrent) {
-        pushMobileDetailsEntry(torrent, initialTab)
+        pushMobileDetailsEntry(torrent)
       }
     }
   }, [closeMobileDetails, isMobile, isSameTorrent, pushMobileDetailsEntry, selectedTorrent])
 
   const swipeToClose = useSwipeToClose(closeMobileDetails)
 
-  // Clear selected torrent and mark data as potentially stale when instance changes
-  // Don't immediately clear torrentCounts/categories/tags to prevent showing 0 values
-  useEffect(() => {
-    setSelectedTorrent(null) // Clear selected torrent immediately
-    // Note: We keep torrentCounts/categories/tags until new data arrives to prevent flickering zeros
-    // The TorrentTableOptimized callback will only update when complete data is available
+  const handleFilteredDataUpdate = useCallback((_torrents: Torrent[], _total: number, counts?: TorrentCounts, categoriesData?: Record<string, Category>, tagsData?: string[], subcategoriesEnabled?: boolean, trackerHealthEnabled?: boolean) => {
+    setLastInstanceId(instanceId)
+
+    if (counts) {
+      const transformedCounts: Record<string, number> = {}
+
+      Object.entries(counts.status || {}).forEach(([status, count]) => {
+        transformedCounts[`status:${status}`] = count as number
+      })
+
+      Object.entries(counts.categories || {}).forEach(([category, count]) => {
+        transformedCounts[`category:${category}`] = count as number
+      })
+
+      Object.entries(counts.tags || {}).forEach(([tag, count]) => {
+        transformedCounts[`tag:${tag}`] = count as number
+      })
+
+      Object.entries(counts.trackers || {}).forEach(([tracker, count]) => {
+        transformedCounts[`tracker:${tracker}`] = count as number
+      })
+
+      transformedCounts.filtered = _total
+
+      setTorrentCounts(transformedCounts)
+
+      if (counts.categorySizes) {
+        setCategorySizes(counts.categorySizes)
+      }
+      if (counts.tagSizes) {
+        setTagSizes(counts.tagSizes)
+      }
+    }
+
+    if (categoriesData !== undefined) {
+      setCategories(categoriesData)
+    }
+    if (tagsData !== undefined) {
+      setTags(tagsData)
+    }
+
+    if (subcategoriesEnabled !== undefined) {
+      setUseSubcategories(subcategoriesEnabled)
+    }
+    if (trackerHealthEnabled !== undefined) {
+      setSupportsTrackerHealth(trackerHealthEnabled)
+    }
   }, [instanceId])
 
-  // Reset details collapse state when selected torrent changes
   useEffect(() => {
-    setDetailsCollapsed(false)
-  }, [selectedTorrent?.hash])
-
-  // Filter hover popover: listen for show/hide events from the header filter button
-  useEffect(() => {
+    const handleOpenMobile = () => setMobileFilterOpen(true)
     const handleShow = (e: Event) => {
       const custom = e as CustomEvent<{ x: number; y: number }>
       clearTimeout(filterHoverTimeoutRef.current)
@@ -401,83 +426,15 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         }, 150)
       }, 300)
     }
+    window.addEventListener("qui-open-mobile-filters", handleOpenMobile)
     window.addEventListener("qui-filter-hover-show", handleShow)
     window.addEventListener("qui-filter-hover-hide", handleHide)
     return () => {
+      window.removeEventListener("qui-open-mobile-filters", handleOpenMobile)
       window.removeEventListener("qui-filter-hover-show", handleShow)
       window.removeEventListener("qui-filter-hover-hide", handleHide)
       clearTimeout(filterHoverTimeoutRef.current)
     }
-  }, [])
-
-  // Callback when filtered data updates - now receives counts, categories, tags, and useSubcategories from backend
-  const handleFilteredDataUpdate = useCallback((_torrents: Torrent[], _total: number, counts?: TorrentCounts, categoriesData?: Record<string, Category>, tagsData?: string[], subcategoriesEnabled?: boolean, trackerHealthEnabled?: boolean) => {
-    // Update the last instance ID when we receive new data
-    setLastInstanceId(instanceId)
-
-    if (counts) {
-      // Transform backend counts to match the expected format for FilterSidebar
-      const transformedCounts: Record<string, number> = {}
-
-      // Add status counts
-      Object.entries(counts.status || {}).forEach(([status, count]) => {
-        transformedCounts[`status:${status}`] = count as number
-      })
-
-      // Add category counts
-      Object.entries(counts.categories || {}).forEach(([category, count]) => {
-        transformedCounts[`category:${category}`] = count as number
-      })
-
-      // Add tag counts
-      Object.entries(counts.tags || {}).forEach(([tag, count]) => {
-        transformedCounts[`tag:${tag}`] = count as number
-      })
-
-      // Add tracker counts
-      Object.entries(counts.trackers || {}).forEach(([tracker, count]) => {
-        transformedCounts[`tracker:${tracker}`] = count as number
-      })
-
-      // Add filtered total count for cross-seed display
-      transformedCounts.filtered = _total
-
-      setTorrentCounts(transformedCounts)
-
-      // Store size data for sidebar display
-      if (counts.categorySizes) {
-        setCategorySizes(counts.categorySizes)
-      }
-      if (counts.tagSizes) {
-        setTagSizes(counts.tagSizes)
-      }
-    }
-
-    // Store categories and tags only when new data arrives; preserve previous values during pagination fetches
-    if (categoriesData !== undefined) {
-      setCategories(categoriesData)
-    }
-    if (tagsData !== undefined) {
-      setTags(tagsData)
-    }
-
-    // Update subcategories flag when provided
-    if (subcategoriesEnabled !== undefined) {
-      setUseSubcategories(subcategoriesEnabled)
-    }
-    if (trackerHealthEnabled !== undefined) {
-      setSupportsTrackerHealth(trackerHealthEnabled)
-    }
-  }, [instanceId])
-
-  // Calculate total active filters for badge
-  // Count exists but badge is now handled in header (not used here)
-
-  // Listen for header mobile filter button click
-  useEffect(() => {
-    const handler = () => setMobileFilterOpen(true)
-    window.addEventListener("qui-open-mobile-filters", handler)
-    return () => window.removeEventListener("qui-open-mobile-filters", handler)
   }, [])
 
   useEffect(() => {
@@ -486,34 +443,26 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
     }
   }, [isMobile, selectedTorrent])
 
-  // Auto-expand details panel when a torrent is selected on desktop
   useEffect(() => {
     if (!isMobile && selectedTorrent && detailsPanelReady && detailsPanelRef.current?.isCollapsed()) {
       detailsPanelRef.current.expand()
     }
   }, [detailsPanelReady, detailsPanelRef, selectedTorrent, isMobile])
 
-  // Unified Escape handler: close panel and clear selection atomically
-  useEffect(() => {
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key !== "Escape") return
-      if (e.defaultPrevented) return
-
-      // Skip if a dialog is open (dialogs handle their own Escape)
-      if (document.querySelector("[role=\"dialog\"]")) return
-
-      e.preventDefault()
-
-      // Close panel and clear selection in one action
-      setSelectedTorrent(null)
-      dispatchSelection({ type: "clear" })
-    }
-
-    window.addEventListener("keydown", handleEscape)
-    return () => window.removeEventListener("keydown", handleEscape)
+  const clearListSelection = useCallback(() => {
+    setSelectedTorrent(null)
+    dispatchSelection({ type: "clear" })
   }, [dispatchSelection])
+  const clearListSearch = useCallback(() => {
+    navigateWithSearch({ navigate, search: { ...routeSearch, q: undefined }, replace: true })
+  }, [navigate, routeSearch])
+  useTorrentListEscape({
+    hasSelection: selectedTorrent !== null || hasSelection(selection),
+    hasSearch: Boolean(routeSearch?.q),
+    clearSelection: clearListSelection,
+    clearSearch: clearListSearch,
+  })
 
-  // Close the mobile filters sheet when viewport switches to desktop layout
   useEffect(() => {
     if (!isMobile) {
       setMobileFilterOpen(false)
@@ -522,7 +471,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
 
   return (
     <div className="flex h-full relative">
-      {/* Desktop Sidebar - slides in on tablet/desktop */}
       <div
         className={cn(
           "hidden md:flex shrink-0 h-full overflow-hidden transition-[flex-basis,width] duration-300 ease-in-out",
@@ -559,7 +507,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         </div>
       </div>
 
-      {/* Mobile Filter Sheet */}
       <Sheet open={mobileFilterOpen} onOpenChange={setMobileFilterOpen}>
         <SheetContent
           side="left"
@@ -598,10 +545,7 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         </SheetContent>
       </Sheet>
 
-      {/* Main content */}
       <div className="flex-1 flex flex-col min-w-0">
-        {/* Desktop: Resizable vertical layout with bottom details panel */}
-        {/* Use React conditional rendering to avoid duplicate dialogs */}
         {!isMobile && (
           <div className="flex flex-col h-full">
             {spreadsheetDisguise && <SpreadsheetFormulaBar />}
@@ -623,6 +567,8 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
                     filters={filters}
                     selectedTorrent={renderedSelectedTorrent}
                     onTorrentSelect={handleTorrentSelect}
+                    revealTorrent={revealTorrent}
+                    onRevealDone={handleRevealDone}
                     addTorrentModalOpen={isAddTorrentModalOpen}
                     onAddTorrentModalChange={handleAddTorrentModalChange}
                     onFilteredDataUpdate={handleFilteredDataUpdate}
@@ -651,12 +597,10 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
                         return
                       }
                       if (panelSize.asPercentage <= 0 || panelSize.inPixels <= 0) {
-                        // When user collapses the panel, deselect the torrent
                         setSelectedTorrent(null)
                       }
                     }}
                   >
-                    {/* Marker so the table's arrow-key navigation leaves focus inside the panel alone. */}
                     <div
                       className={cn("border-t bg-background", detailsCollapsed ? "h-auto" : "h-full")}
                       data-torrent-details-panel
@@ -669,7 +613,7 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
                         layout="horizontal"
                         onClose={() => setSelectedTorrent(null)}
                         onNavigateToTorrent={handleNavigateToTorrent}
-                        onCollapsedChange={setDetailsCollapsed}
+                        onCollapsedChange={handleDetailsCollapsedChange}
                       />
                     </div>
                   </ResizablePanel>
@@ -681,7 +625,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
           </div>
         )}
 
-        {/* Mobile: Full height table with Sheet overlay */}
         {isMobile && (
           <div className="flex flex-col h-full px-4">
             <TorrentTableResponsive
@@ -698,7 +641,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
             />
           </div>
         )}
-        {/* Desktop Filter Hover Popover */}
         {filterHoverOpen && !isMobile && (
           <div
             className="fixed z-50 hidden md:block"
@@ -725,6 +667,7 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
               <FilterSidebar
                 key={`filter-hover-${instanceId}`}
                 instanceId={instanceId}
+                instanceIds={unifiedScopeInstanceIds}
                 readOnly={isAllInstances}
                 supportsTrackerHealth={isAllInstances ? supportsTrackerHealth : undefined}
                 selectedFilters={filters}
@@ -744,7 +687,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         )}
       </div>
 
-      {/* Mobile Details Sheet - only renders on mobile */}
       {isMobile && (
         <Sheet
           open={!!renderedSelectedTorrent}
@@ -756,7 +698,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         >
           <SheetContent
             side="right"
-            // The content takes focus on open, before its controls load: no ring on it
             className="w-full p-0 gap-0 outline-none ease-out data-[state=open]:duration-200 data-[state=closed]:duration-150"
             hideClose
             {...swipeToClose}
@@ -781,7 +722,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         </Sheet>
       )}
 
-      {/* Torrent Creator Dialog */}
       {!isAllInstances && instance?.clientType === "qbittorrent" && (
         <TorrentCreatorDialog
           instanceId={instanceId}
@@ -790,7 +730,6 @@ export function Torrents({ instanceId, instanceName, isAllInstancesView = false,
         />
       )}
 
-      {/* Torrent Creation Tasks Modal */}
       {!isAllInstances && (
         <Dialog open={isTasksModalOpen} onOpenChange={handleTasksModalChange}>
           <DialogContent className="w-full sm:max-w-screen-sm md:max-w-screen-md lg:max-w-screen-xl xl:max-w-screen-xl max-h-[85vh] overflow-hidden flex flex-col">

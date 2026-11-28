@@ -3,37 +3,24 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { useCallback, useMemo, useSyncExternalStore } from "react"
+import { useCallback, useMemo } from "react"
+import { useClientSetting } from "@/lib/client-settings"
 import { encodeUnifiedInstanceIds, parseUnifiedInstanceIds } from "@/lib/instances"
 
 const STORAGE_KEY = "qui-bulk-add-torrent-instances"
-const CHANGE_EVENT = "qui-bulk-add-torrent-instances-changed"
 
-function subscribe(callback: () => void): () => void {
-  const handleStorage = (event: StorageEvent) => {
-    if (event.key === STORAGE_KEY) callback()
-  }
-  window.addEventListener("storage", handleStorage)
-  window.addEventListener(CHANGE_EVENT, callback as EventListener)
-  return () => {
-    window.removeEventListener("storage", handleStorage)
-    window.removeEventListener(CHANGE_EVENT, callback as EventListener)
-  }
-}
-
-function getSnapshot(): string {
-  try {
-    return localStorage.getItem(STORAGE_KEY) ?? ""
-  } catch {
-    return ""
-  }
-}
+const parseRaw = (raw: string): string => raw
+const serializeRaw = (value: string): string => value
 
 export function usePersistedBulkAddTorrentInstances(): [
   readonly number[],
   (ids: readonly number[]) => void
 ] {
-  const storedString = useSyncExternalStore(subscribe, getSnapshot)
+  const [storedString, setStoredString] = useClientSetting<string>(STORAGE_KEY, {
+    defaultValue: "",
+    parse: parseRaw,
+    serialize: serializeRaw,
+  })
 
   const persistedIds = useMemo(
     () => parseUnifiedInstanceIds(storedString),
@@ -41,18 +28,8 @@ export function usePersistedBulkAddTorrentInstances(): [
   )
 
   const saveSelection = useCallback((ids: readonly number[]) => {
-    try {
-      const encoded = encodeUnifiedInstanceIds(ids)
-      if (encoded) {
-        localStorage.setItem(STORAGE_KEY, encoded)
-      } else {
-        localStorage.removeItem(STORAGE_KEY)
-      }
-      window.dispatchEvent(new Event(CHANGE_EVENT))
-    } catch (error) {
-      console.error("Failed to save bulk add torrent instance selection:", error)
-    }
-  }, [])
+    setStoredString(encodeUnifiedInstanceIds(ids) ?? "")
+  }, [setStoredString])
 
   return [persistedIds, saveSelection]
 }

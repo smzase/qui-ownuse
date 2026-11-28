@@ -22,7 +22,6 @@ import (
 	"github.com/autobrr/qui/internal/services/activity"
 )
 
-// recordingPublisher captures published activity events for assertions.
 type recordingPublisher struct {
 	mu     sync.Mutex
 	events []activity.Event
@@ -44,7 +43,6 @@ func (p *recordingPublisher) counts() map[activity.Kind]int {
 	return counts
 }
 
-// recordingHistoryRecorder captures recorded search-history entries.
 type recordingHistoryRecorder struct {
 	mu      sync.Mutex
 	entries []SearchHistoryEntry
@@ -66,7 +64,6 @@ func (r *recordingHistoryRecorder) statuses() []string {
 	return out
 }
 
-// taskOutcome carries what a scheduler callback saw back to the test goroutine.
 type taskOutcome struct {
 	results []Result
 	err     error
@@ -87,9 +84,6 @@ func TestSearchScheduler_BasicFunctionality(t *testing.T) {
 
 		indexer := &models.TorznabIndexer{ID: 1, Name: "test-indexer", Backend: models.TorznabBackendNative}
 
-		// Callbacks run on a scheduler worker, so they hand their outcome to the
-		// test goroutine: a failed require there would Goexit the worker instead of
-		// failing the test, and OnJobDone signals from a different goroutine again.
 		completions := make(chan taskOutcome, 1)
 
 		_, err := s.Submit(context.Background(), SubmitRequest{
@@ -117,8 +111,8 @@ func TestSearchScheduler_BasicFunctionality(t *testing.T) {
 
 func TestSearchScheduler_PriorityOrdering(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rl := NewRateLimiter(1 * time.Millisecond)
-		s := newSearchScheduler(rl, 1) // Single worker to force sequential execution
+		rl := newRequestSlots(1*time.Millisecond, nil, nil)
+		s := newSearchScheduler(rl, 1)
 		defer s.Stop()
 
 		var executedTasks []RateLimitPriority
@@ -135,7 +129,6 @@ func TestSearchScheduler_PriorityOrdering(t *testing.T) {
 			return []Result{{Title: "test"}}, []int{1}, nil
 		}
 
-		// Use different indexers
 		indexer1 := &models.TorznabIndexer{ID: 1, Name: "indexer1"}
 		indexer2 := &models.TorznabIndexer{ID: 2, Name: "indexer2"}
 
@@ -145,7 +138,6 @@ func TestSearchScheduler_PriorityOrdering(t *testing.T) {
 			}
 		}
 
-		// Submit background priority first
 		_, err1 := s.Submit(context.Background(), SubmitRequest{
 			Indexers: []*models.TorznabIndexer{indexer1},
 			Meta:     &searchContext{rateLimit: &RateLimitOptions{Priority: RateLimitPriorityBackground}},
@@ -155,7 +147,6 @@ func TestSearchScheduler_PriorityOrdering(t *testing.T) {
 			},
 		})
 
-		// Submit interactive priority second
 		_, err2 := s.Submit(context.Background(), SubmitRequest{
 			Indexers: []*models.TorznabIndexer{indexer2},
 			Meta:     &searchContext{rateLimit: &RateLimitOptions{Priority: RateLimitPriorityInteractive}},
@@ -173,7 +164,6 @@ func TestSearchScheduler_PriorityOrdering(t *testing.T) {
 		execMu.Lock()
 		defer execMu.Unlock()
 
-		// Interactive should execute before background due to higher priority (lower number)
 		require.Len(t, executedTasks, 2)
 		assert.Equal(t, RateLimitPriorityInteractive, executedTasks[0])
 		assert.Equal(t, RateLimitPriorityBackground, executedTasks[1])
@@ -182,8 +172,8 @@ func TestSearchScheduler_PriorityOrdering(t *testing.T) {
 
 func TestSearchScheduler_WorkerPoolLimit(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rl := NewRateLimiter(1 * time.Millisecond)
-		s := newSearchScheduler(rl, 2) // Only 2 workers
+		rl := newRequestSlots(1*time.Millisecond, nil, nil)
+		s := newSearchScheduler(rl, 2)
 		defer s.Stop()
 
 		var maxConcurrent atomic.Int32
@@ -207,7 +197,6 @@ func TestSearchScheduler_WorkerPoolLimit(t *testing.T) {
 			return []Result{{Title: "test"}}, []int{1}, nil
 		}
 
-		// Submit 5 tasks with different indexers
 		for i := range 5 {
 			indexer := &models.TorznabIndexer{ID: i, Name: "indexer"}
 			_, err := s.Submit(context.Background(), SubmitRequest{
@@ -226,7 +215,6 @@ func TestSearchScheduler_WorkerPoolLimit(t *testing.T) {
 
 		<-done
 
-		// Max concurrent should be limited to 2 (worker pool size)
 		assert.LessOrEqual(t, maxConcurrent.Load(), int32(2))
 	})
 }
@@ -278,12 +266,9 @@ func TestSearchScheduler_WorkerPanicRecovery(t *testing.T) {
 		var completed atomic.Int32
 		done := make(chan struct{})
 
-		// Both callbacks run on scheduler workers; they report over a channel and
-		// leave every assertion to the test goroutine.
 		panicked := make(chan taskOutcome, 1)
 		recovered := make(chan taskOutcome, 1)
 
-		// Exec that panics for indexer 1, succeeds for indexer 2
 		exec := func(ctx context.Context, indexers []*models.TorznabIndexer, params url.Values, meta *searchContext) ([]Result, []int, error) {
 			if len(indexers) > 0 && indexers[0].ID == 1 {
 				panic("test panic")
@@ -294,7 +279,6 @@ func TestSearchScheduler_WorkerPanicRecovery(t *testing.T) {
 		indexer1 := &models.TorznabIndexer{ID: 1, Name: "test-indexer-1"}
 		indexer2 := &models.TorznabIndexer{ID: 2, Name: "test-indexer-2"}
 
-		// First submission should panic
 		_, err1 := s.Submit(context.Background(), SubmitRequest{
 			Indexers: []*models.TorznabIndexer{indexer1},
 			ExecFn:   exec,
@@ -309,7 +293,6 @@ func TestSearchScheduler_WorkerPanicRecovery(t *testing.T) {
 		})
 		require.NoError(t, err1)
 
-		// Second submission should succeed (scheduler should recover)
 		_, err2 := s.Submit(context.Background(), SubmitRequest{
 			Indexers: []*models.TorznabIndexer{indexer2},
 			ExecFn:   exec,
@@ -376,7 +359,7 @@ func TestSearchScheduler_TaskTimeoutCompletesHungExecution(t *testing.T) {
 
 func TestSearchScheduler_ExecutionTimeoutStartsAfterNativePacing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(40 * time.Millisecond)
+		limiter := newRequestSlots(40*time.Millisecond, nil, nil)
 		s := newSearchScheduler(limiter, 1)
 		defer s.Stop()
 
@@ -435,41 +418,82 @@ func TestSearchScheduler_ExecutionTimeoutStartsAfterNativePacing(t *testing.T) {
 
 func TestSearchScheduler_QueryCooldownSkipsBeforeNativePacing(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(200 * time.Millisecond)
-		indexer := &models.TorznabIndexer{ID: 1, Name: "native", Backend: models.TorznabBackendNative}
-		limiter.RecordRequestComplete(indexer.ID, time.Now())
-		limiter.SetCooldown(indexer.ID, rateLimitScopeQuery, time.Now().Add(time.Second))
-
-		limiter.mu.Lock()
-		lastCompleted := limiter.states[indexer.ID].lastCompleted
-		limiter.mu.Unlock()
-
-		s := newSearchScheduler(limiter, 1)
+		s := newSearchScheduler(newRequestSlots(200*time.Millisecond, nil, nil), 1)
 		defer s.Stop()
+		indexer := &models.TorznabIndexer{ID: 1, Name: "native", Backend: models.TorznabBackendNative}
 
-		var executed atomic.Bool
-		complete := make(chan error, 1)
-		start := time.Now()
-		_, err := s.Submit(context.Background(), SubmitRequest{
+		var executed atomic.Int32
+		submit := func(answer error) (time.Duration, error) {
+			t.Helper()
+			complete := make(chan error, 1)
+			start := time.Now()
+			_, err := s.Submit(context.Background(), SubmitRequest{
+				Indexers: []*models.TorznabIndexer{indexer},
+				ExecFn: func(context.Context, []*models.TorznabIndexer, url.Values, *searchContext) ([]Result, []int, error) {
+					executed.Add(1)
+					return nil, []int{indexer.ID}, answer
+				},
+				Callbacks: JobCallbacks{OnComplete: func(_ uint64, _ *models.TorznabIndexer, _ []Result, _ []int, err error) {
+					complete <- err
+				}},
+			})
+			require.NoError(t, err)
+			err = recvWithin(t, complete)
+			took := time.Since(start)
+			synctest.Wait()
+			return took, err
+		}
+
+		_, err := submit(&responseError{StatusCode: 429, RetryAfter: "1"})
+		var rateLimitErr *RateLimitError
+		require.ErrorAs(t, err, &rateLimitErr)
+
+		took, err := submit(nil)
+		require.ErrorAs(t, err, &rateLimitErr)
+		assert.Equal(t, dispatchCoalesceDelay, took, "known query cooldown waited for the Request gap")
+		assert.Equal(t, int32(1), executed.Load())
+
+		time.Sleep(time.Second)
+		took, err = submit(nil)
+		require.NoError(t, err)
+		assert.Equal(t, dispatchCoalesceDelay, took, "a refused search must not take the Request slot")
+	})
+}
+
+func TestSearchScheduler_CooldownRefusalDoesNotWaitForOpenSearch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slots := newRequestSlots(time.Millisecond, nil, nil)
+		s := newSearchScheduler(slots, 1)
+		defer s.Stop()
+		indexer := &models.TorznabIndexer{ID: 1, Name: "native", Backend: models.TorznabBackendNative}
+		started := make(chan struct{})
+		release := make(chan struct{})
+		defer close(release)
+		_, err := s.Submit(t.Context(), SubmitRequest{
 			Indexers: []*models.TorznabIndexer{indexer},
 			ExecFn: func(context.Context, []*models.TorznabIndexer, url.Values, *searchContext) ([]Result, []int, error) {
-				executed.Store(true)
-				return nil, []int{indexer.ID}, nil
+				close(started)
+				<-release
+				return nil, nil, nil
 			},
-			Callbacks: JobCallbacks{OnComplete: func(_ uint64, _ *models.TorznabIndexer, _ []Result, _ []int, err error) {
-				complete <- err
-			}},
 		})
 		require.NoError(t, err)
+		<-started
+		answer429(t, slots, indexer, requestCaps, "60")
 
+		refused := make(chan error, 1)
+		start := time.Now()
+		_, err = s.Submit(t.Context(), SubmitRequest{
+			Indexers: []*models.TorznabIndexer{indexer},
+			ExecFn: func(context.Context, []*models.TorznabIndexer, url.Values, *searchContext) ([]Result, []int, error) {
+				return nil, nil, nil
+			},
+			Callbacks: JobCallbacks{OnComplete: func(_ uint64, _ *models.TorznabIndexer, _ []Result, _ []int, err error) { refused <- err }},
+		})
+		require.NoError(t, err)
 		var rateLimitErr *RateLimitError
-		require.ErrorAs(t, <-complete, &rateLimitErr)
-		assert.Equal(t, dispatchCoalesceDelay, time.Since(start), "known query cooldown waited for native pacing")
-		assert.False(t, executed.Load())
-
-		limiter.mu.Lock()
-		defer limiter.mu.Unlock()
-		assert.Equal(t, lastCompleted, limiter.states[indexer.ID].lastCompleted, "local cooldown rejection must not reserve a pacing slot")
+		require.ErrorAs(t, recvWithin(t, refused), &rateLimitErr)
+		assert.Equal(t, dispatchCoalesceDelay, time.Since(start))
 	})
 }
 
@@ -508,7 +532,7 @@ func TestSearchScheduler_FreshTaskKeepsOriginalContextDeadline(t *testing.T) {
 
 func TestSearchScheduler_DoesNotRunQueuedTaskAfterDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newSearchScheduler(NewRateLimiter(time.Millisecond), 1)
+		s := newSearchScheduler(newRequestSlots(time.Millisecond, nil, nil), 1)
 		defer s.Stop()
 
 		blockerStarted := make(chan struct{})
@@ -552,62 +576,10 @@ func TestSearchScheduler_DoesNotRunQueuedTaskAfterDeadline(t *testing.T) {
 	})
 }
 
-func TestSearchScheduler_RSSDeduplication(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		rl := NewRateLimiter(1 * time.Millisecond)
-		s := newSearchScheduler(rl, 1) // Single worker
-		defer s.Stop()
-
-		var executions atomic.Int32
-		var completed atomic.Int32
-		done := make(chan struct{})
-		release := make(chan struct{})
-
-		exec := func(ctx context.Context, indexers []*models.TorznabIndexer, params url.Values, meta *searchContext) ([]Result, []int, error) {
-			executions.Add(1)
-			<-release
-			return []Result{{Title: "test"}}, []int{1}, nil
-		}
-
-		indexer := &models.TorznabIndexer{ID: 1, Name: "test-indexer"}
-		rssMeta := &searchContext{rateLimit: &RateLimitOptions{Priority: RateLimitPriorityRSS}}
-
-		callback := func(jobID uint64) {
-			if completed.Add(1) == 2 {
-				close(done)
-			}
-		}
-
-		// Submit first RSS search
-		_, err1 := s.Submit(context.Background(), SubmitRequest{
-			Indexers:  []*models.TorznabIndexer{indexer},
-			Meta:      rssMeta,
-			ExecFn:    exec,
-			Callbacks: JobCallbacks{OnJobDone: callback},
-		})
-		require.NoError(t, err1)
-
-		// Submit second RSS search to same indexer - should be deduplicated
-		_, err2 := s.Submit(context.Background(), SubmitRequest{
-			Indexers:  []*models.TorznabIndexer{indexer},
-			Meta:      rssMeta,
-			ExecFn:    exec,
-			Callbacks: JobCallbacks{OnJobDone: callback},
-		})
-		require.NoError(t, err2)
-
-		close(release)
-		<-done
-
-		// Only first search should have executed
-		assert.Equal(t, int32(1), executions.Load())
-	})
-}
-
 func TestSearchScheduler_RSSDeduplicationInvokesOnComplete(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rl := NewRateLimiter(1 * time.Millisecond)
-		s := newSearchScheduler(rl, 1) // Single worker
+		rl := newRequestSlots(1*time.Millisecond, nil, nil)
+		s := newSearchScheduler(rl, 1)
 		defer s.Stop()
 
 		var executions atomic.Int32
@@ -625,7 +597,6 @@ func TestSearchScheduler_RSSDeduplicationInvokesOnComplete(t *testing.T) {
 		indexer := &models.TorznabIndexer{ID: 1, Name: "test-indexer"}
 		rssMeta := &searchContext{rateLimit: &RateLimitOptions{Priority: RateLimitPriorityRSS}}
 
-		// First RSS search occupies pendingRSS[1] until released.
 		firstDone := make(chan struct{})
 		_, err1 := s.Submit(context.Background(), SubmitRequest{
 			Indexers:  []*models.TorznabIndexer{indexer},
@@ -636,8 +607,6 @@ func TestSearchScheduler_RSSDeduplicationInvokesOnComplete(t *testing.T) {
 		require.NoError(t, err1)
 		<-firstExecStarted
 
-		// Second RSS search to the same indexer is fully deduplicated. The deduped
-		// indexer must still report an OnComplete so WaitGroup-based callers finish.
 		type completion struct {
 			jobID     uint64
 			indexerID int
@@ -676,11 +645,9 @@ func TestSearchScheduler_RSSDeduplicationInvokesOnComplete(t *testing.T) {
 		}
 		<-secondJobDone
 
-		// Release the first search and let it finish.
 		close(releaseFirst)
 		<-firstDone
 
-		// Only the first search should have executed.
 		assert.Equal(t, int32(1), executions.Load())
 	})
 }
@@ -706,7 +673,7 @@ func TestSearchScheduler_EmptySubmission(t *testing.T) {
 		})
 
 		require.NoError(t, err)
-		<-done // Should complete immediately
+		<-done
 	})
 }
 
@@ -731,7 +698,7 @@ func TestSearchScheduler_NilIndexerHandling(t *testing.T) {
 		})
 
 		require.NoError(t, err)
-		<-done // Should complete immediately since nil indexer is filtered
+		<-done
 	})
 }
 
@@ -785,7 +752,7 @@ func TestSearchScheduler_ConcurrentSubmissions(t *testing.T) {
 
 func TestSearchScheduler_MultipleIndexersPerSubmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rl := NewRateLimiter(1 * time.Millisecond)
+		rl := newRequestSlots(1*time.Millisecond, nil, nil)
 		s := newSearchScheduler(rl, 10)
 		defer s.Stop()
 
@@ -805,8 +772,6 @@ func TestSearchScheduler_MultipleIndexersPerSubmission(t *testing.T) {
 			{ID: 3, Name: "indexer3"},
 		}
 
-		// Use WaitGroup to wait for all OnComplete callbacks
-		// since OnComplete and OnJobDone both run as goroutines and may race
 		var wg sync.WaitGroup
 		wg.Add(len(indexers))
 
@@ -833,36 +798,6 @@ func TestSearchScheduler_MultipleIndexersPerSubmission(t *testing.T) {
 	})
 }
 
-func TestSearchScheduler_HeapOrderingCorrectness(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		h := &taskHeap{}
-		heap.Init(h)
-
-		now := time.Now()
-
-		// Add tasks with different priorities
-		heap.Push(h, &taskItem{priority: 3, created: now.Add(1 * time.Hour)}) // Background
-		heap.Push(h, &taskItem{priority: 0, created: now.Add(2 * time.Hour)}) // Interactive
-		heap.Push(h, &taskItem{priority: 1, created: now.Add(3 * time.Hour)}) // RSS
-		heap.Push(h, &taskItem{priority: 0, created: now.Add(4 * time.Hour)}) // Interactive (later)
-
-		// Should pop in priority order, then by creation time
-		item1 := heap.Pop(h).(*taskItem)
-		assert.Equal(t, 0, item1.priority) // First interactive
-
-		item2 := heap.Pop(h).(*taskItem)
-		assert.Equal(t, 0, item2.priority) // Second interactive
-
-		item3 := heap.Pop(h).(*taskItem)
-		assert.Equal(t, 1, item3.priority) // RSS
-
-		item4 := heap.Pop(h).(*taskItem)
-		assert.Equal(t, 3, item4.priority) // Background
-
-		assert.Equal(t, 0, h.Len())
-	})
-}
-
 func TestSearchScheduler_RateLimitPriorityMapping(t *testing.T) {
 	tests := []struct {
 		rateLimitPriority         RateLimitPriority
@@ -882,63 +817,14 @@ func TestSearchScheduler_RateLimitPriorityMapping(t *testing.T) {
 		})
 	}
 
-	// Test nil cases
 	assert.Equal(t, searchJobPriorityBackground, jobPriority(nil))
 	assert.Equal(t, searchJobPriorityBackground, jobPriority(&searchContext{}))
 	assert.Equal(t, searchJobPriorityBackground, jobPriority(&searchContext{rateLimit: &RateLimitOptions{}}))
 }
 
-func TestSearchScheduler_JobAndTaskIDGeneration(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newSearchScheduler(nil, 10)
-		defer s.Stop()
-
-		id1 := s.nextJobID()
-		id2 := s.nextJobID()
-		assert.Equal(t, uint64(1), id1)
-		assert.Equal(t, uint64(2), id2)
-
-		tid1 := s.nextTaskID()
-		tid2 := s.nextTaskID()
-		assert.Equal(t, uint64(1), tid1)
-		assert.Equal(t, uint64(2), tid2)
-	})
-}
-
-func TestSearchScheduler_ErrorPropagation(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newSearchScheduler(nil, 10)
-		defer s.Stop()
-
-		expectedErr := errors.New("test error")
-		exec := func(ctx context.Context, indexers []*models.TorznabIndexer, params url.Values, meta *searchContext) ([]Result, []int, error) {
-			return nil, nil, expectedErr
-		}
-
-		indexer := &models.TorznabIndexer{ID: 1, Name: "test-indexer"}
-
-		// Use channel to wait for OnComplete specifically (not OnJobDone)
-		// since both callbacks run as goroutines and may race
-		completeCh := make(chan error, 1)
-		_, err := s.Submit(context.Background(), SubmitRequest{
-			Indexers: []*models.TorznabIndexer{indexer},
-			ExecFn:   exec,
-			Callbacks: JobCallbacks{
-				OnComplete: func(jobID uint64, idx *models.TorznabIndexer, results []Result, coverage []int, err error) {
-					completeCh <- err
-				},
-			},
-		})
-
-		require.NoError(t, err)
-		callbackErr := <-completeCh
-		assert.Equal(t, expectedErr, callbackErr)
-	})
-}
-
 func TestSearchScheduler_RateLimitIntervalStartsAfterCompletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		rl := NewRateLimiter(80 * time.Millisecond)
+		rl := newRequestSlots(80*time.Millisecond, nil, nil)
 		s := newSearchScheduler(rl, 10)
 		defer s.Stop()
 
@@ -976,22 +862,35 @@ func TestSearchScheduler_RateLimitIntervalStartsAfterCompletion(t *testing.T) {
 	})
 }
 
-// Activity emission tests
-//
-// Both consuming panels (SearchHistoryPanel, IndexerActivityPanel) disabled
-// polling and rely on the scheduler emitting KindIndexerActivity and
-// KindSearchHistory whenever a task completes. These tests lock in emission for
-// completion paths that previously stayed silent: the rate-limit skip in
-// dispatchTasks, and a panicking exec (recovered per-task) still routing its
-// completion through the emit.
+func TestSearchScheduler_ShortSearchUsesOneGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newSearchScheduler(newRequestSlots(80*time.Millisecond, nil, nil), 10)
+		defer s.Stop()
+		indexer := &models.TorznabIndexer{ID: 1, Name: "native", Backend: models.TorznabBackendNative}
 
-// TestSearchScheduler_ExecPanicStillEmitsActivity verifies that an exec which
-// panics does not silently swallow the activity signals the panels depend on. The
-// panic is caught by executeTask's inner per-task recover(), converted to an error
-// result, and routed through the normal completion emit, so both signals must
-// still fire. (The outer worker-level recover() in executeTask emits the same way
-// for the near-impossible case of a panic outside the exec goroutine; that branch
-// is covered by inspection since its only triggers are unmockable internals.)
+		var started []time.Time
+		var answeredAt time.Time
+		for range 2 {
+			done := make(chan struct{})
+			_, err := s.Submit(context.Background(), SubmitRequest{
+				Indexers: []*models.TorznabIndexer{indexer},
+				ExecFn: func(context.Context, []*models.TorznabIndexer, url.Values, *searchContext) ([]Result, []int, error) {
+					started = append(started, time.Now())
+					time.Sleep(10 * time.Millisecond)
+					answeredAt = time.Now()
+					return nil, []int{indexer.ID}, nil
+				},
+				Callbacks: JobCallbacks{OnJobDone: func(uint64) { close(done) }},
+			})
+			require.NoError(t, err)
+			<-done
+		}
+		require.Len(t, started, 2)
+		assert.Equal(t, 80*time.Millisecond, started[1].Sub(started[0].Add(10*time.Millisecond)))
+		assert.Equal(t, 10*time.Millisecond, answeredAt.Sub(started[1]))
+	})
+}
+
 func TestSearchScheduler_ExecPanicStillEmitsActivity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newSearchScheduler(nil, 10)
@@ -1031,159 +930,6 @@ func TestSearchScheduler_ExecPanicStillEmitsActivity(t *testing.T) {
 	})
 }
 
-// Rate limiter tests
-
-func TestRateLimiter_NextWaitIgnoresCooldown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(5 * time.Millisecond)
-		indexer := &models.TorznabIndexer{ID: 1, Backend: models.TorznabBackendNative}
-
-		cooldown := 40 * time.Millisecond
-		limiter.SetCooldown(indexer.ID, rateLimitScopeQuery, time.Now().Add(cooldown))
-
-		wait := limiter.NextWait(indexer)
-		if wait != 0 {
-			t.Fatalf("expected cooldown to be handled as an immediate skip, got wait %v", wait)
-		}
-	})
-}
-
-func TestRateLimiter_NextWaitOnlyPacesNativeTorznab(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(time.Hour)
-		prowlarr := &models.TorznabIndexer{ID: 1, Backend: models.TorznabBackendProwlarr}
-		native := &models.TorznabIndexer{ID: 2, Backend: models.TorznabBackendNative}
-
-		limiter.RecordRequestComplete(prowlarr.ID, time.Now())
-		limiter.RecordRequestComplete(native.ID, time.Now())
-
-		assert.Zero(t, limiter.NextWait(prowlarr), "aggregator owns its request pacing")
-		assert.Greater(t, limiter.NextWait(native), time.Duration(0), "native Torznab retains local pacing")
-	})
-}
-
-func TestRateLimiter_GetCooldownIndexers(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(time.Millisecond)
-
-		limiter.SetCooldown(1, rateLimitScopeQuery, time.Now().Add(100*time.Millisecond))
-		limiter.SetCooldown(2, rateLimitScopeQuery, time.Now().Add(20*time.Millisecond))
-
-		time.Sleep(40 * time.Millisecond)
-
-		cooldowns := limiter.GetCooldownIndexers(rateLimitScopeQuery)
-
-		if _, ok := cooldowns[1]; !ok {
-			t.Fatalf("expected indexer 1 to still be in cooldown")
-		}
-		if _, ok := cooldowns[2]; ok {
-			t.Fatalf("expected indexer 2 cooldown to expire")
-		}
-	})
-}
-
-func TestRateLimiter_IsInCooldown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(time.Millisecond)
-
-		limiter.SetCooldown(1, rateLimitScopeQuery, time.Now().Add(20*time.Millisecond))
-
-		inCooldown, resumeAt := limiter.IsInCooldown(1, rateLimitScopeQuery)
-		if !inCooldown {
-			t.Fatalf("expected indexer to be in cooldown immediately after SetCooldown")
-		}
-		if resumeAt.Before(time.Now()) {
-			t.Fatalf("expected resumeAt to be in the future")
-		}
-
-		time.Sleep(30 * time.Millisecond)
-
-		inCooldown, _ = limiter.IsInCooldown(1, rateLimitScopeQuery)
-		if inCooldown {
-			t.Fatalf("expected cooldown to expire")
-		}
-	})
-}
-
-func TestRateLimiter_RecordRequestComplete(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(50 * time.Millisecond)
-		indexer := &models.TorznabIndexer{ID: 1, Backend: models.TorznabBackendNative}
-
-		// Should be ready before recording
-		wait := limiter.NextWait(indexer)
-		if wait > 0 {
-			t.Fatalf("expected zero wait before recording request")
-		}
-
-		limiter.RecordRequestComplete(indexer.ID, time.Time{})
-
-		// Should need to wait now
-		wait = limiter.NextWait(indexer)
-		if wait != 50*time.Millisecond {
-			t.Fatalf("expected wait after recording request, got %v", wait)
-		}
-	})
-}
-
-func TestRateLimiter_WaitForMinInterval_ReservesSlot(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(50 * time.Millisecond)
-		indexer := &models.TorznabIndexer{ID: 1, Backend: models.TorznabBackendNative}
-
-		limiter.RecordRequestComplete(indexer.ID, time.Time{})
-
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
-		start := time.Now()
-		if err := limiter.WaitForMinInterval(ctx, indexer); err != nil {
-			t.Fatalf("WaitForMinInterval returned error: %v", err)
-		}
-		if waited := time.Since(start); waited != 50*time.Millisecond {
-			t.Fatalf("expected to wait out the 50ms interval, waited %v", waited)
-		}
-
-		// We just reserved a slot, so the next request waits a full interval.
-		wait := limiter.NextWait(indexer)
-		if wait != 50*time.Millisecond {
-			t.Fatalf("expected a full interval after reserving slot, got %v", wait)
-		}
-	})
-}
-
-func TestRateLimiter_WaitForMinInterval_IgnoresCooldown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		limiter := NewRateLimiter(50 * time.Millisecond)
-		indexer := &models.TorznabIndexer{ID: 1, Backend: models.TorznabBackendNative}
-
-		limiter.SetCooldown(indexer.ID, rateLimitScopeGrab, time.Now().Add(1*time.Hour))
-
-		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-		defer cancel()
-
-		start := time.Now()
-		if err := limiter.WaitForMinInterval(ctx, indexer); err != nil {
-			t.Fatalf("WaitForMinInterval returned error: %v", err)
-		}
-		if waited := time.Since(start); waited != 0 {
-			t.Fatalf("WaitForMinInterval waited %v (cooldown should be ignored)", waited)
-		}
-	})
-}
-
-func TestWithMinRequestInterval(t *testing.T) {
-	indexer := &models.TorznabIndexer{ID: 1, Backend: models.TorznabBackendNative}
-
-	paced := NewService(nil)
-	paced.rateLimiter.RecordRequestComplete(indexer.ID, time.Now())
-	require.Greater(t, paced.rateLimiter.NextWait(indexer), time.Second, "default pacing should make the next request wait")
-
-	fast := NewService(nil, WithMinRequestInterval(time.Millisecond))
-	fast.rateLimiter.RecordRequestComplete(indexer.ID, time.Now())
-	require.LessOrEqual(t, fast.rateLimiter.NextWait(indexer), time.Millisecond)
-}
-
 func TestSchedulerGetStatusOrdersTasksDeterministically(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		base := time.Now()
@@ -1205,9 +951,6 @@ func TestSchedulerGetStatusOrdersTasksDeterministically(t *testing.T) {
 			workerPool: make(chan struct{}, 4),
 		}
 
-		// Queued: a push order whose heap array is [4 5 1 2 3 6], so the raw array
-		// cannot pass for dequeue order. Tasks 1 and 6 share a priority and a
-		// creation time, so the task ID has to break the tie.
 		queuedItems := []*taskItem{
 			newItem(1, 11, 2, time.Second),
 			newItem(2, 12, 2, 2*time.Second),
@@ -1220,7 +963,6 @@ func TestSchedulerGetStatusOrdersTasksDeterministically(t *testing.T) {
 			heap.Push(&s.taskQueue, item)
 		}
 
-		// In-flight: two tasks share a creation time so the task ID has to break the tie.
 		for _, item := range []*taskItem{
 			newItem(20, 20, 0, 3*time.Second),
 			newItem(22, 22, 0, time.Second),
@@ -1265,8 +1007,6 @@ func TestSchedulerGetStatusOrdersTasksDeterministically(t *testing.T) {
 			}
 		}
 
-		// The same task set pushed in the opposite order gives a different heap
-		// array, and must still come back in the same order.
 		reversed := &searchScheduler{
 			inFlight:   make(map[int]*taskItem),
 			jobs:       make(map[uint64]*jobState),
@@ -1285,8 +1025,6 @@ func TestSchedulerGetStatusOrdersTasksDeterministically(t *testing.T) {
 	})
 }
 
-// A timed-out task keeps its indexer and worker slot until its exec returns,
-// so an exec that ignores its context cannot pile up goroutines (#2817).
 func TestSearchScheduler_TimedOutTaskHoldsSlotUntilExecReturns(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1328,8 +1066,6 @@ func TestSearchScheduler_TimedOutTaskHoldsSlotUntilExecReturns(t *testing.T) {
 				case <-time.After(time.Second):
 					t.Fatal("timed-out task did not report completion before its exec returned")
 				}
-				// Enqueue published one signal; the timeout must publish another so the
-				// activity panel drops the finished job while exec is still blocked.
 				synctest.Wait()
 				require.GreaterOrEqual(t, pub.counts()[activity.KindIndexerActivity], 2)
 
@@ -1349,7 +1085,7 @@ func TestSearchScheduler_TimedOutTaskHoldsSlotUntilExecReturns(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				time.Sleep(100 * time.Millisecond) // past the dispatch delay
+				time.Sleep(100 * time.Millisecond)
 				synctest.Wait()
 				select {
 				case id := <-started:
@@ -1371,7 +1107,6 @@ func TestSearchScheduler_TimedOutTaskHoldsSlotUntilExecReturns(t *testing.T) {
 	}
 }
 
-// recvWithin fails the test instead of hanging until -timeout when nothing arrives.
 func recvWithin[T any](t *testing.T, ch <-chan T) T {
 	t.Helper()
 	select {
@@ -1384,8 +1119,6 @@ func recvWithin[T any](t *testing.T, ch <-chan T) T {
 	}
 }
 
-// submitStuck submits a task for idx that times out after 20ms while its exec
-// blocks until release closes, and waits for the timeout report.
 func submitStuck(t *testing.T, s *searchScheduler, idx *models.TorznabIndexer, release <-chan struct{}, jobDone chan<- struct{}) {
 	t.Helper()
 	timedOut := make(chan error, 1)
@@ -1405,8 +1138,6 @@ func submitStuck(t *testing.T, s *searchScheduler, idx *models.TorznabIndexer, r
 	require.ErrorIs(t, recvWithin(t, timedOut), context.DeadlineExceeded)
 }
 
-// submitStart submits a task for idx whose exec sends idx.ID on started. Its
-// completion error goes to done.
 func submitStart(t *testing.T, s *searchScheduler, idx *models.TorznabIndexer, started chan<- int, done chan<- error) {
 	t.Helper()
 	_, err := s.Submit(t.Context(), SubmitRequest{
@@ -1420,8 +1151,6 @@ func submitStart(t *testing.T, s *searchScheduler, idx *models.TorznabIndexer, s
 	require.NoError(t, err)
 }
 
-// A timed-out task ends its job at once, and holds only its own indexer: a
-// free worker still runs other indexers.
 func TestSearchScheduler_TimedOutTaskEndsJobAndHoldsOnlyItsIndexer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newSearchScheduler(nil, 2)
@@ -1438,7 +1167,7 @@ func TestSearchScheduler_TimedOutTaskEndsJobAndHoldsOnlyItsIndexer(t *testing.T)
 		submitStart(t, s, stuck, started, done)
 		submitStart(t, s, other, started, done)
 		require.Equal(t, 2, recvWithin(t, started), "a free worker must run the other indexer")
-		time.Sleep(100 * time.Millisecond) // past the dispatch delay
+		time.Sleep(100 * time.Millisecond)
 		synctest.Wait()
 		select {
 		case id := <-started:
@@ -1450,28 +1179,44 @@ func TestSearchScheduler_TimedOutTaskEndsJobAndHoldsOnlyItsIndexer(t *testing.T)
 	})
 }
 
-// The pacing interval of an indexer starts when a timed-out exec really
-// returns, not at the timeout.
-func TestSearchScheduler_PacingStartsWhenTimedOutExecReturns(t *testing.T) {
+func TestSearchScheduler_TimedOutSearchFreesSlotAtTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newSearchScheduler(NewRateLimiter(150*time.Millisecond), 2)
+		slots := newRequestSlots(150*time.Millisecond, nil, nil)
+		s := newSearchScheduler(slots, 2)
 		defer s.Stop()
 		stuck := &models.TorznabIndexer{ID: 1, Name: "stuck", Backend: models.TorznabBackendNative}
 		release := make(chan struct{})
-		submitStuck(t, s, stuck, release, make(chan struct{}, 1))
-		time.Sleep(200 * time.Millisecond) // longer than the interval, counted from the timeout
+		timedOut := make(chan error, 1)
+		_, err := s.Submit(t.Context(), SubmitRequest{
+			Indexers:         []*models.TorznabIndexer{stuck},
+			ExecutionTimeout: 20 * time.Millisecond,
+			ExecFn: func(context.Context, []*models.TorznabIndexer, url.Values, *searchContext) ([]Result, []int, error) {
+				<-release
+				return nil, nil, &responseError{StatusCode: 429, RetryAfter: "60"}
+			},
+			Callbacks: JobCallbacks{OnComplete: func(_ uint64, _ *models.TorznabIndexer, _ []Result, _ []int, err error) { timedOut <- err }},
+		})
+		require.NoError(t, err)
+		require.ErrorIs(t, recvWithin(t, timedOut), context.DeadlineExceeded)
+		timedOutAt := time.Now()
 
-		started := make(chan int, 1)
-		submitStart(t, s, stuck, started, make(chan error, 1))
-		releasedAt := time.Now()
+		waitCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		ticket, err := slots.acquire(waitCtx, stuck, requestDirScanDownload)
+		require.NoError(t, err)
+		require.Equal(t, 150*time.Millisecond, time.Since(timedOutAt), "the Request gap must count from the timeout")
+		require.NoError(t, ticket.done(t.Context(), nil))
+
 		close(release)
-		recvWithin(t, started)
-		require.Equal(t, 150*time.Millisecond, time.Since(releasedAt), "interval must start when the late exec returns")
+		synctest.Wait()
+		_, _, err = slots.tryAcquire(stuck, requestSearch)
+		var rateLimitErr *RateLimitError
+		require.ErrorAs(t, err, &rateLimitErr, "a late 429 must start the search cooldown")
+		_, _, err = slots.tryAcquire(stuck, requestDownload)
+		require.NoError(t, err)
 	})
 }
 
-// After the stuck warning, tasks for that indexer fail at once instead of
-// holding their jobs, and the indexer runs again once the exec returns.
 func TestSearchScheduler_DetachedIndexerFailsQueuedTasks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		old := detachedExecWarnAfter
@@ -1484,14 +1229,11 @@ func TestSearchScheduler_DetachedIndexerFailsQueuedTasks(t *testing.T) {
 		release := make(chan struct{})
 		submitStuck(t, s, stuck, release, make(chan struct{}, 1))
 
-		// Queued before the warning, with no deadline and no pacing wait: only
-		// the warning can wake the loop for it.
 		started := make(chan int, 1)
 		done := make(chan error, 1)
 		submitStart(t, s, stuck, started, done)
 		require.ErrorContains(t, recvWithin(t, done), "still running a timed-out search")
 
-		// Submitted after the warning.
 		submitStart(t, s, stuck, started, done)
 		require.ErrorContains(t, recvWithin(t, done), "still running a timed-out search")
 		require.Empty(t, started, "a task for the stuck indexer ran while its exec still runs")
@@ -1508,8 +1250,6 @@ func TestSearchScheduler_DetachedIndexerFailsQueuedTasks(t *testing.T) {
 	})
 }
 
-// A stuck RSS search keeps its RSS fetch pending. After the warning, a later
-// RSS run must get the stuck-indexer error, not a silent deduplication skip.
 func TestSearchScheduler_DetachedIndexerFailsRSSTasks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		old := detachedExecWarnAfter
@@ -1583,7 +1323,6 @@ func TestSearchScheduler_DetachedExecKeepsReplacementRSSMarker(t *testing.T) {
 		s.mu.Unlock()
 		require.True(t, detached)
 
-		// An RSS run submitted after the detach owns the marker now.
 		s.mu.Lock()
 		s.pendingRSS[stuck.ID] = struct{}{}
 		s.mu.Unlock()

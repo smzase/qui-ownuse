@@ -4,19 +4,19 @@
 package arr
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/pkg/stringutils"
 )
 
-// SystemStatusResponse represents the response from /api/v3/system/status (both Sonarr and Radarr)
 type SystemStatusResponse struct {
 	AppName string `json:"appName"`
 	Version string `json:"version"`
 }
 
-// SonarrParseResponse represents the response from Sonarr's /api/v3/parse endpoint
 type SonarrParseResponse struct {
 	Title             string                   `json:"title"`
 	ParsedEpisodeInfo *SonarrParsedEpisodeInfo `json:"parsedEpisodeInfo"`
@@ -24,7 +24,6 @@ type SonarrParseResponse struct {
 	Episodes          []SonarrEpisodeResource  `json:"episodes"`
 }
 
-// SonarrParsedEpisodeInfo contains parsed episode information from Sonarr
 type SonarrParsedEpisodeInfo struct {
 	SeriesTitle       string `json:"seriesTitle"`
 	SeasonNumber      int    `json:"seasonNumber"`
@@ -37,7 +36,6 @@ type SonarrParsedEpisodeInfo struct {
 	IsPossibleSpecial bool   `json:"isPossibleSpecialEpisode"`
 }
 
-// SonarrSeries represents a series in Sonarr (contains external IDs)
 type SonarrSeries struct {
 	ID              int              `json:"id"`
 	Title           string           `json:"title"`
@@ -49,9 +47,6 @@ type SonarrSeries struct {
 	IMDbID          string           `json:"imdbId"`
 }
 
-// SonarrEpisodeResource represents the subset of Sonarr episode fields needed for
-// season counts and the episode map. Sonarr sends absoluteEpisodeNumber as null
-// for shows without absolute numbering.
 type SonarrEpisodeResource struct {
 	ID                    int  `json:"id"`
 	SeasonNumber          int  `json:"seasonNumber"`
@@ -59,15 +54,12 @@ type SonarrEpisodeResource struct {
 	AbsoluteEpisodeNumber *int `json:"absoluteEpisodeNumber"`
 }
 
-// RadarrParseResponse represents the response from Radarr's /api/v3/parse endpoint
 type RadarrParseResponse struct {
 	Title           string                 `json:"title"`
 	ParsedMovieInfo *RadarrParsedMovieInfo `json:"parsedMovieInfo"`
 	Movie           *RadarrMovie           `json:"movie"`
 }
 
-// RadarrParsedMovieInfo contains parsed movie information from Radarr
-// Note: parsedMovieInfo can contain IDs even when movie is nil (extracted from release name)
 type RadarrParsedMovieInfo struct {
 	MovieTitle   string `json:"movieTitle"`
 	Year         int    `json:"year"`
@@ -78,7 +70,6 @@ type RadarrParsedMovieInfo struct {
 	ReleaseHash  string `json:"releaseHash"`
 }
 
-// RadarrMovie represents a movie in Radarr (contains external IDs)
 type RadarrMovie struct {
 	ID              int              `json:"id"`
 	Title           string           `json:"title"`
@@ -89,52 +80,68 @@ type RadarrMovie struct {
 	IMDbID          string           `json:"imdbId"`
 }
 
-// AlternateTitle represents an ARR alternate title. SeasonNumber/SceneSeasonNumber scope
-// the title to a specific season when present; Sonarr uses null or -1 for series-wide
-// titles. Radarr movies never set these (movies have no seasons).
 type AlternateTitle struct {
 	Title             string `json:"title"`
 	SeasonNumber      *int   `json:"seasonNumber"`
 	SceneSeasonNumber *int   `json:"sceneSeasonNumber"`
 }
 
-// seasonScoped reports whether the alternate title names only one season (e.g.
-// "Show 2nd Season") rather than the whole series. Sonarr uses null or -1 for
-// series-wide titles.
 func (a AlternateTitle) seasonScoped() bool {
 	return (a.SeasonNumber != nil && *a.SeasonNumber >= 0) ||
 		(a.SceneSeasonNumber != nil && *a.SceneSeasonNumber >= 0)
 }
 
-// matchesSeason reports whether a season-scoped alternate title names the given season.
-// Only SeasonNumber (Sonarr's numbering) counts: SceneSeasonNumber lives in the
-// release-label domain, where a "Show 2nd Season" alias typically carries
-// sceneSeasonNumber 1, so scene equality would bridge wrong-season aliases onto the
-// pack (a season-2 alias kept for a season-1 lookup). An alias scoped only by scene
-// season therefore matches no season, since its Sonarr season is unknown.
 func (a AlternateTitle) matchesSeason(season int) bool {
 	return a.SeasonNumber != nil && *a.SeasonNumber == season
 }
 
-// ExternalIDsLookupResult contains ARR IDs plus ARR-provided titles for the same
-// content, and the episode map when Sonarr named exactly one absolute-numbered episode.
 type ExternalIDsLookupResult struct {
-	IDs        *models.ExternalIDs
-	Titles     []string
-	EpisodeMap *models.EpisodeMap
+	IDs          *models.ExternalIDs
+	Titles       []string
+	TitleSeasons TitleSeasons
+	EpisodeMap   *models.EpisodeMap
+	Incomplete   bool
 }
 
-// ExtractExternalIDs extracts external IDs from a Sonarr parse response
-func (r *SonarrParseResponse) ExtractExternalIDs() *models.ExternalIDs {
-	result := r.ExtractLookupResult()
-	if result == nil {
+type TitleSeasons map[string][]int
+
+func (s TitleSeasons) Of(title string) (seasons []int, scoped bool) {
+	seasons, scoped = s[titleSeasonKey(title)]
+	return seasons, scoped
+}
+
+func titleSeasonKey(title string) string {
+	return stringutils.NormalizeForMatching(title)
+}
+
+func titleSeasonsFromSeries(series *SonarrSeries) TitleSeasons {
+	if series == nil {
 		return nil
 	}
-	return result.IDs
+	unscoped := map[string]bool{titleSeasonKey(series.Title): true}
+	for _, alternate := range series.AlternateTitles {
+		if !alternate.seasonScoped() {
+			unscoped[titleSeasonKey(alternate.Title)] = true
+		}
+	}
+	var seasons TitleSeasons
+	for _, alternate := range series.AlternateTitles {
+		key := titleSeasonKey(alternate.Title)
+		if key == "" || unscoped[key] {
+			continue
+		}
+		if seasons == nil {
+			seasons = TitleSeasons{}
+		}
+		scope := seasons[key]
+		if season := alternate.SeasonNumber; season != nil && *season >= 0 && !slices.Contains(scope, *season) {
+			scope = append(scope, *season)
+		}
+		seasons[key] = scope
+	}
+	return seasons
 }
 
-// ExtractLookupResult extracts external IDs, title aliases, and the episode map
-// from a Sonarr parse response.
 func (r *SonarrParseResponse) ExtractLookupResult() *ExternalIDsLookupResult {
 	if r == nil {
 		return nil
@@ -146,8 +153,6 @@ func (r *SonarrParseResponse) ExtractLookupResult() *ExternalIDsLookupResult {
 	return result
 }
 
-// episodeMap returns the map only when Sonarr named exactly one episode and it
-// carries an absolute number. Multi-episode and pack releases have no single map.
 func (r *SonarrParseResponse) episodeMap() *models.EpisodeMap {
 	if len(r.Episodes) != 1 || r.Episodes[0].AbsoluteEpisodeNumber == nil {
 		return nil
@@ -166,7 +171,6 @@ func externalIDsFromSonarrSeries(series *SonarrSeries) *models.ExternalIDs {
 	}
 	ids := &models.ExternalIDs{}
 
-	// Extract IDs, treating 0 as "not present"
 	if series.TVDbID > 0 {
 		ids.TVDbID = series.TVDbID
 	}
@@ -199,21 +203,12 @@ func lookupResultFromSonarrSeries(series *SonarrSeries) *ExternalIDsLookupResult
 	}
 
 	return &ExternalIDsLookupResult{
-		IDs:    ids,
-		Titles: titles,
+		IDs:          ids,
+		Titles:       titles,
+		TitleSeasons: titleSeasonsFromSeries(series),
 	}
 }
 
-// ExtractExternalIDs extracts external IDs from a Radarr parse response
-func (r *RadarrParseResponse) ExtractExternalIDs() *models.ExternalIDs {
-	result := r.ExtractLookupResult()
-	if result == nil {
-		return nil
-	}
-	return result.IDs
-}
-
-// ExtractLookupResult extracts external IDs and title aliases from a Radarr parse response.
 func (r *RadarrParseResponse) ExtractLookupResult() *ExternalIDsLookupResult {
 	if r == nil {
 		return nil
@@ -224,7 +219,6 @@ func (r *RadarrParseResponse) ExtractLookupResult() *ExternalIDsLookupResult {
 		ids = &models.ExternalIDs{}
 	}
 
-	// If movie is nil or missing IDs, try parsedMovieInfo (can have IDs from release name)
 	if r.ParsedMovieInfo != nil {
 		if ids.TMDbID == 0 && r.ParsedMovieInfo.TMDbID > 0 {
 			ids.TMDbID = r.ParsedMovieInfo.TMDbID
@@ -299,10 +293,6 @@ func titlesFromSeries(series *SonarrSeries) []string {
 	return titles
 }
 
-// titlesForSeason returns the series title plus the alternate titles usable for the
-// given season: series-wide aliases (romaji/english/abbreviated) and any alias scoped
-// to that season. Aliases scoped to a DIFFERENT season are dropped so, e.g., a
-// "Show 2nd Season" alias cannot bridge season-2 episodes onto a season-1 pack.
 func titlesForSeason(series *SonarrSeries, season int) []string {
 	if series == nil {
 		return nil
@@ -318,17 +308,6 @@ func titlesForSeason(series *SonarrSeries, season int) []string {
 	return titles
 }
 
-// seasonLookupTitles returns titlesForSeason, unless the looked-up release title is
-// itself a season-scoped alias whose Sonarr season is not the one the release labels
-// (e.g. a "Show 2nd Season" pack labeled S01). The pack's numbering is then alias-local,
-// and expanding to the canonical title would bridge wrong-season canonical locals onto
-// it, so alias expansion is suppressed and matching falls back to literal titles.
-//
-// An alias that normalizes to the series title itself (XEM scene mappings often carry
-// the bare canonical title per season, and normalization strips the "♪♪"/"∬"-style
-// punctuation distinguishing sequel titles) carries no season signal: every pack of the
-// show is prefixed by it, so treating it as an alias-titled pack would suppress alias
-// matching for all canonically-titled packs.
 func seasonLookupTitles(series *SonarrSeries, lookupTitle string, season int) []string {
 	if series == nil {
 		return nil
@@ -350,9 +329,6 @@ func seasonLookupTitles(series *SonarrSeries, lookupTitle string, season int) []
 	return titlesForSeason(series, season)
 }
 
-// lookupYearMatches reports whether a candidate's year is compatible with the
-// release's parsed year. Unknown years on either side cannot disprove a match;
-// ±1 absorbs premiere-date vs release-date drift.
 func lookupYearMatches(releaseYear, candidateYear int) bool {
 	if releaseYear <= 0 || candidateYear <= 0 {
 		return true
@@ -361,12 +337,6 @@ func lookupYearMatches(releaseYear, candidateYear int) bool {
 	return diff >= -1 && diff <= 1
 }
 
-// selectRadarrLookupMatch returns the lookup candidate whose title (or original
-// title) matches term after normalization and whose year is compatible with the
-// release's parsed year; nil when none match. Same-title remakes are the wrong-bind
-// hazard here: with a year both sides, the year decides; with no year, prefer the
-// in-library candidate (nonzero id), and refuse an ambiguous multi-candidate set
-// rather than gamble on lookup order — a wrong pick would be cached for 30 days.
 func selectRadarrLookupMatch(term string, year int, movies []RadarrMovie) *RadarrMovie {
 	normalized := normalizeTitleWords(term)
 	if normalized == "" {
@@ -392,9 +362,6 @@ func selectRadarrLookupMatch(term string, year int, movies []RadarrMovie) *Radar
 			matches = append(matches, movie)
 		}
 	}
-	// An exact-year candidate always beats a ±1 one: the tolerance exists for
-	// premiere-date drift of the same work, not to let an adjacent-year remake
-	// win on library membership.
 	if len(exactInLibrary) > 0 {
 		return exactInLibrary[0]
 	}
@@ -405,7 +372,7 @@ func selectRadarrLookupMatch(term string, year int, movies []RadarrMovie) *Radar
 		return inLibrary[0]
 	}
 	if len(inLibrary) > 1 {
-		return nil // two same-title library entries and no year to pick between them
+		return nil
 	}
 	if len(matches) == 1 || (len(matches) > 1 && year > 0) {
 		return matches[0]
@@ -413,7 +380,6 @@ func selectRadarrLookupMatch(term string, year int, movies []RadarrMovie) *Radar
 	return nil
 }
 
-// selectSonarrLookupMatch is selectRadarrLookupMatch for series, matching on title only.
 func selectSonarrLookupMatch(term string, year int, series []SonarrSeries) *SonarrSeries {
 	normalized := normalizeTitleWords(term)
 	if normalized == "" {
@@ -449,7 +415,7 @@ func selectSonarrLookupMatch(term string, year int, series []SonarrSeries) *Sona
 		return inLibrary[0]
 	}
 	if len(inLibrary) > 1 {
-		return nil // two same-title library entries and no year to pick between them
+		return nil
 	}
 	if len(matches) == 1 || (len(matches) > 1 && year > 0) {
 		return matches[0]
@@ -457,8 +423,6 @@ func selectSonarrLookupMatch(term string, year int, series []SonarrSeries) *Sona
 	return nil
 }
 
-// normalizeTitleWords lowercases and reduces a title (or release name) to space-separated
-// alphanumeric words, so "Oshi.no.Ko.2nd.Season.S01..." prefix-matches "Oshi no Ko 2nd Season".
 func normalizeTitleWords(s string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(s) {

@@ -3,7 +3,11 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-import { UnifiedScopeDropdownSection } from "@/components/layout/UnifiedScopeDropdownSection"
+import { openCommandPalette } from "@/components/command-palette/open"
+import { MobileClientsTab } from "@/components/layout/MobileClientsTab"
+import { SystemNoticeMenuItems } from "@/components/layout/SystemNoticeMenuItems"
+import { BetaBadge } from "@/components/transfers/BetaBadge"
+import { SystemNoticeDialog } from "@/components/ui/SystemNotice"
 import { Badge } from "@/components/ui/badge"
 import {
   Dialog,
@@ -15,67 +19,66 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
-  DropdownMenuLabel,
   DropdownMenuSeparator,
   DropdownMenuSub,
   DropdownMenuSubContent,
   DropdownMenuSubTrigger,
   DropdownMenuTrigger
 } from "@/components/ui/dropdown-menu"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
 import { getThemeById, themes } from "@/config/themes"
 import { useMobileScroll } from "@/contexts/MobileScrollContext"
 import { useTorrentSelectionContext } from "@/contexts/TorrentSelectionContext"
 import { useAuth } from "@/hooks/useAuth"
 import { useIsMobile } from "@/hooks/useMediaQuery"
 import { usePersistedCompactViewState } from "@/hooks/usePersistedCompactViewState"
-import { useCrossSeedInstanceState } from "@/hooks/useCrossSeedInstanceState"
+import { useTransferQueue } from "@/hooks/useTransferQueue"
 import { useCustomThemes } from "@/hooks/useCustomThemes"
+import { useInstances } from "@/hooks/useInstances"
 import type { Theme } from "@/config/themes"
-import { usePersistedUnifiedInstanceFilter } from "@/hooks/usePersistedUnifiedInstanceFilter"
 import { api } from "@/lib/api"
 import { getAppVersion } from "@/lib/build-info"
 import { demoLinks, isDemo } from "@/lib/demo"
 import { changeLanguage, languageNames, supportedLanguages } from "@/i18n"
 import { useBuiltinThemes } from "@/hooks/useBuiltinThemes"
 import { buildThemeCatalog } from "@/lib/theme-catalog"
+import { themeThumbnailPalette, themeVariationColors } from "@/lib/theme-thumbnail"
+import { QuickThemeRow, QuickThemeVariations } from "@/components/themes/QuickThemeRow"
 import { useThemeVisibility } from "@/hooks/useThemeVisibility"
 import { hasSelection } from "@/lib/torrent-selection"
-import { normalizeUnifiedInstanceIds } from "@/lib/instances"
+import { systemNoticeDotColor, topSystemNoticeSeverity } from "@/lib/system-notice"
 import { cn } from "@/lib/utils"
 import {
   getCurrentTheme,
   getCurrentThemeMode,
-  getThemeColors,
   getThemeVariation,
+  isDarkMode,
   setTheme,
   setThemeMode,
   setThemeVariation,
   type ThemeMode
 } from "@/utils/theme"
+import { useOpenSystemNotice, useSystemNotices } from "@/hooks/useSystemNotices"
 import { useQuery } from "@tanstack/react-query"
-import { Link, useLocation, useNavigate, useSearch } from "@tanstack/react-router"
-import { navigateWithSearch } from "@/lib/router-search"
+import { Link, useLocation, useSearch } from "@tanstack/react-router"
+import { themeArea } from "@/lib/theme-areas"
 import {
   Archive,
+  ArrowRightLeft,
+  ChartColumn,
   Check,
   Code,
   Copyright,
-  CornerDownRight,
   Download,
   FileText,
   GitBranch,
-  HardDrive,
   Home,
-  Loader2,
+  ListChecks,
   Globe,
-  Lock,
   LogOut,
   Monitor,
   Moon,
   Palette,
   Rss,
-  SearchCode,
   Search as SearchIcon,
   Server,
   Settings,
@@ -85,14 +88,15 @@ import {
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { toast } from "sonner"
 import { useTranslation } from "react-i18next"
-// Custom hook for theme change detection
 const useThemeChange = (customThemes: readonly Theme[]) => {
   const [currentMode, setCurrentMode] = useState<ThemeMode>(getCurrentThemeMode())
   const [currentTheme, setCurrentTheme] = useState(getCurrentTheme())
+  const [dark, setDark] = useState(() => isDarkMode(getCurrentThemeMode()))
 
   const checkTheme = useCallback(() => {
     setCurrentMode(getCurrentThemeMode())
     setCurrentTheme(getCurrentTheme())
+    setDark(isDarkMode(getCurrentThemeMode()))
   }, [])
 
   useEffect(() => {
@@ -106,37 +110,34 @@ const useThemeChange = (customThemes: readonly Theme[]) => {
     }
   }, [checkTheme])
 
-  // Custom theme registration sends no themechange. Call this hook after
-  // useCustomThemes, so that a stored custom theme resolves here.
   useEffect(checkTheme, [checkTheme, customThemes])
 
-  return { currentMode, currentTheme }
+  return { currentMode, currentTheme, dark }
 }
 
 export function MobileFooterNav() {
   const { t, i18n } = useTranslation("common")
   const { t: tTorrents } = useTranslation("torrents")
   const location = useLocation()
-  const navigate = useNavigate()
   const routeSearch = useSearch({ strict: false }) as Record<string, unknown> | undefined
   const { logout } = useAuth()
+  const transferQueue = useTransferQueue()
   const isSelectionMode = hasSelection(useTorrentSelectionContext().selection)
   const { isFooterVisible } = useMobileScroll()
   const isMobile = useIsMobile()
   const { viewMode, setViewMode, viewModes } = usePersistedCompactViewState(isMobile ? "mobile" : "desktop")
   const { customThemes } = useCustomThemes()
-  const { currentMode, currentTheme } = useThemeChange(customThemes)
+  const { currentMode, currentTheme, dark } = useThemeChange(customThemes)
   const [themeVisibility] = useThemeVisibility()
-  // Subscribe so the list re-renders when the async theme registry lands.
   useBuiltinThemes()
   const themeCatalog = buildThemeCatalog(themes, customThemes, { visibility: themeVisibility, currentThemeId: currentTheme.id })
   const [showThemeDialog, setShowThemeDialog] = useState(false)
   const appVersion = getAppVersion()
-
-  const { data: instances, isPending: isLoadingInstances } = useQuery({
-    queryKey: ["instances"],
-    queryFn: () => api.getInstances(),
-  })
+  const { instances } = useInstances()
+  const hasActiveQbittorrent = useMemo(
+    () => (instances ?? []).some(instance => instance.isActive && instance.clientType === "qbittorrent"),
+    [instances]
+  )
 
   const { data: updateInfo } = useQuery({
     queryKey: ["latest-version"],
@@ -145,72 +146,20 @@ export function MobileFooterNav() {
     refetchOnMount: false,
     refetchOnWindowFocus: false,
   })
-  const updateItemClass = "flex items-center gap-2 text-green-600 dark:text-green-400 focus:text-green-600 dark:focus:text-green-400"
+  const systemNotices = useSystemNotices()
+  const openSystemNotice = useOpenSystemNotice(systemNotices)
+  const updateItemClass = "flex items-center gap-2 text-success focus:text-success"
   const updateItemLabel = updateInfo && (
     <>
       <Download className="h-4 w-4" />
       <div className="flex flex-col">
         <span className="font-medium">{t("mobileNav.updateAvailable")}</span>
-        <span className="text-[10px] opacity-80">{t("mobileNav.updateVersion", { version: updateInfo.tag_name })}</span>
+        <span className="text-10 opacity-80">{t("mobileNav.updateVersion", { version: updateInfo.tag_name })}</span>
       </div>
     </>
   )
 
-  const activeInstances = useMemo(() => {
-    if (!instances) {
-      return []
-    }
-    return instances.filter(instance => instance.isActive)
-  }, [instances])
-  const hasActiveQbittorrent = useMemo(
-    () => activeInstances.some(instance => instance.clientType === "qbittorrent"),
-    [activeInstances]
-  )
-  const activeInstanceIds = useMemo(
-    () => activeInstances.map(instance => instance.id),
-    [activeInstances]
-  )
-
-  const { state: crossSeedInstanceState } = useCrossSeedInstanceState()
-  const isOnAllInstancesPage = location.pathname === "/instances" || location.pathname === "/instances/"
-  const isOnInstancePage = isOnAllInstancesPage || location.pathname.startsWith("/instances/")
-  const [persistedUnifiedFilter, saveUnifiedFilter] = usePersistedUnifiedInstanceFilter()
-  const normalizedUnifiedInstanceIds = useMemo(
-    () => normalizeUnifiedInstanceIds(persistedUnifiedFilter, activeInstanceIds),
-    [persistedUnifiedFilter, activeInstanceIds]
-  )
-  const effectiveUnifiedInstanceIds = normalizedUnifiedInstanceIds.length > 0? normalizedUnifiedInstanceIds: activeInstanceIds
-  const hasMultipleActiveInstances = activeInstances.length > 1
-  const applyUnifiedScope = useCallback((nextIds: number[]) => {
-    const normalizedIds = normalizeUnifiedInstanceIds(nextIds, activeInstanceIds)
-    saveUnifiedFilter(normalizedIds)
-    const nextSearch: Record<string, unknown> = isOnAllInstancesPage ? { ...(routeSearch || {}) } : {}
-
-    navigateWithSearch({
-      navigate,
-      to: "/instances",
-      search: nextSearch,
-      replace: isOnAllInstancesPage,
-    })
-  }, [activeInstanceIds, isOnAllInstancesPage, navigate, routeSearch, saveUnifiedFilter])
-  const toggleUnifiedScopeInstance = useCallback((instanceId: number) => {
-    const currentlySelected = effectiveUnifiedInstanceIds.includes(instanceId)
-    const nextIds = currentlySelected? effectiveUnifiedInstanceIds.filter(id => id !== instanceId): [...effectiveUnifiedInstanceIds, instanceId]
-
-    if (nextIds.length === 0) {
-      return
-    }
-
-    applyUnifiedScope(nextIds)
-  }, [applyUnifiedScope, effectiveUnifiedInstanceIds])
-  const resetUnifiedScope = useCallback(() => {
-    applyUnifiedScope(activeInstanceIds)
-  }, [activeInstanceIds, applyUnifiedScope])
-  const hasActiveInstances = activeInstances.length > 0
-  const hasClientScopeEntry = isOnAllInstancesPage || hasActiveInstances
-  const currentInstanceId = !isOnAllInstancesPage && location.pathname.startsWith("/instances/") ? location.pathname.split("/")[2] : null
-  const currentInstance = instances?.find(i => i.id.toString() === currentInstanceId)
-  const currentInstanceLabel = isOnAllInstancesPage? (hasMultipleActiveInstances ? t("header.unified") : (activeInstances[0]?.name ?? null)): (currentInstance && currentInstance.isActive ? currentInstance.name : null)
+  const isOnInstancePage = location.pathname === "/instances" || location.pathname.startsWith("/instances/")
 
   const handleModeSelect = useCallback(async (mode: ThemeMode) => {
     await setThemeMode(mode)
@@ -219,8 +168,6 @@ export function MobileFooterNav() {
   }, [t])
 
   const handleThemeSelect = useCallback(async (themeId: string) => {
-    // The server is the authority: a premium theme without a license arrives
-    // as a locked stub with no CSS, so the locked flag is the gate.
     if (getThemeById(themeId)?.locked) {
       toast.error(t("themeToggle.premiumThemeError"))
       return
@@ -250,6 +197,7 @@ export function MobileFooterNav() {
 
   return (
     <nav
+      {...themeArea("mobile-nav")}
       className={cn(
         "fixed bottom-0 left-0 right-0 z-40 lg:hidden",
         "bg-background/80 backdrop-blur-md border-t border-border/50",
@@ -259,11 +207,10 @@ export function MobileFooterNav() {
       style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
     >
       <div className="flex items-center justify-around h-16">
-        {/* Dashboard */}
         {!isDemo && <Link
           to="/dashboard"
           className={cn(
-            "flex flex-col items-center justify-center gap-1 px-3 py-2 text-xs font-medium transition-colors min-w-0 flex-1",
+            "flex flex-col items-center justify-center gap-1 px-0.5 py-2 text-xs font-medium transition-colors min-w-0 flex-1",
             location.pathname === "/dashboard" ? "text-primary" : "text-muted-foreground hover:text-foreground"
           )}
         >
@@ -271,153 +218,36 @@ export function MobileFooterNav() {
             "h-5 w-5",
             location.pathname === "/dashboard" && "text-primary"
           )} />
-          <span className="truncate">{t("mobileNav.dashboard")}</span>
+          <span className="max-w-full truncate">{t("mobileNav.dashboard")}</span>
         </Link>}
 
-        {/* Clients access */}
-        {hasClientScopeEntry ? (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button
-                type="button"
-                className={cn(
-                  "flex flex-col items-center justify-center gap-1 px-3 py-2 text-xs font-medium transition-colors min-w-0 flex-1 hover:cursor-pointer",
-                  isOnInstancePage ? "text-primary" : "text-muted-foreground hover:text-foreground"
-                )}
-              >
-                <div className="relative">
-                  <HardDrive className={cn(
-                    "h-5 w-5",
-                    isOnInstancePage && "text-primary"
-                  )} />
-                  <Badge
-                    className="absolute -top-1 -right-2 h-4 w-4 p-0 flex items-center justify-center text-[9px]"
-                    variant="default"
-                  >
-                    {activeInstances.length}
-                  </Badge>
-                </div>
-                <span
-                  className="block max-w-[7.5rem] truncate text-center"
-                  title={currentInstanceLabel ?? t("mobileNav.clients")}
-                >
-                  {currentInstanceLabel ?? t("mobileNav.clients")}
-                </span>
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="center" side="top" className="w-56 mb-2">
-              <DropdownMenuLabel>{t("mobileNav.qbittorrentClients")}</DropdownMenuLabel>
-              <DropdownMenuSeparator />
-              {activeInstances.length > 0 ? (
-                <>
-                  <DropdownMenuLabel className="text-xs uppercase tracking-wide text-muted-foreground">
-                    {t("mobileNav.instances")}
-                  </DropdownMenuLabel>
-                  {hasMultipleActiveInstances && (
-                    <UnifiedScopeDropdownSection
-                      activeInstances={activeInstances}
-                      effectiveUnifiedInstanceIds={effectiveUnifiedInstanceIds}
-                      isAllInstancesRoute={isOnAllInstancesPage}
-                      onResetUnifiedScope={resetUnifiedScope}
-                      onToggleUnifiedScopeInstance={toggleUnifiedScopeInstance}
-                      scopeKeyPrefix="mobile-scope"
-                    />
-                  )}
-                  {activeInstances.map((instance) => {
-                    const csState = crossSeedInstanceState[instance.id]
-                    const hasRss =
-                      instance.clientType === "qbittorrent" &&
-                      (csState?.rssEnabled || csState?.rssRunning)
-                    const hasSearch = csState?.searchRunning
+        {!isDemo && <Link
+          to="/statistics"
+          className={cn(
+            "flex flex-col items-center justify-center gap-1 px-0.5 py-2 text-xs font-medium transition-colors min-w-0 flex-1",
+            location.pathname === "/statistics" ? "text-primary" : "text-muted-foreground hover:text-foreground"
+          )}
+        >
+          <ChartColumn className="h-5 w-5" />
+          <span className="max-w-full truncate">{t("mobileNav.statistics")}</span>
+        </Link>}
 
-                    return (
-                      <DropdownMenuItem key={instance.id} asChild>
-                        <Link
-                          to="/instances/$instanceId"
-                          params={{ instanceId: instance.id.toString() }}
-                          className="flex items-center gap-2 min-w-0"
-                        >
-                          <HardDrive className="h-4 w-4" />
-                          <span
-                            className="flex-1 min-w-0 truncate"
-                            title={instance.name}
-                          >
-                            {instance.name}
-                          </span>
-                          <span className="flex items-center gap-1.5">
-                            {hasRss && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span className="flex items-center">
-                                    {csState?.rssRunning ? (
-                                      <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
-                                    ) : (
-                                      <Rss className="h-3 w-3 text-muted-foreground" />
-                                    )}
-                                  </span>
-                                </TooltipTrigger>
-                                <TooltipContent side="left" className="text-xs">
-                                  {csState?.rssRunning ? t("mobileNav.rssRunning") : t("mobileNav.rssEnabled")}
-                                </TooltipContent>
-                              </Tooltip>
-                            )}
-                            {hasSearch && (
-                              <Tooltip>
-                                <TooltipTrigger asChild>
-                                  <span className="flex items-center">
-                                    <SearchCode className="h-3 w-3 text-muted-foreground" />
-                                  </span>
-                                </TooltipTrigger>
-                                <TooltipContent side="left" className="text-xs">
-                                  {t("mobileNav.scanRunning")}
-                                </TooltipContent>
-                              </Tooltip>
-                            )}
-                            <span
-                              className={cn(
-                                "h-2 w-2 rounded-full",
-                                instance.connected ? "bg-green-500" : "bg-red-500"
-                              )}
-                            />
-                          </span>
-                        </Link>
-                      </DropdownMenuItem>
-                    )
-                  })}
-                </>
-              ) : (
-                <DropdownMenuItem disabled className="text-xs text-muted-foreground">
-                  {t("mobileNav.noActiveInstances")}
-                </DropdownMenuItem>
-              )}
-            </DropdownMenuContent>
-          </DropdownMenu>
-        ) : isLoadingInstances ? (
-          <button
-            className="flex flex-col items-center justify-center gap-1 px-3 py-2 text-xs font-medium min-w-0 flex-1 text-muted-foreground"
-            type="button"
-            disabled
-          >
-            <HardDrive className="h-5 w-5 animate-pulse" />
-            <span className="block max-w-[7.5rem] truncate text-center text-xs">{t("mobileNav.loading")}</span>
-          </button>
-        ) : (
-          <button
-            className="flex flex-col items-center justify-center gap-1 px-3 py-2 text-xs font-medium min-w-0 flex-1 text-muted-foreground"
-            type="button"
-            disabled
-          >
-            <HardDrive className="h-5 w-5" />
-            <span className="block max-w-[7.5rem] truncate text-center">{t("mobileNav.noActiveClients")}</span>
-          </button>
-        )}
+        <button
+          type="button"
+          onClick={() => openCommandPalette(isOnInstancePage ? String(routeSearch?.q ?? "") : "")}
+          className="flex flex-col items-center justify-center gap-1 px-0.5 py-2 text-xs font-medium transition-colors min-w-0 flex-1 text-muted-foreground hover:text-foreground hover:cursor-pointer"
+        >
+          <SearchIcon className="h-5 w-5" />
+          <span className="max-w-full truncate">{t("actions.search")}</span>
+        </button>
 
-        {/* Settings dropdown */}
+        <MobileClientsTab />
+
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <button
               className={cn(
-                "flex flex-col items-center justify-center gap-1 px-3 py-2 text-xs font-medium transition-colors min-w-0 flex-1 hover:cursor-pointer",
+                "flex flex-col items-center justify-center gap-1 px-0.5 py-2 text-xs font-medium transition-colors min-w-0 flex-1 hover:cursor-pointer",
                 location.pathname === "/settings" ? "text-primary" : "text-muted-foreground hover:text-foreground"
               )}
             >
@@ -426,23 +256,26 @@ export function MobileFooterNav() {
                   "h-5 w-5",
                   location.pathname === "/settings" && "text-primary"
                 )} />
+                {systemNotices.length > 0 && (
+                  <span className={cn("absolute -top-1 -left-2 h-2.5 w-2.5 rounded-full", systemNoticeDotColor[topSystemNoticeSeverity(systemNotices)].fill)} />
+                )}
                 {updateInfo && (
                   <Badge
-                    className="absolute -top-1 -right-2 h-4 w-4 p-0 flex items-center justify-center bg-green-500 hover:bg-green-500 text-white"
+                    className="absolute -top-1 -right-2 h-4 w-4 p-0 flex items-center justify-center bg-success hover:bg-success text-background"
                     variant="default"
                   >
                     <Download className="h-2.5 w-2.5" />
                   </Badge>
                 )}
               </div>
-              <span className="truncate">{t("mobileNav.settings")}</span>
+              <span className="max-w-full truncate">{t("mobileNav.settings")}</span>
             </button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" side="top" className="mb-2 w-56">
+          <DropdownMenuContent align="end" side="top" className={cn("mb-2", systemNotices.length > 0 ? "w-72" : "w-56")}>
+            <SystemNoticeMenuItems notices={systemNotices} onOpen={openSystemNotice.open} />
             {updateInfo && (
               <>
                 <DropdownMenuItem asChild>
-                  {/* Settings holds the Install update button. */}
                   <Link to="/settings" search={{ tab: "application", modal: "install-update" }} className={updateItemClass}>{updateItemLabel}</Link>
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
@@ -476,6 +309,21 @@ export function MobileFooterNav() {
                   >
                     <Zap className="h-4 w-4" />
                     {t("nav.automations")}
+                  </Link>
+                </DropdownMenuItem>
+                <DropdownMenuItem asChild>
+                  <Link
+                    to="/transfers"
+                    className="flex items-center gap-2"
+                  >
+                    <ArrowRightLeft className="h-4 w-4" />
+                    {t("nav.transfers")}
+                    <BetaBadge />
+                    {transferQueue > 0 && (
+                      <Badge variant="default" className="ml-auto" aria-label={t("nav.transfersQueued", { count: transferQueue })}>
+                        {transferQueue}
+                      </Badge>
+                    )}
                   </Link>
                 </DropdownMenuItem>
                 <DropdownMenuItem asChild>
@@ -540,7 +388,7 @@ export function MobileFooterNav() {
             <DropdownMenuSeparator />
 
             <div className="flex items-center justify-between px-3 py-2">
-              <div className="flex flex-col gap-0.5 text-[10px] text-muted-foreground/60 select-none">
+              <div className="flex flex-col gap-0.5 text-10 text-muted-foreground/60 select-none">
                 <span className="font-medium text-muted-foreground/70">{t("mobileNav.version", { version: appVersion })}</span>
                 <div className="flex items-center gap-1">
                   <Copyright className="h-2.5 w-2.5 flex-shrink-0" />
@@ -600,74 +448,52 @@ export function MobileFooterNav() {
         </DropdownMenu>
       </div>
 
-      {/* Theme selection dialog */}
       <Dialog open={showThemeDialog} onOpenChange={setShowThemeDialog}>
-        <DialogContent className="max-w-md max-h-[80vh] overflow-y-auto">
-          <DialogHeader>
+        <DialogContent className="flex max-h-[85dvh] max-w-md flex-col gap-4 overflow-hidden [@media(max-height:35rem)]:overflow-y-auto">
+          <DialogHeader className="shrink-0">
             <DialogTitle>{t("themeToggle.appearance")}</DialogTitle>
           </DialogHeader>
 
-          <div className="space-y-4">
-            {/* Mode Selection */}
+          <div className="shrink-0 space-y-4">
             <div>
               <div className="text-sm font-medium mb-2">{t("themeToggle.mode")}</div>
-              <div className="space-y-1">
-                <button
-                  onClick={() => {
-                    handleModeSelect("light")
-                    setShowThemeDialog(false)
-                  }}
-                  className={cn(
-                    "w-full flex items-center gap-3 px-3 py-2 rounded-md transition-colors",
-                    currentMode === "light" ? "bg-accent" : "hover:bg-accent/50"
-                  )}
-                >
-                  <Sun className="h-4 w-4" />
-                  <span className="flex-1 text-left">{t("themeToggle.light")}</span>
-                  {currentMode === "light" && <Check className="h-4 w-4" />}
-                </button>
-                <button
-                  onClick={() => {
-                    handleModeSelect("dark")
-                    setShowThemeDialog(false)
-                  }}
-                  className={cn(
-                    "w-full flex items-center gap-3 px-3 py-2 rounded-md transition-colors",
-                    currentMode === "dark" ? "bg-accent" : "hover:bg-accent/50"
-                  )}
-                >
-                  <Moon className="h-4 w-4" />
-                  <span className="flex-1 text-left">{t("themeToggle.dark")}</span>
-                  {currentMode === "dark" && <Check className="h-4 w-4" />}
-                </button>
-                <button
-                  onClick={() => {
-                    handleModeSelect("auto")
-                    setShowThemeDialog(false)
-                  }}
-                  className={cn(
-                    "w-full flex items-center gap-3 px-3 py-2 rounded-md transition-colors",
-                    currentMode === "auto" ? "bg-accent" : "hover:bg-accent/50"
-                  )}
-                >
-                  <Monitor className="h-4 w-4" />
-                  <span className="flex-1 text-left">{t("themeToggle.system")}</span>
-                  {currentMode === "auto" && <Check className="h-4 w-4" />}
-                </button>
+              <div role="group" aria-label={t("themeToggle.mode")} className="grid grid-cols-3 gap-1">
+                {([
+                  { mode: "light", icon: Sun, label: t("themeToggle.light") },
+                  { mode: "dark", icon: Moon, label: t("themeToggle.dark") },
+                  { mode: "auto", icon: Monitor, label: t("themeToggle.system") },
+                ] as const).map(({ mode, icon: Icon, label }) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={currentMode === mode}
+                    onClick={() => {
+                      handleModeSelect(mode)
+                      setShowThemeDialog(false)
+                    }}
+                    className={cn(
+                      "flex flex-col items-center gap-1 rounded-md border px-2 py-2 text-sm transition-colors",
+                      currentMode === mode ? "border-primary/50 bg-primary/10 font-medium" : "border-transparent text-muted-foreground hover:bg-accent/50"
+                    )}
+                  >
+                    <Icon className="h-4 w-4" />
+                    {label}
+                  </button>
+                ))}
               </div>
             </div>
 
-            {/* Torrent list view mode */}
             <div>
               <div className="text-sm font-medium mb-2">{tTorrents("filterSidebar.viewMode")}</div>
               <div className="grid grid-cols-3 gap-1">
                 {viewModes.map((mode) => (
                   <button
                     key={mode}
+                    aria-pressed={viewMode === mode}
                     onClick={() => setViewMode(mode)}
                     className={cn(
-                      "px-3 py-2 rounded-md text-sm transition-colors",
-                      viewMode === mode ? "bg-accent" : "hover:bg-accent/50"
+                      "px-3 py-2 rounded-md border text-sm transition-colors",
+                      viewMode === mode ? "border-primary/50 bg-primary/10 font-medium" : "border-transparent text-muted-foreground hover:bg-accent/50"
                     )}
                   >
                     {isMobile
@@ -678,94 +504,70 @@ export function MobileFooterNav() {
               </div>
             </div>
 
-            {/* Theme Selection */}
-            <div>
-              <div className="text-sm font-medium mb-2">{t("themeToggle.theme")}</div>
-              <div className="space-y-1">
-                {themeCatalog.map((theme) => {
-                  const isLocked = !!theme.locked
-                  const colors = getThemeColors(theme)
-                  const currentVariation = getThemeVariation(theme.id)
+            <div className="text-sm font-medium">{t("themeToggle.theme")}</div>
+          </div>
 
-                  return (
+          <div className="-mx-6 -mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 [@media(max-height:35rem)]:flex-none [@media(max-height:35rem)]:overflow-visible">
+            <div className="space-y-1">
+              {themeCatalog.map((theme) => {
+                const isLocked = !!theme.locked
+                const isCurrent = currentTheme.id === theme.id
+                const variation = getThemeVariation(theme.id)
+                const variations = themeVariationColors(theme, dark)
+
+                return (
+                  <div key={theme.id} className={cn("rounded-md", isCurrent && "bg-accent")}>
                     <button
-                      key={theme.id}
+                      type="button"
+                      aria-current={isCurrent ? "true" : undefined}
                       onClick={() => {
-                        if (!isLocked) {
-                          handleThemeSelect(theme.id)
-                          setShowThemeDialog(false)
-                        }
+                        handleThemeSelect(theme.id)
+                        setShowThemeDialog(false)
                       }}
                       disabled={isLocked}
                       className={cn(
-                        "w-full flex items-center gap-3 px-3 py-2 rounded-md transition-colors",
-                        currentTheme.id === theme.id ? "bg-accent" : "hover:bg-accent/50",
-                        isLocked && "opacity-60 cursor-not-allowed"
+                        "w-full rounded-md px-3 py-2 text-left text-sm transition-colors",
+                        !isCurrent && "hover:bg-accent/50",
+                        isLocked && "cursor-not-allowed opacity-60"
                       )}
                     >
-                      <div className="flex-1">
-                        <div className="flex items-center gap-3">
-                          <div
-                            className="h-4 w-4 rounded-full ring-1 ring-black/10 dark:ring-white/10 flex-shrink-0"
-                            style={{
-                              backgroundColor: colors.primary,
-                              backgroundImage: "none",
-                              background: colors.primary + " !important",
-                            }}
-                          />
-                          <div className="flex items-center gap-2 flex-1 min-w-0">
-                            <span className="truncate">{theme.name}</span>
-                            {isLocked && (
-                              <>
-                                <Lock aria-hidden="true" className="h-3.5 w-3.5 text-muted-foreground flex-shrink-0" />
-                                <span className="sr-only">{t("settings:themes.selector.locked")}</span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-
-                        {/* Variation pills */}
-                        {colors.variations && colors.variations.length > 0 && (
-                          <div className="flex items-center gap-2 pl-1.5 mt-2">
-                            <CornerDownRight className="h-4 w-4 text-muted-foreground" />
-                            <div className="flex gap-2">
-                              {colors.variations.map((variation) => {
-                                const isSelected = currentVariation === variation.id
-                                return (
-                                  <div
-                                    key={variation.id}
-                                    onClick={async (e) => {
-                                      e.stopPropagation()
-                                      const success = await handleVariationSelect(theme.id, variation.id)
-                                      if (success) {
-                                        setShowThemeDialog(false)
-                                      }
-                                    }}
-                                    className={cn(
-                                      "w-8 h-8 rounded-full transition-all cursor-pointer",
-                                      isSelected? "ring-2 ring-black dark:ring-white": "ring-1 ring-black/10 dark:ring-white/10"
-                                    )}
-                                    style={{
-                                      backgroundColor: variation.color,
-                                      backgroundImage: "none",
-                                      background: variation.color + " !important",
-                                    }}
-                                  />
-                                )
-                              })}
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                      {currentTheme.id === theme.id && <Check className="h-4 w-4 flex-shrink-0 self-center" />}
+                      <QuickThemeRow
+                        theme={theme}
+                        palette={themeThumbnailPalette(theme, dark, variation)}
+                        variations={variations}
+                        isCurrent={isCurrent}
+                      />
                     </button>
-                  )
-                })}
-              </div>
+                    {isCurrent && variations.length > 0 && (
+                      <QuickThemeVariations
+                        variations={variations}
+                        selected={variation}
+                        onSelect={async (variationId) => {
+                          if (await handleVariationSelect(theme.id, variationId)) setShowThemeDialog(false)
+                        }}
+                        className="gap-0 px-3 pb-2 [&_button]:size-11 [&_button>span]:size-7"
+                      />
+                    )}
+                  </div>
+                )
+              })}
             </div>
+          </div>
+
+          <div className="-mx-6 -mb-4 shrink-0 border-t px-6 pt-2">
+            <Link
+              to="/settings"
+              search={{ tab: "themes", modal: "theme-menu" }}
+              onClick={() => setShowThemeDialog(false)}
+              className="flex min-h-11 items-center gap-2 rounded-md px-3 text-sm hover:bg-accent/50"
+            >
+              <ListChecks className="h-4 w-4" />
+              {t("settings:themes.menu.button")}
+            </Link>
           </div>
         </DialogContent>
       </Dialog>
+      <SystemNoticeDialog notice={openSystemNotice.notice} returnFocusTo={openSystemNotice.menuButton} onClose={openSystemNotice.close} />
     </nav>
   )
 }

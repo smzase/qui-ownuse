@@ -6,25 +6,28 @@ package logstream
 import (
 	"bytes"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 )
 
-// SwitchableWriter is an io.Writer that allows atomic swapping of the underlying writer.
-// It also captures complete log lines and broadcasts them to a Hub.
+const (
+	maxLineBytes  = 64 << 10
+	truncatedMark = "... [truncated]"
+)
+
 type SwitchableWriter struct {
 	target atomic.Pointer[writerWithCloser]
 	hub    *Hub
-	mu     sync.Mutex // protects partial line buffer during writes
+	mu     sync.Mutex
 	buf    bytes.Buffer
 }
 
 type writerWithCloser struct {
 	w      io.Writer
-	closer io.Closer // optional, may be nil
+	closer io.Closer
 }
 
-// NewSwitchableWriter creates a new SwitchableWriter with the given initial writer and hub.
 func NewSwitchableWriter(initial io.Writer, hub *Hub) *SwitchableWriter {
 	sw := &SwitchableWriter{
 		hub: hub,
@@ -33,23 +36,17 @@ func NewSwitchableWriter(initial io.Writer, hub *Hub) *SwitchableWriter {
 	return sw
 }
 
-// Write writes data to the underlying writer and captures complete lines for the hub.
-// Note: We don't wrap the error here since SwitchableWriter implements io.Writer
-// and callers expect standard Write semantics.
 func (sw *SwitchableWriter) Write(p []byte) (n int, err error) {
 	target := sw.target.Load()
 	if target == nil || target.w == nil {
 		return 0, nil
 	}
 
-	// Write to the actual target - errors are not wrapped since this is
-	// an io.Writer implementation and callers expect standard semantics.
 	n, err = target.w.Write(p)
 	if err != nil {
-		return n, err //nolint:wrapcheck // io.Writer interface compliance
+		return n, err
 	}
 
-	// Capture lines for the hub if we have one
 	if sw.hub != nil {
 		sw.captureLine(p[:n])
 	}
@@ -57,33 +54,34 @@ func (sw *SwitchableWriter) Write(p []byte) (n int, err error) {
 	return n, nil
 }
 
-// captureLine accumulates bytes and broadcasts complete lines to the hub.
 func (sw *SwitchableWriter) captureLine(p []byte) {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
 	sw.buf.Write(p)
 
-	// Process complete lines
 	for {
 		line, err := sw.buf.ReadString('\n')
 		if err != nil {
-			// No complete line yet, put partial back
 			sw.buf.WriteString(line)
 			break
 		}
-		// Trim the newline and broadcast
 		if line != "" && line[len(line)-1] == '\n' {
 			line = line[:len(line)-1]
 		}
 		if line != "" {
-			sw.hub.Write(line)
+			sw.hub.Write(capLine(line))
 		}
 	}
 }
 
-// Swap atomically replaces the underlying writer and returns the old closer (if any).
-// The caller is responsible for closing the returned closer after the swap.
+func capLine(line string) string {
+	if len(line) <= maxLineBytes {
+		return line
+	}
+	return strings.ToValidUTF8(line[:maxLineBytes-len(truncatedMark)], "") + truncatedMark
+}
+
 func (sw *SwitchableWriter) Swap(newWriter io.Writer, newCloser io.Closer) io.Closer {
 	old := sw.target.Swap(&writerWithCloser{w: newWriter, closer: newCloser})
 	if old != nil {

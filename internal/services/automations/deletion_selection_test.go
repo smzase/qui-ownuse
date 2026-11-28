@@ -17,20 +17,18 @@ import (
 	"github.com/autobrr/qui/internal/qbittorrent"
 )
 
-// selectTestDeletions runs the Deletion selection without a qBittorrent client.
-func selectTestDeletions(t *testing.T, rules []*models.Automation, torrents []qbt.Torrent, evalCtx *EvalContext, eligibleView bool) *deletionSelection {
+func selectTestDeletions(t *testing.T, rules []*models.Automation, torrents []qbt.Torrent, evalCtx *EvalContext) *deletionSelection {
 	t.Helper()
 	svc := &Service{syncManager: qbittorrent.NewSyncManager(nil, nil)}
 	return svc.selectDeletions(t.Context(), 1, deletionSelectionInput{
-		rules:        rules,
-		torrents:     torrents,
-		evalCtx:      evalCtx,
-		crossSeeds:   buildCrossSeedGroups(torrents, evalCtx),
-		eligibleView: eligibleView,
+		rules:      rules,
+		torrents:   torrentRefs(torrents),
+		evalCtx:    evalCtx,
+		crossSeeds: buildCrossSeedGroups(torrentRefs(torrents), evalCtx),
+		scope:      noSkipWindow(rules...),
 	})
 }
 
-// A cross-seed that two rules reach goes to the rule that claims first, in rule order.
 func TestDeletionSelection_SharedCrossSeedGoesToTheFirstRule(t *testing.T) {
 	torrents := []qbt.Torrent{
 		{Hash: "b", Tags: "second", AddedOn: 1, SavePath: "/data", ContentPath: "/data/movie"},
@@ -49,7 +47,7 @@ func TestDeletionSelection_SharedCrossSeedGoesToTheFirstRule(t *testing.T) {
 	}
 
 	for range 20 {
-		selection := selectTestDeletions(t, []*models.Automation{rule(1, "first"), rule(2, "second")}, slices.Clone(torrents), evalCtx, false)
+		selection := selectTestDeletions(t, []*models.Automation{rule(1, "first"), rule(2, "second")}, slices.Clone(torrents), evalCtx)
 		require.Equal(t, map[string]struct{}{"a": {}, "b": {}}, selection.triggers)
 		require.Equal(t, 1, selection.byHash["a"].rule.id)
 		require.Equal(t, 1, selection.byHash["b"].rule.id, "rule 1 claims first, so its expansion takes the cross-seed")
@@ -57,7 +55,6 @@ func TestDeletionSelection_SharedCrossSeedGoesToTheFirstRule(t *testing.T) {
 	}
 }
 
-// Each delete rule claims only the torrents on the trackers of its pattern.
 func TestDeletionSelection_TrackerPatternPerRule(t *testing.T) {
 	torrents := []qbt.Torrent{
 		{Hash: "a", Tags: "old", AddedOn: 1, Tracker: "https://alpha.example/announce"},
@@ -71,15 +68,13 @@ func TestDeletionSelection_TrackerPatternPerRule(t *testing.T) {
 		}}
 	}
 
-	selection := selectTestDeletions(t, []*models.Automation{rule(1, "alpha.example"), rule(2, "!alpha.example")}, torrents, &EvalContext{}, false)
+	selection := selectTestDeletions(t, []*models.Automation{rule(1, "alpha.example"), rule(2, "!alpha.example")}, torrents, &EvalContext{})
 	require.Len(t, selection.byHash, 3)
 	require.Equal(t, 1, selection.byHash["a"].rule.id)
 	require.Equal(t, 2, selection.byHash["b"].rule.id)
 	require.Equal(t, 1, selection.byHash["c"].rule.id)
 }
 
-// A later rule that claims a torrent still expands it, when an earlier rule's expansion
-// already took the torrent but with a narrower scope.
 func TestDeletionSelection_LaterClaimStillExpandsWiderScope(t *testing.T) {
 	torrents := []qbt.Torrent{
 		{Hash: "a", Tags: "first", AddedOn: 1, SavePath: "/data", ContentPath: "/data/movie"},
@@ -102,7 +97,7 @@ func TestDeletionSelection_LaterClaimStillExpandsWiderScope(t *testing.T) {
 		}}
 	}
 
-	selection := selectTestDeletions(t, []*models.Automation{rule(1, "first", false), rule(2, "second", true)}, torrents, evalCtx, false)
+	selection := selectTestDeletions(t, []*models.Automation{rule(1, "first", false), rule(2, "second", true)}, torrents, evalCtx)
 	require.Equal(t, 1, selection.byHash["b"].rule.id, "rule 1 claims first, so its expansion takes the cross-seed")
 	require.Contains(t, selection.byHash, "c", "rule 2 claims b with hardlinks, so the hardlink copy goes too")
 	require.Equal(t, 2, selection.byHash["c"].rule.id)
@@ -110,7 +105,6 @@ func TestDeletionSelection_LaterClaimStillExpandsWiderScope(t *testing.T) {
 }
 
 func TestDeletionSelection_HardlinkRuleFollowsTakenTorrent(t *testing.T) {
-	// The pack shares files with both episodes, and the library copy is a hardlink of the pack.
 	torrents := []qbt.Torrent{
 		{Hash: "episode1", Tags: "first", AddedOn: 1, SavePath: "/data", ContentPath: "/data/show/e1.mkv"},
 		{Hash: "episode2", Tags: "second", AddedOn: 2, SavePath: "/data", ContentPath: "/data/show/e2.mkv"},
@@ -138,7 +132,7 @@ func TestDeletionSelection_HardlinkRuleFollowsTakenTorrent(t *testing.T) {
 		}}
 	}
 
-	selection := selectTestDeletions(t, []*models.Automation{rule(1, "first", false), rule(2, "second", true)}, torrents, evalCtx, false)
+	selection := selectTestDeletions(t, []*models.Automation{rule(1, "first", false), rule(2, "second", true)}, torrents, evalCtx)
 	require.Equal(t, 1, selection.byHash["pack"].rule.id, "rule 1 claims first, so its expansion takes the pack")
 	require.Contains(t, selection.byHash, "copy", "rule 2 includes hardlinks, so the hardlink copy of the pack goes too")
 	require.True(t, selection.byHash["copy"].hardlinkCopy)
@@ -150,14 +144,12 @@ func TestDeletePreview_KeepFilesGroupMemberGetsBadge(t *testing.T) {
 		"trigger": {hash: "trigger", deleteMode: DeleteModeKeepFiles, batchMode: DeleteModeKeepFiles, trigger: true},
 		"member":  {hash: "member", deleteMode: DeleteModeKeepFiles, batchMode: DeleteModeKeepFiles},
 	}}
-	svc := &Service{syncManager: qbittorrent.NewSyncManager(nil, nil)}
-	result := svc.buildDeletePreviewResult(torrents, selection, &EvalContext{}, previewConfig{limit: 10}, &models.Automation{}, nil)
+	result := buildDeletePreviewResult(torrentRefs(torrents), selection, &EvalContext{}, previewConfig{limit: 10}, &models.Automation{}, nil, noSkipWindow())
 	require.False(t, result.Examples[0].IsCrossSeed)
 	require.True(t, result.Examples[1].IsCrossSeed, "the group expansion took the member")
 	require.Zero(t, result.CrossSeedCount, "a keep-files group member is not a cross-seed")
 }
 
-// filesByHashReader gives each torrent its own file list, or fails the read with err.
 type filesByHashReader struct {
 	files map[string]qbt.TorrentFiles
 	err   error
@@ -180,8 +172,10 @@ func (filesByHashReader) GetCachedInstanceTorrents(context.Context, int) ([]qbit
 	return nil, nil
 }
 
-// Two torrents with the same folder as content path and save path form an ambiguous
-// group. The group delete goes ahead only when their files overlap.
+func (filesByHashReader) GetTorrentRefs(context.Context, int, qbittorrent.TorrentRefFilter) ([]*qbt.Torrent, error) {
+	return nil, nil
+}
+
 func TestDeletionSelection_SharedSavePathChecksFileOverlap(t *testing.T) {
 	torrents := []qbt.Torrent{
 		{Hash: "a", Tags: "old", AddedOn: 1, SavePath: "/data", ContentPath: "/data"},
@@ -225,9 +219,10 @@ func TestDeletionSelection_SharedSavePathChecksFileOverlap(t *testing.T) {
 			evalCtx := &EvalContext{}
 			selection := svc.selectDeletions(t.Context(), 1, deletionSelectionInput{
 				rules:      []*models.Automation{rule},
-				torrents:   slices.Clone(torrents),
+				torrents:   torrentRefs(slices.Clone(torrents)),
 				evalCtx:    evalCtx,
-				crossSeeds: buildCrossSeedGroups(torrents, evalCtx),
+				crossSeeds: buildCrossSeedGroups(torrentRefs(torrents), evalCtx),
+				scope:      noSkipWindow(rule),
 			})
 			require.ElementsMatch(t, tt.want, slices.Collect(maps.Keys(selection.byHash)))
 		})

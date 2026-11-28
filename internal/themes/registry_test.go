@@ -4,17 +4,12 @@
 package themes
 
 import (
-	"io/fs"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-// TestRegistryIDsPinned pins the id of every committed free theme, and of the
-// licensed themes that users had before the community themes, when the build
-// fetched the licensed folder. These ids are stored in browsers and in the
-// theme_settings table, so a change here breaks every user's saved selection.
 func TestRegistryIDsPinned(t *testing.T) {
 	want := map[string]struct{}{
 		"minimal":         {},
@@ -25,6 +20,7 @@ func TestRegistryIDsPinned(t *testing.T) {
 		"swizzin":         {},
 		"kanagawa-dragon": {},
 		"kanagawa-wave":   {},
+		"meridian":        {},
 	}
 
 	for _, theme := range All() {
@@ -38,23 +34,20 @@ func TestRegistryIDsPinned(t *testing.T) {
 	require.Empty(t, want, "missing free themes")
 
 	t.Run("licensed", func(t *testing.T) {
-		if paths, _ := fs.Glob(assetsFS, "assets/premium/*.css"); len(paths) == 0 {
-			t.Skip("licensed folder is empty: run make themes-fetch to pin the licensed ids")
-		}
-		// A subset: a new licensed theme needs no entry here, but these ids must stay.
 		for _, id := range []string{
-			"amber-minimal", "amethyst-haze", "bubblegum", "catppuccin", "claude",
-			"cyberpunk", "kitsune", "the-matrix", "nord", "perpetuity", "spreadsheet",
-			"spreadsheet-classic", "synthwave", "tangerine", "tokyo-night",
+			"amber-minimal", "amethyst-haze", "bubblegum", "catppuccin", "catppuccin-latte",
+			"claude", "cs-office", "cyberpunk", "darcula", "dracula", "ethereal", "everforest", //nolint:misspell // Darcula is a theme name
+			"flexoki-light", "gruvbox", "hackerman", "jade-horse", "kanagawa", "kanagawa-lotus",
+			"kitsune", "last-horizon", "lumon", "lupine", "matte-black", "miasma", "monokai",
+			"nord", "one-dark", "osaka-jade", "perpetuity", "retro-82", "ristretto", "rose-pine",
+			"solitude", "spreadsheet", "spreadsheet-classic", "synthwave", "tangerine",
+			"the-matrix", "tokyo-night", "vantablack", "white",
 		} {
 			require.True(t, Exists(id), "missing licensed theme id %q", id)
 		}
 	})
 }
 
-// TestRegistryOrder pins the catalog order: the default first, then display
-// names case-insensitively, so lowercase names like "autobrr" do not sink to
-// the bottom.
 func TestRegistryOrder(t *testing.T) {
 	all := All()
 	require.Equal(t, "minimal", all[0].ID)
@@ -65,9 +58,6 @@ func TestRegistryOrder(t *testing.T) {
 	}
 }
 
-// TestParsePremiumFromDir pins the premium classification: location is
-// authoritative, so a file under assets/premium/ without a metadata header
-// must never be served as a free theme.
 func TestParsePremiumFromDir(t *testing.T) {
 	noHeader := ":root {\n  --primary: red;\n}\n"
 	require.True(t, parse(noHeader, "mystery", true).Premium, "premium dir must classify premium without a header")
@@ -75,8 +65,6 @@ func TestParsePremiumFromDir(t *testing.T) {
 	require.True(t, parse("/* @premium: true */\n"+noHeader, "mystery", false).Premium, "header alone still classifies premium")
 }
 
-// TestParseIDHeader pins the id rule: an @id line wins, so a renamed theme
-// keeps the id that users have stored. Without @id, the id is the name slug.
 func TestParseIDHeader(t *testing.T) {
 	renamed := parse("/* @name: Terracotta\n * @id: claude\n */\n", "terracotta", true)
 	require.Equal(t, "claude", renamed.ID)
@@ -85,7 +73,6 @@ func TestParseIDHeader(t *testing.T) {
 	require.Equal(t, "tokyo-night", parse("/* @name: Tokyo Night\n */\n", "tokyo_night", true).ID)
 	require.Equal(t, "nord", parse("/* @id: nord */\n", "x", true).ID)
 
-	// An empty @id line, or "@id:" inside another header value, keeps the name slug.
 	require.Equal(t, "nord", parse("/* @name: Nord\n * @id:\n * @description: Cold\n */\n", "x", true).ID)
 	require.Equal(t, "nord", parse("/* @name: Nord\n * @description: Use @id: other\n */\n", "x", true).ID)
 }
@@ -118,9 +105,6 @@ func TestRegistryParse(t *testing.T) {
 	require.False(t, Exists("nope"))
 }
 
-// Locked previews render outside their stylesheet, so every swatch must be a
-// concrete color, never an unresolved var() reference (e.g. Catppuccin's
-// "--primary: var(--variation-color)").
 func TestPreviewVarsAreConcrete(t *testing.T) {
 	for _, theme := range All() {
 		for mode, vars := range map[string]map[string]string{"light": theme.Preview.Light, "dark": theme.Preview.Dark} {
@@ -153,7 +137,6 @@ func TestExtractPreviewVars(t *testing.T) {
 	require.Equal(t, "blue", light["--secondary"])
 	require.NotContains(t, light, "--accent", "cyclic reference must drop the swatch")
 
-	// The dark block resolves through :root for variables it does not redefine.
 	dark := extractPreviewVars(css, ".dark")
 	require.Equal(t, "oklch(0.55 0.25 297)", dark["--primary"])
 	require.Equal(t, "navy", dark["--secondary"])

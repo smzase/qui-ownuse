@@ -7,9 +7,9 @@ import (
 	"slices"
 
 	"github.com/autobrr/qui/internal/models"
+	"github.com/autobrr/qui/internal/services/crossseed/gazellemusic"
 )
 
-// trigger is how a cross-seed was found.
 type trigger int
 
 const (
@@ -20,8 +20,6 @@ const (
 	triggerInteractiveApply
 )
 
-// triggerDefaults holds the cross-seed settings for one trigger. Callers put
-// their own overrides on top.
 type triggerDefaults struct {
 	addTags                      []string
 	skipAutoResume               bool
@@ -32,10 +30,6 @@ type triggerDefaults struct {
 	findIndividualEpisodes       bool
 }
 
-// defaultsFor returns the settings for one trigger. Tags, auto-resume, and
-// source filters are per trigger; the rest are shared. Seeded search and
-// completion fill sourceFilter from their own filters, and interactive apply
-// has none because the user picked the torrent.
 func defaultsFor(t trigger, settings *models.CrossSeedAutomationSettings) triggerDefaults {
 	d := triggerDefaults{
 		inheritSourceTags:            settings.InheritSourceTags,
@@ -71,18 +65,26 @@ func defaultsFor(t trigger, settings *models.CrossSeedAutomationSettings) trigge
 	return d
 }
 
-// request builds the CrossSeedRequest these defaults describe.
 func (d triggerDefaults) request(torrentData, indexer string) *CrossSeedRequest {
 	return &CrossSeedRequest{
 		TorrentData:                  torrentData,
 		Tags:                         slices.Clone(d.addTags),
 		StartPaused:                  new(true),
 		InheritSourceTags:            d.inheritSourceTags,
-		IndexerName:                  indexer,
+		IndexerName:                  placementIndexerName(indexer),
 		FindIndividualEpisodes:       d.findIndividualEpisodes,
 		SkipAutoResume:               d.skipAutoResume,
 		SkipRecheck:                  d.skipRecheck,
 		SkipPieceBoundarySafetyCheck: d.skipPieceBoundarySafetyCheck,
 		sourceFilter:                 d.sourceFilter,
 	}
+}
+
+func placementIndexerName(indexer string) string {
+	for _, site := range gazellemusic.Sites() {
+		if site.DisplayName == indexer {
+			return site.PlacementName
+		}
+	}
+	return indexer
 }

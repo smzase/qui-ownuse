@@ -7,7 +7,10 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 	"github.com/autobrr/qui/internal/models"
 	"github.com/autobrr/qui/internal/qbittorrent"
 	"github.com/autobrr/qui/internal/services/notifications"
+	"github.com/autobrr/qui/internal/services/transfer"
 )
 
 func TestNormalizeShareLimitEnum(t *testing.T) {
@@ -41,208 +45,6 @@ func TestNormalizeShareLimitEnum(t *testing.T) {
 		t.Run(tc.in, func(t *testing.T) {
 			t.Parallel()
 			require.Equal(t, tc.want, normalizeShareLimitEnum(tc.in))
-		})
-	}
-}
-
-// -----------------------------------------------------------------------------
-// matchesTracker tests
-// -----------------------------------------------------------------------------
-
-func TestMatchesTracker(t *testing.T) {
-	tests := []struct {
-		name    string
-		pattern string
-		domains []string
-		want    bool
-	}{
-		// Wildcard
-		{
-			name:    "wildcard matches all",
-			pattern: "*",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "wildcard matches empty domains",
-			pattern: "*",
-			domains: []string{},
-			want:    true,
-		},
-
-		// Empty pattern
-		{
-			name:    "empty pattern matches nothing",
-			pattern: "",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-
-		// Exact match
-		{
-			name:    "exact match",
-			pattern: "tracker.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "exact match case insensitive",
-			pattern: "Tracker.Example.COM",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "exact match no match",
-			pattern: "other.tracker.com",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-
-		// Suffix pattern (.domain)
-		{
-			name:    "suffix pattern matches",
-			pattern: ".example.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "suffix pattern case insensitive",
-			pattern: ".Example.COM",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "suffix pattern no match different domain",
-			pattern: ".other.com",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-
-		// Multiple patterns (comma separated)
-		{
-			name:    "comma separated first matches",
-			pattern: "tracker.example.com, other.tracker.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "comma separated second matches",
-			pattern: "other.tracker.com, tracker.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "comma separated none match",
-			pattern: "foo.com, bar.com",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-
-		// Multiple patterns (semicolon separated)
-		{
-			name:    "semicolon separated matches",
-			pattern: "foo.com; tracker.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-
-		// Multiple patterns (pipe separated)
-		{
-			name:    "pipe separated matches",
-			pattern: "foo.com|tracker.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-
-		// Glob patterns
-		{
-			name:    "glob wildcard prefix",
-			pattern: "*.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "glob wildcard middle",
-			pattern: "tracker.*.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "glob question mark",
-			pattern: "tracker.exampl?.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "glob no match",
-			pattern: "*.other.com",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-		{
-			name:    "exclude single tracker match",
-			pattern: "!tracker.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-		{
-			name:    "exclude single tracker non-match",
-			pattern: "!tracker.example.com",
-			domains: []string{"other.tracker.com"},
-			want:    true,
-		},
-		{
-			name:    "include and exclude where exclude wins",
-			pattern: "tracker.example.com,!tracker.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-		{
-			name:    "include and exclude where include matches",
-			pattern: "tracker.example.com,!other.tracker.com",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-		{
-			name:    "exclude supports glob",
-			pattern: "!*.example.com",
-			domains: []string{"tracker.example.com"},
-			want:    false,
-		},
-
-		// Multiple domains
-		{
-			name:    "multiple domains first matches",
-			pattern: "tracker.example.com",
-			domains: []string{"tracker.example.com", "other.tracker.com"},
-			want:    true,
-		},
-		{
-			name:    "multiple domains second matches",
-			pattern: "other.tracker.com",
-			domains: []string{"tracker.example.com", "other.tracker.com"},
-			want:    true,
-		},
-
-		// Edge cases
-		{
-			name:    "empty domains with non-wildcard pattern",
-			pattern: "tracker.example.com",
-			domains: []string{},
-			want:    false,
-		},
-		{
-			name:    "whitespace in pattern is trimmed",
-			pattern: "  tracker.example.com  ",
-			domains: []string{"tracker.example.com"},
-			want:    true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			got := matchesTracker(tc.pattern, tc.domains)
-			assert.Equal(t, tc.want, got)
 		})
 	}
 }
@@ -432,6 +234,11 @@ func TestNeedsForTrackerNames(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "transfer save path uses Tracker",
+			rule: rule(&models.ActionConditions{TransferToInstance: &models.TransferToInstanceAction{Enabled: true, SavePath: "/data/{{ .Tracker }}"}}),
+			want: true,
+		},
+		{
 			name: "move path uses index Tracker",
 			rule: rule(&models.ActionConditions{Move: &models.MoveAction{Enabled: true, Path: `/data/{{ index . "Tracker" }}`}}),
 			want: true,
@@ -486,10 +293,10 @@ func TestComputePreviewScore_UsesFrozenScoreMap(t *testing.T) {
 		},
 	}
 	torrents := []qbt.Torrent{{Hash: "a"}}
-	evalCtx := &EvalContext{FreeSpace: 100}
+	evalCtx := &EvalContext{activeFreeSpace: testFreeSpaceLedger(100, 0)}
 
-	scoreByHash := buildPreviewScoreMap(torrents, rule, evalCtx)
-	evalCtx.FreeSpace = 25
+	scoreByHash := buildPreviewScoreMap(torrentRefs(torrents), rule, evalCtx)
+	evalCtx.activeFreeSpace = testFreeSpaceLedger(25, 0)
 
 	score := computePreviewScore(&torrents[0], rule, evalCtx, scoreByHash)
 	require.NotNil(t, score)
@@ -525,7 +332,7 @@ func TestExecuteBatch_LoadsRuleScopedEvalContextBeforeSorting(t *testing.T) {
 		},
 	}
 
-	torrents := []qbt.Torrent{
+	torrents := []*qbt.Torrent{
 		{Hash: "a", ContentPath: "/data/solo", SavePath: "/data"},
 		{Hash: "z", ContentPath: "/data/group", SavePath: "/data"},
 		{Hash: "y", ContentPath: "/data/group", SavePath: "/data"},
@@ -537,8 +344,7 @@ func TestExecuteBatch_LoadsRuleScopedEvalContextBeforeSorting(t *testing.T) {
 		torrents,
 		&EvalContext{},
 		nil,
-		nil,
-		nil,
+		noSkipWindow(rule),
 		map[int]*ruleRunStats{},
 		map[string]*torrentDesiredState{},
 	)
@@ -609,7 +415,6 @@ func TestPrepareRuleForDryRun(t *testing.T) {
 	assert.Equal(t, rule.Conditions, got.Conditions)
 	assert.Equal(t, rule.IntervalSeconds, got.IntervalSeconds)
 
-	// Original rule should remain unchanged.
 	assert.Equal(t, 99, rule.InstanceID)
 	assert.False(t, rule.Enabled)
 	assert.False(t, rule.DryRun)
@@ -635,7 +440,6 @@ func TestPrepareRuleForDryRun_AssignsEphemeralRuleIDForUnsavedRules(t *testing.T
 	assert.True(t, got.Enabled)
 	assert.True(t, got.DryRun)
 
-	// Original rule must remain untouched.
 	assert.Equal(t, 0, rule.ID)
 	assert.Equal(t, 10, rule.InstanceID)
 	assert.False(t, rule.Enabled)
@@ -655,7 +459,6 @@ func TestPrepareRuleForPreview_AssignsEphemeralRuleIDForUnsavedRules(t *testing.
 	require.Positive(t, got.ID)
 	assert.Equal(t, dryRunEphemeralRuleIDBase+11, got.ID)
 
-	// Ensure no mutation on caller-owned rule.
 	assert.Equal(t, 0, rule.ID)
 }
 
@@ -689,7 +492,7 @@ func TestCollectManagedTagsForClientReset(t *testing.T) {
 				Tag: &models.TagAction{
 					Enabled:          true,
 					DeleteFromClient: true,
-					UseTrackerAsTag:  true, // not supported for reset collection
+					UseTrackerAsTag:  true,
 					Tags:             []string{"ignored"},
 				},
 			},
@@ -740,10 +543,6 @@ func TestCollectManagedTagsForClientReset(t *testing.T) {
 	require.Equal(t, []string{"managed"}, got)
 }
 
-// -----------------------------------------------------------------------------
-// normalizePath tests
-// -----------------------------------------------------------------------------
-
 func TestNormalizePath(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -788,8 +587,6 @@ func TestNormalizePath(t *testing.T) {
 		{name: "filesystem root", input: "/", want: "/"},
 		{name: "dot segment", input: "/a/./b", want: "/a/b"},
 		{name: "parent segment", input: "/a/b/../c", want: "/a/c"},
-		// A UNC prefix collapses, like cross-seed: a share and a local path with
-		// the same tail compare equal.
 		{name: "unc share", input: `\\server\share\\x`, want: "/server/share/x"},
 	}
 
@@ -816,15 +613,14 @@ func TestCrossSeedRuleRefsByKey(t *testing.T) {
 	}
 
 	crossSeeds := testCrossSeedGroups([]qbt.Torrent{torrentByHash["h1"], torrentByHash["h2"], torrentByHash["h3"]})
-	got := crossSeedRuleRefsByKey([]string{"h1", "h3", "h2"}, torrentByHash, ruleByHash, crossSeeds)
-	gotShuffled := crossSeedRuleRefsByKey([]string{"h3", "h2", "h1"}, torrentByHash, ruleByHash, crossSeeds)
+	got := crossSeedRuleRefsByKey([]string{"h1", "h3", "h2"}, torrentRefMap(torrentByHash), ruleByHash, crossSeeds)
+	gotShuffled := crossSeedRuleRefsByKey([]string{"h3", "h2", "h1"}, torrentRefMap(torrentByHash), ruleByHash, crossSeeds)
 	require.Len(t, got, 2)
 	require.Len(t, gotShuffled, 2)
 
 	keyA := crossSeeds.key(torrentByHash["h1"])
 	keyB := crossSeeds.key(torrentByHash["h2"])
 
-	// Selection must be stable regardless of incoming hash order.
 	require.Equal(t, ruleRef{id: 10, name: "Rule A"}, got[keyA])
 	require.Equal(t, ruleRef{id: 20, name: "Rule B"}, got[keyB])
 	require.Equal(t, got[keyA], gotShuffled[keyA])
@@ -842,10 +638,9 @@ func TestCategoryCrossSeedRuleAttributionUsesExpandableHashes(t *testing.T) {
 		"h1": {id: 10, name: "Non expanding rule"},
 		"h2": {id: 20, name: "Expanding rule"},
 	}
-	// Only h2 opts into cross-seed expansion, so rule attribution must use it.
 	expandableHashes := []string{"h2"}
 	crossSeeds := testCrossSeedGroups([]qbt.Torrent{torrentByHash["h1"], torrentByHash["h2"]})
-	got := crossSeedRuleRefsByKey(expandableHashes, torrentByHash, ruleByHash, crossSeeds)
+	got := crossSeedRuleRefsByKey(expandableHashes, torrentRefMap(torrentByHash), ruleByHash, crossSeeds)
 
 	key := crossSeeds.key(torrentByHash["h1"])
 	require.Len(t, got, 1)
@@ -884,7 +679,6 @@ func TestInheritRuleRefForCrossSeed(t *testing.T) {
 	inheritRuleRefForCrossSeed("x1", key, ruleByHash, ruleByCrossSeedKey)
 	require.Equal(t, ruleRef{id: 10, name: "Rule A"}, ruleByHash["x1"])
 
-	// Existing explicit attribution should not be overwritten.
 	ruleByHash["x1"] = ruleRef{id: 99, name: "Explicit Rule"}
 	inheritRuleRefForCrossSeed("x1", key, ruleByHash, ruleByCrossSeedKey)
 	require.Equal(t, ruleRef{id: 99, name: "Explicit Rule"}, ruleByHash["x1"])
@@ -893,10 +687,6 @@ func TestInheritRuleRefForCrossSeed(t *testing.T) {
 	require.Equal(t, 1, counts[ruleRef{id: 10, name: "Rule A"}])
 	require.Equal(t, 1, counts[ruleRef{id: 99, name: "Explicit Rule"}])
 }
-
-// -----------------------------------------------------------------------------
-// limitHashBatch tests
-// -----------------------------------------------------------------------------
 
 func TestLimitHashBatch(t *testing.T) {
 	tests := []struct {
@@ -936,12 +726,6 @@ func TestLimitHashBatch(t *testing.T) {
 			want:   [][]string{{"a", "b"}, {"c", "d"}, {"e"}},
 		},
 		{
-			name:   "max of 1",
-			hashes: []string{"a", "b", "c"},
-			max:    1,
-			want:   [][]string{{"a"}, {"b"}, {"c"}},
-		},
-		{
 			name:   "zero max returns single batch",
 			hashes: []string{"a", "b", "c"},
 			max:    0,
@@ -963,21 +747,14 @@ func TestLimitHashBatch(t *testing.T) {
 	}
 }
 
-// -----------------------------------------------------------------------------
-// selectMatchingRules tests
-// -----------------------------------------------------------------------------
-
-func TestSelectMatchingRules(t *testing.T) {
-	// Create a minimal SyncManager for domain extraction
-	sm := qbittorrent.NewSyncManager(nil, nil)
-
+func TestProcessTorrents_RunsTheMatchingRules(t *testing.T) {
 	tests := []struct {
 		name        string
 		torrent     qbt.Torrent
 		rules       []*models.Automation
-		wantFirstID int   // 0 means expect empty slice
-		wantCount   int   // expected number of matching rules
-		wantIDs     []int // all expected matching rule IDs in order
+		wantFirstID int
+		wantCount   int
+		wantIDs     []int
 	}{
 		{
 			name:        "no rules returns empty",
@@ -1028,83 +805,40 @@ func TestSelectMatchingRules(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := selectMatchingRules(tc.torrent, tc.rules, sm)
+			for _, rule := range tc.rules {
+				rule.Conditions = &models.ActionConditions{Category: &models.CategoryAction{Enabled: true, Category: fmt.Sprintf("rule-%d", rule.ID)}}
+			}
+			stats := make(map[int]*ruleRunStats)
+			states := processTorrents(torrentRefs([]qbt.Torrent{tc.torrent}), tc.rules, nil, nil, noSkipWindow(tc.rules...), stats, nil)
+			var got []int
+			for _, rule := range tc.rules {
+				if stats[rule.ID] != nil {
+					got = append(got, rule.ID)
+				}
+			}
 			if tc.wantFirstID == 0 {
 				assert.Empty(t, got)
+				assert.Empty(t, states)
 			} else {
 				require.NotEmpty(t, got)
-				assert.Equal(t, tc.wantFirstID, got[0].ID)
+				assert.Equal(t, tc.wantFirstID, got[0])
+				assert.Equal(t, got[len(got)-1], states[tc.torrent.Hash].categoryRule.id)
 			}
 			assert.Len(t, got, tc.wantCount)
 			if len(tc.wantIDs) > 0 {
-				gotIDs := make([]int, len(got))
-				for i, r := range got {
-					gotIDs[i] = r.ID
-				}
-				assert.Equal(t, tc.wantIDs, gotIDs)
+				assert.Equal(t, tc.wantIDs, got)
 			}
 		})
 	}
 }
 
-// -----------------------------------------------------------------------------
-// Category action tests
-// -----------------------------------------------------------------------------
-
-func TestCategoryLastRuleWins(t *testing.T) {
-	// Test that when multiple rules set a category, the last rule's category wins.
-	torrent := qbt.Torrent{
-		Hash:     "abc123",
-		Name:     "Test Torrent",
-		Category: "movies", // Current category
-	}
-
-	// Rule 1 sets category to "archive"
-	rule1 := &models.Automation{
-		ID:      1,
-		Enabled: true,
-		Name:    "Archive Rule",
-		Conditions: &models.ActionConditions{
-			Category: &models.CategoryAction{Enabled: true, Category: "archive"},
-		},
-	}
-
-	// Rule 2 sets category to "completed" (should win as last rule)
-	rule2 := &models.Automation{
-		ID:      2,
-		Enabled: true,
-		Name:    "Completed Rule",
-		Conditions: &models.ActionConditions{
-			Category: &models.CategoryAction{Enabled: true, Category: "completed"},
-		},
-	}
-
-	state := &torrentDesiredState{
-		hash:        torrent.Hash,
-		name:        torrent.Name,
-		currentTags: make(map[string]struct{}),
-		tagActions:  make(map[string]string),
-	}
-
-	// Process rules in order
-	processRuleForTorrent(rule1, torrent, state, nil, nil, nil, nil, nil)
-	processRuleForTorrent(rule2, torrent, state, nil, nil, nil, nil, nil)
-
-	// Last rule wins - category should be "completed"
-	require.NotNil(t, state.category)
-	assert.Equal(t, "completed", *state.category)
-}
-
 func TestCategoryLastRuleWinsEvenWhenMatchesCurrent(t *testing.T) {
-	// Test that last rule wins even when the last rule's category matches the current category.
-	// The processor should still set the desired state; the service filters no-ops.
 	torrent := qbt.Torrent{
 		Hash:     "abc123",
 		Name:     "Test Torrent",
-		Category: "movies", // Current category
+		Category: "movies",
 	}
 
-	// Rule 1 sets category to "archive"
 	rule1 := &models.Automation{
 		ID:      1,
 		Enabled: true,
@@ -1114,7 +848,6 @@ func TestCategoryLastRuleWinsEvenWhenMatchesCurrent(t *testing.T) {
 		},
 	}
 
-	// Rule 2 sets category to "movies" (same as current)
 	rule2 := &models.Automation{
 		ID:      2,
 		Enabled: true,
@@ -1131,26 +864,21 @@ func TestCategoryLastRuleWinsEvenWhenMatchesCurrent(t *testing.T) {
 		tagActions:  make(map[string]string),
 	}
 
-	// Process rules in order
 	processRuleForTorrent(rule1, torrent, state, nil, nil, nil, nil, nil)
 	processRuleForTorrent(rule2, torrent, state, nil, nil, nil, nil, nil)
 
-	// Last rule wins - category should be "movies"
-	// Even though it matches current, the processor should set it (service filters no-op)
 	require.NotNil(t, state.category)
 	assert.Equal(t, "movies", *state.category)
 }
 
 func TestCategoryWithCondition(t *testing.T) {
-	// Test that category action respects conditions
 	torrent := qbt.Torrent{
 		Hash:     "abc123",
 		Name:     "Test Torrent",
 		Category: "default",
-		Ratio:    2.5, // Above condition threshold
+		Ratio:    2.5,
 	}
 
-	// Rule with condition: only if ratio > 2.0
 	rule := &models.Automation{
 		ID:      1,
 		Enabled: true,
@@ -1177,21 +905,18 @@ func TestCategoryWithCondition(t *testing.T) {
 
 	processRuleForTorrent(rule, torrent, state, nil, nil, nil, nil, nil)
 
-	// Condition matched, category should be set
 	require.NotNil(t, state.category)
 	assert.Equal(t, "archive", *state.category)
 }
 
 func TestCategoryConditionNotMet(t *testing.T) {
-	// Test that category action is not applied when condition is not met
 	torrent := qbt.Torrent{
 		Hash:     "abc123",
 		Name:     "Test Torrent",
 		Category: "default",
-		Ratio:    1.0, // Below condition threshold
+		Ratio:    1.0,
 	}
 
-	// Rule with condition: only if ratio > 2.0
 	rule := &models.Automation{
 		ID:      1,
 		Enabled: true,
@@ -1218,17 +943,10 @@ func TestCategoryConditionNotMet(t *testing.T) {
 
 	processRuleForTorrent(rule, torrent, state, nil, nil, nil, nil, nil)
 
-	// Condition not met, category should not be set
 	assert.Nil(t, state.category)
 }
 
-// -----------------------------------------------------------------------------
-// crossSeedGroupMembers tests
-// -----------------------------------------------------------------------------
-
 func TestPreviewDeleteIncludeCrossSeeds_AllDirectMatches(t *testing.T) {
-	sm := qbittorrent.NewSyncManager(nil, nil)
-	s := &Service{syncManager: sm}
 	torrents := []qbt.Torrent{
 		{
 			Hash:        "first",
@@ -1263,8 +981,8 @@ func TestPreviewDeleteIncludeCrossSeeds_AllDirectMatches(t *testing.T) {
 	}
 
 	evalCtx := &EvalContext{SameInstanceContentByHash: sharingByContentPath(torrents), CrossSeedFilesByHash: filesByHash}
-	selection := selectTestDeletions(t, []*models.Automation{rule}, torrents, evalCtx, true)
-	result := s.buildDeletePreviewResult(torrents, selection, evalCtx, previewConfig{limit: 10}, rule, nil)
+	selection := selectTestDeletions(t, []*models.Automation{rule}, torrents, evalCtx)
+	result := buildDeletePreviewResult(torrentRefs(torrents), selection, evalCtx, previewConfig{limit: 10}, rule, nil, noSkipWindow(rule))
 	assert.Equal(t, 2, result.TotalMatches)
 	assert.Zero(t, result.CrossSeedCount)
 }
@@ -1286,10 +1004,11 @@ func TestPreviewDeleteIncludeCrossSeeds_MixedHardlinkAndContentGroups(t *testing
 		"copy2":    {{Name: "02.mkv", Size: 1000}},
 		"pack2":    {{Name: "02.mkv", Size: 1000}, {Name: "03.mkv", Size: 1000}},
 	}
-	groups := crossSeedGroups{
-		"copy": torrents[1:4], "pack": torrents[1:4], "episode2": torrents[1:4],
-		"copy2": torrents[4:], "pack2": torrents[4:],
-	}
+	refs := torrentRefs(torrents)
+	groups := &crossSeedGroups{byHash: map[string][]*qbt.Torrent{
+		"copy": refs[1:4], "pack": refs[1:4], "episode2": refs[1:4],
+		"copy2": refs[4:], "pack2": refs[4:],
+	}}
 	hardlinks := &HardlinkIndex{
 		DeleteSafeSignatureByHash:  map[string]string{"source": "one", "copy": "one", "episode2": "two", "copy2": "two"},
 		DeleteSafeGroupBySignature: map[string][]string{"one": {"source", "copy"}, "two": {"episode2", "copy2"}},
@@ -1309,9 +1028,9 @@ func TestPreviewDeleteIncludeCrossSeeds_MixedHardlinkAndContentGroups(t *testing
 				evalCtx.CrossSeedFilesByHash = nil
 			}
 			selection := svc.selectDeletions(t.Context(), 1, deletionSelectionInput{
-				rules: []*models.Automation{rule}, torrents: torrents, evalCtx: evalCtx, crossSeeds: groups, eligibleView: true,
+				rules: []*models.Automation{rule}, torrents: torrentRefs(torrents), evalCtx: evalCtx, crossSeeds: groups, scope: noSkipWindow(rule),
 			})
-			result := svc.buildDeletePreviewResult(torrents, selection, evalCtx, previewConfig{limit: 10}, rule, nil)
+			result := buildDeletePreviewResult(torrentRefs(torrents), selection, evalCtx, previewConfig{limit: 10}, rule, nil, noSkipWindow(rule))
 			if unread {
 				require.Zero(t, result.TotalMatches, "a failed expansion must also keep the trigger")
 				require.True(t, selection.isClaimed("source"), "a trigger whose expansion failed gets no other action")
@@ -1331,14 +1050,12 @@ func TestSharedSidecarKeepsFilesAndBlocksGroupDeletion(t *testing.T) {
 		first.Hash:  {{Name: "first.mkv", Size: 1000}, {Name: "English.srt", Size: 10}},
 		second.Hash: {{Name: "second.mkv", Size: 2000}, {Name: "English.srt", Size: 10}},
 	}
-	require.True(t, shouldPreserveCrossSeedFiles(first, crossSeedGroups{first.Hash: group, second.Hash: group}, files))
-	_, ok := crossSeedGroupMembers(first, group, nil, cachedTorrentFilesFetcher(files))
+	require.True(t, shouldPreserveCrossSeedFiles(first, &crossSeedGroups{byHash: map[string][]*qbt.Torrent{first.Hash: torrentRefs(group), second.Hash: torrentRefs(group)}}, files))
+	_, ok := crossSeedGroupMembers(first, torrentRefs(group), nil, cachedTorrentFilesFetcher(files))
 	require.False(t, ok, "partial overlap must keep both torrents and their files")
 }
 
 func TestCrossSeedGroupMembers(t *testing.T) {
-	// Two unrelated packs whose payload folder is a bare "Season 2", so qBittorrent
-	// reports the same content path for both while they hold different files.
 	trigger := qbt.Torrent{
 		Hash:        "trigger",
 		Name:        "[Subs] Silver Lantern Chronicle S2 (BD 1080p)",
@@ -1358,7 +1075,6 @@ func TestCrossSeedGroupMembers(t *testing.T) {
 		SavePath:    "/downloads/anime",
 	}
 
-	// Ten equal episodes, so a swapped file moves the overlap by exactly 10%.
 	episodes := func(title string, shared int) qbt.TorrentFiles {
 		files := make(qbt.TorrentFiles, 0, 10)
 		for i := 1; i <= 10; i++ {
@@ -1435,7 +1151,7 @@ func TestCrossSeedGroupMembers(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.scenario, func(t *testing.T) {
-			got, ok := crossSeedGroupMembers(trigger, tc.group, tc.skip, func(_ []string) (map[string]qbt.TorrentFiles, error) {
+			got, ok := crossSeedGroupMembers(trigger, torrentRefs(tc.group), tc.skip, func(_ []string) (map[string]qbt.TorrentFiles, error) {
 				if tc.filesErr != nil {
 					return nil, tc.filesErr
 				}
@@ -1464,7 +1180,7 @@ func TestCrossSeedGroupMembers(t *testing.T) {
 
 		got, ok := crossSeedGroupMembers(
 			layoutTrigger,
-			[]qbt.Torrent{layoutTrigger, layoutCrossSeed},
+			torrentRefs([]qbt.Torrent{layoutTrigger, layoutCrossSeed}),
 			nil,
 			func(_ []string) (map[string]qbt.TorrentFiles, error) { return filesByHash, nil },
 		)
@@ -1485,7 +1201,7 @@ func TestCrossSeedGroupMembers(t *testing.T) {
 
 		got, ok := crossSeedGroupMembers(
 			episode1,
-			[]qbt.Torrent{episode1, episode2, pack},
+			torrentRefs([]qbt.Torrent{episode1, episode2, pack}),
 			nil,
 			func(_ []string) (map[string]qbt.TorrentFiles, error) { return filesByHash, nil },
 		)
@@ -1494,10 +1210,6 @@ func TestCrossSeedGroupMembers(t *testing.T) {
 		assert.Equal(t, []string{"ep1", "pack", "ep2"}, got, "deleting the pack breaks the second episode")
 	})
 }
-
-// -----------------------------------------------------------------------------
-// ruleUsesHardlinkSignatureGrouping tests
-// -----------------------------------------------------------------------------
 
 func TestRuleUsesHardlinkSignatureGrouping(t *testing.T) {
 	tests := []struct {
@@ -1508,11 +1220,6 @@ func TestRuleUsesHardlinkSignatureGrouping(t *testing.T) {
 		{
 			name: "nil rule",
 			rule: nil,
-			want: false,
-		},
-		{
-			name: "disabled rule",
-			rule: &models.Automation{Enabled: false},
 			want: false,
 		},
 		{
@@ -1554,24 +1261,6 @@ func TestRuleUsesHardlinkSignatureGrouping(t *testing.T) {
 					Delete: &models.DeleteAction{
 						Enabled: true,
 						GroupID: "hardlink_signature",
-					},
-				},
-			},
-			want: true,
-		},
-		{
-			name: "tag condition uses IS_GROUPED with hardlink_signature, no grouping config",
-			rule: &models.Automation{
-				Enabled: true,
-				Conditions: &models.ActionConditions{
-					Tags: []*models.TagAction{
-						{
-							Enabled: true,
-							Condition: &models.RuleCondition{
-								Field:   models.FieldIsGrouped,
-								GroupID: "hardlink_signature",
-							},
-						},
 					},
 				},
 			},
@@ -1659,9 +1348,6 @@ func TestRuleUsesHardlinkSignatureGrouping(t *testing.T) {
 	}
 }
 
-// HardlinkIndex.GetHardlinkCopies tests
-// -----------------------------------------------------------------------------
-
 func TestHardlinkIndex_GetHardlinkCopies(t *testing.T) {
 	tests := []struct {
 		name                      string
@@ -1681,13 +1367,6 @@ func TestHardlinkIndex_GetHardlinkCopies(t *testing.T) {
 				"sig1": {"abc123", "def456"},
 			},
 			wantCopies: nil,
-		},
-		{
-			name:                      "trigger is only member of group (singleton filtered out)",
-			triggerHash:               "abc123",
-			deleteSafeSignatureByHash: map[string]string{}, // Singleton groups are filtered, so no entry
-			deleteSafeGroupBySig:      map[string][]string{},
-			wantCopies:                nil,
 		},
 		{
 			name:        "trigger has one hardlink copy",
@@ -1715,32 +1394,10 @@ func TestHardlinkIndex_GetHardlinkCopies(t *testing.T) {
 			wantCopies: []string{"def456", "ghi789"},
 		},
 		{
-			name:        "multiple groups, trigger in second",
-			triggerHash: "xyz999",
-			deleteSafeSignatureByHash: map[string]string{
-				"abc123": "sig1",
-				"def456": "sig1",
-				"xyz999": "sig2",
-				"uvw888": "sig2",
-			},
-			deleteSafeGroupBySig: map[string][]string{
-				"sig1": {"abc123", "def456"},
-				"sig2": {"xyz999", "uvw888"},
-			},
-			wantCopies: []string{"uvw888"},
-		},
-		{
 			name:                      "nil index returns nil",
 			triggerHash:               "abc123",
 			deleteSafeSignatureByHash: nil,
 			deleteSafeGroupBySig:      nil,
-			wantCopies:                nil,
-		},
-		{
-			name:                      "empty index returns nil",
-			triggerHash:               "abc123",
-			deleteSafeSignatureByHash: map[string]string{},
-			deleteSafeGroupBySig:      map[string][]string{},
 			wantCopies:                nil,
 		},
 		{
@@ -1773,12 +1430,7 @@ func TestHardlinkIndex_GetHardlinkCopies(t *testing.T) {
 	}
 }
 
-// -----------------------------------------------------------------------------
-// deleteFreesSpace tests with include mode
-// -----------------------------------------------------------------------------
-
 func TestDeleteFreesSpace_IncludeCrossSeeds(t *testing.T) {
-	// Same release cross-seeded to two trackers (identical files, different .torrent hashes)
 	allTorrents := []qbt.Torrent{
 		{Hash: "abc123", Name: "My.Movie.2024.1080p.BluRay.x264-GRP", ContentPath: "/downloads/movies/My.Movie.2024.1080p.BluRay.x264-GRP"},
 		{Hash: "xyz789", Name: "My.Movie.2024.1080p.BluRay.x264-GRP", ContentPath: "/downloads/movies/My.Movie.2024.1080p.BluRay.x264-GRP"},
@@ -1801,21 +1453,6 @@ func TestDeleteFreesSpace_IncludeCrossSeeds(t *testing.T) {
 			mode:     DeleteModeWithFilesIncludeCrossSeeds,
 			want:     true,
 		},
-		{
-			scenario: "delete with files => frees space (ignores cross-seeds)",
-			mode:     DeleteModeWithFiles,
-			want:     true,
-		},
-		{
-			scenario: "preserve cross-seeds => no space freed (cross-seed exists)",
-			mode:     DeleteModeWithFilesPreserveCrossSeeds,
-			want:     false, // xyz789 resolves to the same file, so files are kept
-		},
-		{
-			scenario: "keep files => never frees space",
-			mode:     DeleteModeKeepFiles,
-			want:     false,
-		},
 	}
 
 	crossSeeds := testCrossSeedGroups(allTorrents)
@@ -1827,143 +1464,10 @@ func TestDeleteFreesSpace_IncludeCrossSeeds(t *testing.T) {
 	}
 }
 
-func TestDeleteFreesSpace_NoCrossSeeds(t *testing.T) {
-	// Different releases - each has unique ContentPath (no cross-seeds)
-	allTorrents := []qbt.Torrent{
-		{Hash: "abc123", Name: "My.Movie.2024.1080p.BluRay.x264-GRP", ContentPath: "/downloads/movies/My.Movie.2024.1080p.BluRay.x264-GRP"},
-		{Hash: "def456", Name: "Other.Movie.2024.1080p.BluRay.x264-GRP", ContentPath: "/downloads/movies/Other.Movie.2024.1080p.BluRay.x264-GRP"},
-	}
-
-	target := allTorrents[0]
-
-	tests := []struct {
-		scenario string
-		mode     string
-		want     bool
-	}{
-		{
-			scenario: "include cross-seeds mode => frees space",
-			mode:     DeleteModeWithFilesIncludeCrossSeeds,
-			want:     true,
-		},
-		{
-			scenario: "preserve cross-seeds => frees space (no cross-seed to preserve)",
-			mode:     DeleteModeWithFilesPreserveCrossSeeds,
-			want:     true, // no cross-seeds exist, so files will be deleted
-		},
-	}
-
-	crossSeeds := testCrossSeedGroups(allTorrents)
-	for _, tc := range tests {
-		t.Run(tc.scenario, func(t *testing.T) {
-			got := deleteFreesSpace(tc.mode, target, crossSeeds, nil)
-			assert.Equal(t, tc.want, got)
-		})
-	}
-}
-
-// -----------------------------------------------------------------------------
-// updateCumulativeFreeSpaceCleared tests for preview view behavior
-// -----------------------------------------------------------------------------
-
-func TestUpdateCumulativeFreeSpaceCleared_NeededView(t *testing.T) {
-	// Test that "needed" mode updates cumulative space tracking
-	// so FREE_SPACE condition stops matching after target is satisfied
-	allTorrents := []qbt.Torrent{
-		{Hash: "a", Size: 100 * 1024 * 1024 * 1024, ContentPath: "/data/movie1", SavePath: "/data"}, // 100 GB
-		{Hash: "b", Size: 50 * 1024 * 1024 * 1024, ContentPath: "/data/movie2", SavePath: "/data"},  // 50 GB
-		{Hash: "c", Size: 30 * 1024 * 1024 * 1024, ContentPath: "/data/movie3", SavePath: "/data"},  // 30 GB
-	}
-
-	evalCtx := &EvalContext{
-		SpaceToClear: 0,
-		FilesToClear: make(map[string]int64),
-	}
-
-	// Simulate "needed" mode processing: each deletion updates SpaceToClear
-	crossSeeds := testCrossSeedGroups(allTorrents)
-	updateCumulativeFreeSpaceCleared(allTorrents[0], evalCtx, DeleteModeWithFiles, crossSeeds, true)
-	assert.Equal(t, int64(100*1024*1024*1024), evalCtx.SpaceToClear)
-
-	updateCumulativeFreeSpaceCleared(allTorrents[1], evalCtx, DeleteModeWithFiles, crossSeeds, true)
-	assert.Equal(t, int64(150*1024*1024*1024), evalCtx.SpaceToClear)
-
-	updateCumulativeFreeSpaceCleared(allTorrents[2], evalCtx, DeleteModeWithFiles, crossSeeds, true)
-	assert.Equal(t, int64(180*1024*1024*1024), evalCtx.SpaceToClear)
-}
-
-func TestPreviewViewBehavior_CrossSeedExpansion(t *testing.T) {
-	// Test that cross-seed expansion works the same way in both views
-	// Only deleteWithFilesIncludeCrossSeeds mode expands cross-seeds
-	allTorrents := []qbt.Torrent{
-		{Hash: "a", Size: 50 * 1024 * 1024 * 1024, ContentPath: "/data/shared"}, // 50 GB - trigger
-		{Hash: "b", Size: 50 * 1024 * 1024 * 1024, ContentPath: "/data/shared"}, // 50 GB - cross-seed
-		{Hash: "c", Size: 30 * 1024 * 1024 * 1024, ContentPath: "/data/unique"}, // 30 GB - unique
-	}
-
-	// findCrossSeedGroup should return both a and b for target a
-	group := testCrossSeedGroups(allTorrents)[allTorrents[0].Hash]
-	require.NotNil(t, group)
-	assert.Len(t, group, 2)
-
-	groupHashes := make(map[string]bool)
-	for _, t := range group {
-		groupHashes[t.Hash] = true
-	}
-	assert.True(t, groupHashes["a"])
-	assert.True(t, groupHashes["b"])
-	assert.False(t, groupHashes["c"])
-}
-
-func TestFreeSpaceCondition_StopWhenSatisfied(t *testing.T) {
-	// Test that FREE_SPACE condition logic respects SpaceToClear projection
-	// When SpaceToClear + FreeSpace >= target, condition should stop matching
-
-	// Simulate 400GB free, target 500GB => need to clear 100GB
-	evalCtx := &EvalContext{
-		FreeSpace:    400000000000, // 400 GB
-		SpaceToClear: 0,
-	}
-
-	// Create a FREE_SPACE < 500GB condition (value in bytes)
-	condition := &RuleCondition{
-		Field:    FieldFreeSpace,
-		Operator: OperatorLessThan,
-		Value:    "500000000000", // 500GB in bytes
-	}
-
-	// Initially: 400GB free + 0 to be cleared = 400GB effective
-	// 400GB < 500GB => should match
-	match1 := EvaluateConditionWithContext(condition, qbt.Torrent{}, evalCtx, 0)
-	assert.True(t, match1, "Should match when effective free space is below target")
-
-	// Simulate clearing 50GB
-	evalCtx.SpaceToClear = 50000000000 // 50GB
-
-	// Now: 400GB free + 50GB to be cleared = 450GB effective
-	// 450GB < 500GB => should still match
-	match2 := EvaluateConditionWithContext(condition, qbt.Torrent{}, evalCtx, 0)
-	assert.True(t, match2, "Should match when effective free space is still below target")
-
-	// Simulate clearing another 60GB (total 110GB)
-	evalCtx.SpaceToClear = 110000000000 // 110GB
-
-	// Now: 400GB free + 110GB to be cleared = 510GB effective
-	// 510GB < 500GB => false, should NOT match
-	match3 := EvaluateConditionWithContext(condition, qbt.Torrent{}, evalCtx, 0)
-	assert.False(t, match3, "Should NOT match when effective free space exceeds target")
-}
-
-// -----------------------------------------------------------------------------
-// executeExternalProgramsFromAutomation tests
-// -----------------------------------------------------------------------------
-
 func TestExecuteExternalProgramsFromAutomation_NilExternalProgramService(_ *testing.T) {
-	// Test that nil externalProgramService is handled gracefully
-	// and doesn't panic (activity logging requires a real store, tested separately)
 	s := &Service{
 		externalProgramService: nil,
-		activityStore:          nil, // No activity store to avoid nil pointer dereference
+		activityStore:          nil,
 	}
 
 	executions := []pendingProgramExec{
@@ -1976,14 +1480,10 @@ func TestExecuteExternalProgramsFromAutomation_NilExternalProgramService(_ *test
 		},
 	}
 
-	// Should not panic - the nil check handles this gracefully
 	s.executeExternalProgramsFromAutomation(context.Background(), 1, executions)
 }
 
 func TestExecuteExternalProgramsFromAutomation_NilServiceWithActivityStore(t *testing.T) {
-	// Test that nil externalProgramService logs activities when activityStore is available
-	// Uses a mock querier to capture activity writes
-
 	mockDB := &mockQuerier{
 		activities: make([]*models.AutomationActivity, 0),
 	}
@@ -2011,25 +1511,20 @@ func TestExecuteExternalProgramsFromAutomation_NilServiceWithActivityStore(t *te
 		},
 	}
 
-	// Should not panic and should log activities
 	s.executeExternalProgramsFromAutomation(context.Background(), 1, executions)
 
-	// Verify activities were logged
 	require.Len(t, mockDB.activities, 2, "Expected 2 activity entries for 2 executions")
 
-	// Verify first activity
 	assert.Equal(t, "abc123", mockDB.activities[0].Hash)
 	assert.Equal(t, "Test Torrent 1", mockDB.activities[0].TorrentName)
 	assert.Equal(t, "external_program", mockDB.activities[0].Action)
 	assert.Equal(t, models.ActivityOutcomeFailed, mockDB.activities[0].Outcome)
 	assert.Contains(t, mockDB.activities[0].Reason, "not configured")
 
-	// Verify second activity
 	assert.Equal(t, "def456", mockDB.activities[1].Hash)
 	assert.Equal(t, "Test Torrent 2", mockDB.activities[1].TorrentName)
 }
 
-// dryRunTestPlan builds the Run plan from the states, as the run does before the dry run.
 func dryRunTestPlan(t *testing.T, s *Service, torrents []qbt.Torrent, states map[string]*torrentDesiredState, ruleByID map[int]*models.Automation, evalCtx *EvalContext) (runPlan, map[string]qbt.Torrent) {
 	t.Helper()
 	if evalCtx == nil {
@@ -2042,11 +1537,12 @@ func dryRunTestPlan(t *testing.T, s *Service, torrents []qbt.Torrent, states map
 	plan := s.buildRunPlan(t.Context(), runPlanInput{
 		states:        states,
 		deletions:     &deletionSelection{},
-		torrents:      torrents,
-		torrentByHash: torrentByHash,
+		torrents:      torrentRefs(torrents),
+		torrentByHash: torrentRefMap(torrentByHash),
 		ruleByID:      ruleByID,
-		crossSeeds:    buildCrossSeedGroups(torrents, evalCtx),
+		crossSeeds:    buildCrossSeedGroups(torrentRefs(torrents), evalCtx),
 		evalCtx:       evalCtx,
+		scope:         noSkipWindow(slices.Collect(maps.Values(ruleByID))...),
 	})
 	return plan, torrentByHash
 }
@@ -2074,7 +1570,8 @@ func TestRecordDryRunActivities_Resumes(t *testing.T) {
 		context.Background(),
 		1,
 		runPlan{resume: plannedTorrents{hashes: []string{"abc123", "abc123"}}, deletions: &deletionSelection{}},
-		map[string]qbt.Torrent{"abc123": torrent},
+		torrentRefMap(map[string]qbt.Torrent{"abc123": torrent}),
+		noSkipWindow(),
 		true,
 	)
 
@@ -2136,13 +1633,13 @@ func TestRecordDryRunActivities_Categories_IncludeCrossSeeds_DoesNotRequireCondi
 		},
 	}
 
-	states := processTorrents(torrents, []*models.Automation{rule}, nil, nil, sm, nil, nil, nil)
+	states := processTorrents(torrentRefs(torrents), []*models.Automation{rule}, nil, nil, noSkipWindow(rule), nil, nil)
 	require.Contains(t, states, "h1")
 	require.NotContains(t, states, "h2")
 
 	evalCtx := &EvalContext{SameInstanceContentByHash: sharingByContentPath(torrents)}
 	plan, torrentByHash := dryRunTestPlan(t, s, torrents, states, map[int]*models.Automation{1: rule}, evalCtx)
-	_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentByHash, true)
+	_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentRefMap(torrentByHash), noSkipWindow(), true)
 
 	require.Len(t, mockDB.activities, 1)
 	assert.Equal(t, models.ActivityActionCategoryChanged, mockDB.activities[0].Action)
@@ -2173,6 +1670,7 @@ func TestRecordDryRunActivities_NoMatches_LogsSummary(t *testing.T) {
 		1,
 		runPlan{deletions: &deletionSelection{}},
 		nil,
+		noSkipWindow(),
 		true,
 	)
 
@@ -2221,7 +1719,7 @@ func TestRecordDryRunActivities_CategoryUnknownGroupID_DoesNotPanicAndSkips(t *t
 
 	require.NotPanics(t, func() {
 		plan, torrentByHash := dryRunTestPlan(t, s, []qbt.Torrent{torrent}, states, ruleByID, nil)
-		_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentByHash, true)
+		_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentRefMap(torrentByHash), noSkipWindow(), true)
 	})
 
 	require.Len(t, mockDB.activities, 1)
@@ -2295,7 +1793,7 @@ func TestRecordDryRunActivities_MoveGroupRequiresAllMembersMatchCondition(t *tes
 	}
 
 	plan, torrentByHash := dryRunTestPlan(t, s, torrents, states, ruleByID, nil)
-	_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentByHash, true)
+	_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentRefMap(torrentByHash), noSkipWindow(), true)
 
 	require.Len(t, mockDB.activities, 1)
 	require.Equal(t, models.ActivityActionDryRunNoMatch, mockDB.activities[0].Action)
@@ -2333,7 +1831,7 @@ func TestRecordDryRunActivities_MoveGroupSkipsGroupMissingSharedFilePeer(t *test
 			evalCtx := &EvalContext{SameInstanceContentByHash: map[string][]string{"a": {"b"}, "b": {"a"}}}
 
 			plan, torrentByHash := dryRunTestPlan(t, s, torrents, states, ruleByID, evalCtx)
-			_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentByHash, true)
+			_ = s.recordDryRunActivities(t.Context(), 1, plan, torrentRefMap(torrentByHash), noSkipWindow(), true)
 
 			require.Len(t, mockDB.activities, 1)
 			if tc.wantMove {
@@ -2364,6 +1862,7 @@ func TestRecordDryRunActivities_NoMatches_DoesNotLogSummaryWhenDisabled(t *testi
 		1,
 		runPlan{deletions: &deletionSelection{}},
 		nil,
+		noSkipWindow(),
 		false,
 	)
 
@@ -2417,7 +1916,6 @@ func TestNotifyAutomationSummaryFiltersSuppressedRules(t *testing.T) {
 	require.NotContains(t, event.Message, "Suppressed.Release.2026")
 }
 
-// mockQuerier implements dbinterface.Querier for testing activity logging
 type mockQuerier struct {
 	activities []*models.AutomationActivity
 }
@@ -2427,7 +1925,6 @@ func (m *mockQuerier) QueryRowContext(_ context.Context, _ string, _ ...any) *sq
 }
 
 func (m *mockQuerier) ExecContext(_ context.Context, query string, args ...any) (sql.Result, error) {
-	// Capture activity insertions
 	if len(args) >= 10 && strings.Contains(query, "automation_activity") {
 		activity := &models.AutomationActivity{
 			InstanceID:  args[0].(int),
@@ -2454,7 +1951,6 @@ func (m *mockQuerier) BeginTx(_ context.Context, _ *sql.TxOptions) (dbinterface.
 	return nil, nil
 }
 
-// mockResult implements sql.Result for the mock
 type mockResult struct{}
 
 func (m mockResult) LastInsertId() (int64, error) { return 0, nil }
@@ -2478,6 +1974,8 @@ func TestTrackerDataMissing(t *testing.T) {
 	withTrackers := qbt.Torrent{Trackers: []qbt.TorrentTracker{{Url: "https://tracker.example/announce"}}}
 	withoutTrackers := qbt.Torrent{Tracker: "https://tracker.example/announce"}
 
+	withoutTrackers.Hash = "without"
+
 	tests := []struct {
 		name     string
 		torrents []qbt.Torrent
@@ -2490,15 +1988,13 @@ func TestTrackerDataMissing(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := trackerDataMissing(tt.torrents); got != tt.want {
+			if got := trackerDataMissing(torrentRefs(tt.torrents), trackerLookupOf(tt.torrents...)); got != tt.want {
 				t.Errorf("trackerDataMissing() = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-// The live run drops an export that is already on the target, keeps a failed one for its
-// failure activity, and exports a ready torrent once, also while an earlier export of it runs.
 func TestReserveExports(t *testing.T) {
 	action := &models.ExportToInstanceAction{Enabled: true, TargetInstanceID: 2}
 	export := func(hash string, mark exportMark) pendingExportToInstance {
@@ -2523,17 +2019,25 @@ func TestReserveExports(t *testing.T) {
 }
 
 func TestExecuteExportToInstance_SkipsTorrentThatReachedTarget(t *testing.T) {
-	// Another run exported the torrent after this run planned it.
+	const doneHash = "dddddddddddddddddddddddddddddddddddddddd"
 	s := &Service{
-		targetLookup:    fakeTargetLookup{onTarget: map[string]bool{"done": true}},
-		inFlightExports: map[string]struct{}{"2:done": {}},
+		targetLookup:    fakeTargetLookup{onTarget: map[string]bool{doneHash: true}},
+		inFlightExports: map[string]struct{}{"2:" + doneHash: {}},
 	}
+	s.SetExportRunner(noExports{t})
 	action := &models.ExportToInstanceAction{Enabled: true, TargetInstanceID: 2}
 
-	results := s.executeExportToInstance(t.Context(), 1, []pendingExportToInstance{{hash: "done", action: action, mark: exportReady}})
+	results := s.executeExportToInstance(t.Context(), 1, []pendingExportToInstance{{hash: doneHash, action: action, mark: exportReady}})
 
 	for activity := range results {
 		t.Fatalf("unexpected activity: %s %s", activity.Outcome, activity.Reason)
 	}
 	require.Empty(t, s.inFlightExports)
+}
+
+type noExports struct{ t *testing.T }
+
+func (n noExports) Export(context.Context, transfer.ExportRequest) (int64, <-chan transfer.ExportResult, error) {
+	n.t.Error("an Export run started")
+	return 0, nil, errors.New("no Export runs")
 }

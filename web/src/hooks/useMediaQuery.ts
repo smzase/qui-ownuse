@@ -5,9 +5,6 @@
 
 import { useSyncExternalStore } from "react"
 
-/**
- * Subscribe to a media query and return whether it matches.
- */
 export function useMediaQuery(query: string): boolean {
   const subscribe = (callback: () => void) => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -21,7 +18,6 @@ export function useMediaQuery(query: string): boolean {
       return () => mediaQuery.removeEventListener("change", callback)
     }
 
-    // Legacy fallback
     const legacyQuery = mediaQuery as MediaQueryList & {
       addListener?: (listener: () => void) => void
       removeListener?: (listener: () => void) => void
@@ -42,9 +38,15 @@ export function useMediaQuery(query: string): boolean {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot)
 }
 
-/**
- * Returns true when viewport is mobile-sized (< 768px / md breakpoint).
- */
+export const NARROW_PHONE_QUERY = "(max-width: 639px)"
+export const SIDEWAYS_PHONE_QUERY = "(pointer: coarse) and (max-height: 499px) and (max-width: 1023px)"
+
+export function useIsPhone(): boolean {
+  const narrow = useMediaQuery(NARROW_PHONE_QUERY)
+  const sideways = useMediaQuery(SIDEWAYS_PHONE_QUERY)
+  return narrow || sideways
+}
+
 export function useIsMobile(): boolean {
   return useMediaQuery("(max-width: 767px)")
 }

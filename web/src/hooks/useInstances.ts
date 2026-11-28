@@ -7,30 +7,31 @@ import { crossSeedRoutesKey } from "@/hooks/useCrossSeedRoutes"
 import { api } from "@/lib/api"
 import type { InstanceFormData, InstanceResponse } from "@/types"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useTranslation } from "react-i18next"
+import { toast } from "sonner"
+
+export const instanceStatusKey = ["instances", "status"] as const
 
 export function useInstances() {
   const queryClient = useQueryClient()
+  const { t } = useTranslation("instances")
 
   const { data: instances, isLoading, error } = useQuery({
     queryKey: ["instances"],
     queryFn: () => api.getInstances(),
-    // Instance list rarely changes; real-time connection status now comes from SSE
-    refetchInterval: 2 * 60 * 1000, // Refetch every 2 minutes
+    refetchInterval: 2 * 60 * 1000,
   })
 
   const createMutation = useMutation({
     mutationFn: (data: InstanceFormData) => api.createInstance(data),
     onSuccess: async (newInstance) => {
-      // Immediately add the new instance to cache
       queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
         if (!old) return [newInstance]
         return [...old.filter(i => i.id !== newInstance.id), newInstance]
       })
 
-      // Test connection immediately to get actual status
       try {
         const status = await api.testConnection(newInstance.id)
-        // Update the instance with the actual connection status
         queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
           if (!old) return []
           return old.map(i =>
@@ -41,7 +42,6 @@ export function useInstances() {
         console.error("Failed to test connection after creation:", error)
       }
 
-      // Invalidate to ensure consistency with backend
       queryClient.invalidateQueries({ queryKey: ["instances"] })
     },
   })
@@ -52,17 +52,13 @@ export function useInstances() {
       data: Partial<InstanceFormData>
     }) => api.updateInstance(id, data),
     onSuccess: async (updatedInstance) => {
-      // Immediately update the instance in cache, preserving only the connected
-      // flag to avoid UI flicker (testConnection will refresh it)
       queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
         if (!old) return [updatedInstance]
         return old.map(i => i.id === updatedInstance.id? { ...updatedInstance, connected: i.connected }: i)
       })
 
-      // Test connection immediately to get actual status
       try {
         const status = await api.testConnection(updatedInstance.id)
-        // Update the instance with the actual connection status
         queryClient.setQueryData<InstanceResponse[]>(["instances"], (old) => {
           if (!old) return []
           return old.map(i =>
@@ -73,12 +69,12 @@ export function useInstances() {
         console.error("Failed to test connection after update:", error)
       }
 
-      // Invalidate to ensure consistency with backend
       queryClient.invalidateQueries({ queryKey: ["instances"] })
     },
   })
 
   const statusMutation = useMutation<InstanceResponse, Error, { id: number; isActive: boolean }, { previousInstances?: InstanceResponse[] }>({
+    mutationKey: instanceStatusKey,
     mutationFn: ({ id, isActive }) => api.updateInstanceStatus(id, isActive),
     onMutate: async ({ id, isActive }) => {
       await queryClient.cancelQueries({ queryKey: ["instances"] })
@@ -114,11 +110,26 @@ export function useInstances() {
   })
 
   const deleteMutation = useMutation({
-    mutationFn: ({ id }: { id: number; name: string }) => api.deleteInstance(id),
-    onSuccess: () => {
+    mutationFn: async ({ id, deleteHistory }: { id: number; name: string; deleteHistory?: boolean }) => {
+      await api.deleteInstance(id)
+      if (deleteHistory) {
+        try {
+          await api.deleteTransferHistory({ instanceId: id })
+        } catch (historyError) {
+          return { historyError }
+        }
+      }
+      return { historyError: undefined }
+    },
+    onSuccess: ({ historyError }) => {
       queryClient.invalidateQueries({ queryKey: ["instances"] })
-      // The delete removes each route to or from the instance.
       queryClient.invalidateQueries({ queryKey: crossSeedRoutesKey })
+      queryClient.invalidateQueries({ queryKey: ["transfer-history"] })
+      if (historyError) {
+        toast.error(t("deleteHistory.failed"), {
+          description: historyError instanceof Error ? historyError.message : undefined,
+        })
+      }
     },
   })
 

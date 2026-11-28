@@ -65,7 +65,6 @@ func withTestDB(t *testing.T, open testDBOpener, run func(context.Context, *test
 	run(ctx, t, db)
 }
 
-// seedInstance creates the instance row the cache rows point at.
 func seedInstance(ctx context.Context, t *testing.T, db *database.DB) {
 	t.Helper()
 
@@ -78,19 +77,14 @@ func seedInstance(ctx context.Context, t *testing.T, db *database.DB) {
 	require.NoError(t, err)
 }
 
-// sentinel is far enough in the past that a real write can never land on it.
 var sentinel = time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 
-// markCachedAt stamps every cached file row with the sentinel so a later upsert
-// that actually writes is visible: the row moves off the sentinel.
 func markCachedAt(ctx context.Context, t *testing.T, db *database.DB) {
 	t.Helper()
 	_, err := db.ExecContext(ctx, `UPDATE torrent_files_cache SET cached_at = ?`, sentinel)
 	require.NoError(t, err)
 }
 
-// countAtSentinel reports how many rows still carry the sentinel, i.e. how many
-// rows the last upsert left untouched.
 func countAtSentinel(ctx context.Context, t *testing.T, db *database.DB) int {
 	t.Helper()
 	var n int
@@ -101,7 +95,7 @@ func countAtSentinel(ctx context.Context, t *testing.T, db *database.DB) int {
 func baseFile() CachedFile {
 	return CachedFile{
 		InstanceID:      1,
-		TorrentHash:     "guard-hash",
+		TorrentHash:     testHash("guard-hash"),
 		FileIndex:       0,
 		Name:            "season.pack/episode.mkv",
 		Size:            1 << 30,
@@ -114,8 +108,6 @@ func baseFile() CachedFile {
 	}
 }
 
-// A complete, seeding torrent re-synced with identical data must produce no row
-// writes at all. This is the case that dominates a steady-state library.
 func testUpsertFilesSkipsUnchangedRows(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -123,15 +115,14 @@ func testUpsertFilesSkipsUnchangedRows(t *testing.T, open testDBOpener) {
 		repo := NewRepository(db)
 
 		files := []CachedFile{baseFile()}
-		require.NoError(t, repo.UpsertFiles(ctx, files))
+		require.NoError(t, repo.UpsertCache(ctx, files, nil))
 
 		markCachedAt(ctx, t, db)
-		require.NoError(t, repo.UpsertFiles(ctx, files))
+		require.NoError(t, repo.UpsertCache(ctx, files, nil))
 		require.Equal(t, 1, countAtSentinel(ctx, t, db), "unchanged row should not have been rewritten")
 	})
 }
 
-// Each guarded column must still let a real change through on its own.
 func testUpsertFilesWritesChangedRows(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -156,18 +147,18 @@ func testUpsertFilesWritesChangedRows(t *testing.T, open testDBOpener) {
 			withTestDB(t, open, func(ctx context.Context, t *testing.T, db *database.DB) {
 				repo := NewRepository(db)
 
-				require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{baseFile()}))
+				require.NoError(t, repo.UpsertCache(ctx, []CachedFile{baseFile()}, nil))
 				markCachedAt(ctx, t, db)
 
 				changed := baseFile()
 				tt.mutate(&changed)
-				require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{changed}))
+				require.NoError(t, repo.UpsertCache(ctx, []CachedFile{changed}, nil))
 
 				require.Zero(t, countAtSentinel(ctx, t, db), "changed %s should have been written", tt.name)
 
-				batch, err := repo.GetFilesBatch(ctx, 1, []string{"guard-hash"})
+				batch, err := repo.GetFilesBatch(ctx, 1, []string{testHash("guard-hash")})
 				require.NoError(t, err)
-				stored := batch["guard-hash"]
+				stored := batch[testHash("guard-hash")]
 				require.Len(t, stored, 1)
 				require.Equal(t, changed.Name, stored[0].Name)
 				require.Equal(t, changed.Size, stored[0].Size)
@@ -182,8 +173,6 @@ func testUpsertFilesWritesChangedRows(t *testing.T, open testDBOpener) {
 	}
 }
 
-// is_seed is nullable, so the guard must be null-safe. A plain `<>` would yield
-// NULL for these comparisons and silently drop the change.
 func testUpsertFilesGuardIsNullSafe(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -195,10 +184,10 @@ func testUpsertFilesGuardIsNullSafe(t *testing.T, open testDBOpener) {
 
 			nullSeed := baseFile()
 			nullSeed.IsSeed = nil
-			require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{nullSeed}))
+			require.NoError(t, repo.UpsertCache(ctx, []CachedFile{nullSeed}, nil))
 
 			markCachedAt(ctx, t, db)
-			require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{nullSeed}))
+			require.NoError(t, repo.UpsertCache(ctx, []CachedFile{nullSeed}, nil))
 			require.Equal(t, 1, countAtSentinel(ctx, t, db), "null-to-null should not have been rewritten")
 		})
 	})
@@ -211,15 +200,15 @@ func testUpsertFilesGuardIsNullSafe(t *testing.T, open testDBOpener) {
 
 			nullSeed := baseFile()
 			nullSeed.IsSeed = nil
-			require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{nullSeed}))
+			require.NoError(t, repo.UpsertCache(ctx, []CachedFile{nullSeed}, nil))
 			markCachedAt(ctx, t, db)
 
-			require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{baseFile()}))
+			require.NoError(t, repo.UpsertCache(ctx, []CachedFile{baseFile()}, nil))
 			require.Zero(t, countAtSentinel(ctx, t, db), "null-to-value should have been written")
 
-			batch, err := repo.GetFilesBatch(ctx, 1, []string{"guard-hash"})
+			batch, err := repo.GetFilesBatch(ctx, 1, []string{testHash("guard-hash")})
 			require.NoError(t, err)
-			stored := batch["guard-hash"]
+			stored := batch[testHash("guard-hash")]
 			require.Len(t, stored, 1)
 			require.Equal(t, new(true), stored[0].IsSeed)
 		})
@@ -231,33 +220,29 @@ func testUpsertFilesGuardIsNullSafe(t *testing.T, open testDBOpener) {
 		withTestDB(t, open, func(ctx context.Context, t *testing.T, db *database.DB) {
 			repo := NewRepository(db)
 
-			require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{baseFile()}))
+			require.NoError(t, repo.UpsertCache(ctx, []CachedFile{baseFile()}, nil))
 			markCachedAt(ctx, t, db)
 
 			nullSeed := baseFile()
 			nullSeed.IsSeed = nil
-			require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{nullSeed}))
+			require.NoError(t, repo.UpsertCache(ctx, []CachedFile{nullSeed}, nil))
 			require.Zero(t, countAtSentinel(ctx, t, db), "value-to-null should have been written")
 
-			batch, err := repo.GetFilesBatch(ctx, 1, []string{"guard-hash"})
+			batch, err := repo.GetFilesBatch(ctx, 1, []string{testHash("guard-hash")})
 			require.NoError(t, err)
-			stored := batch["guard-hash"]
+			stored := batch[testHash("guard-hash")]
 			require.Len(t, stored, 1)
 			require.Nil(t, stored[0].IsSeed)
 		})
 	})
 }
 
-// A sync sweep touches many torrents at once; only the rows that actually moved
-// should be written, and only within the batch that contains them.
 func testUpsertFilesGuardIsPerRowAcrossBatches(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
 	withTestDB(t, open, func(ctx context.Context, t *testing.T, db *database.DB) {
 		repo := NewRepository(db)
 
-		// Span more than one batch so the guard is exercised on a full-batch query
-		// and on the partial trailing one.
 		const total = fileBatchSize*2 + 5
 		files := make([]CachedFile, total)
 		for i := range files {
@@ -265,24 +250,21 @@ func testUpsertFilesGuardIsPerRowAcrossBatches(t *testing.T, open testDBOpener) 
 			f.FileIndex = i
 			files[i] = f
 		}
-		require.NoError(t, repo.UpsertFiles(ctx, files))
+		require.NoError(t, repo.UpsertCache(ctx, files, nil))
 
 		markCachedAt(ctx, t, db)
 
-		// Move one file in each batch: first, one past the batch boundary, and last.
 		changed := make([]CachedFile, total)
 		copy(changed, files)
 		for _, i := range []int{0, fileBatchSize, total - 1} {
 			changed[i].Progress = 0.5
 		}
-		require.NoError(t, repo.UpsertFiles(ctx, changed))
+		require.NoError(t, repo.UpsertCache(ctx, changed, nil))
 
 		require.Equal(t, total-3, countAtSentinel(ctx, t, db), "only the three changed rows should have been written")
 	})
 }
 
-// A guarded ON CONFLICT DO UPDATE on Postgres locks every conflicting row even when
-// the guard skips it, and each lock writes WAL. A tuple lock leaves its xid in xmax.
 func testUpsertFilesUnchangedRowsTakeNoRowLocks(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -298,8 +280,8 @@ func testUpsertFilesUnchangedRowsTakeNoRowLocks(t *testing.T, open testDBOpener)
 			f.FileIndex = i
 			files[i] = f
 		}
-		require.NoError(t, repo.UpsertFiles(ctx, files))
-		require.NoError(t, repo.UpsertFiles(ctx, files))
+		require.NoError(t, repo.UpsertCache(ctx, files, nil))
+		require.NoError(t, repo.UpsertCache(ctx, files, nil))
 
 		var stored int
 		require.NoError(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM torrent_files_cache`).Scan(&stored))
@@ -311,8 +293,6 @@ func testUpsertFilesUnchangedRowsTakeNoRowLocks(t *testing.T, open testDBOpener)
 	})
 }
 
-// dropUnchangedRows reads before the upsert, so a concurrent writer can store the
-// same values in between. The SQL guard must still skip those rows.
 func testUpsertFileRowsGuardSkipsRowsAlreadyStored(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -322,7 +302,7 @@ func testUpsertFileRowsGuardSkipsRowsAlreadyStored(t *testing.T, open testDBOpen
 		unchanged := baseFile()
 		changed := baseFile()
 		changed.FileIndex = 1
-		require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{unchanged, changed}))
+		require.NoError(t, repo.UpsertCache(ctx, []CachedFile{unchanged, changed}, nil))
 		markCachedAt(ctx, t, db)
 
 		tx, err := db.BeginTx(ctx, nil)
@@ -353,8 +333,6 @@ func testUpsertFileRowsGuardSkipsRowsAlreadyStored(t *testing.T, open testDBOpen
 	})
 }
 
-// Cross-seeded torrents share a hash across instances. Each instance's rows must be
-// compared only against that instance's stored rows.
 func testUpsertFilesComparesWithinInstance(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -372,21 +350,18 @@ func testUpsertFilesComparesWithinInstance(t *testing.T, open testDBOpener) {
 		second := baseFile()
 		second.InstanceID = 2
 		second.Progress = 0.5
-		require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{first, second}))
+		require.NoError(t, repo.UpsertCache(ctx, []CachedFile{first, second}, nil))
 		markCachedAt(ctx, t, db)
 
-		require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{first}))
+		require.NoError(t, repo.UpsertCache(ctx, []CachedFile{first}, nil))
 		require.Equal(t, 2, countAtSentinel(ctx, t, db), "unchanged row should not have been rewritten")
 
 		first.Progress = 0.5
-		require.NoError(t, repo.UpsertFiles(ctx, []CachedFile{first}))
+		require.NoError(t, repo.UpsertCache(ctx, []CachedFile{first}, nil))
 		require.Equal(t, 1, countAtSentinel(ctx, t, db), "only the first instance's row should have been written")
 	})
 }
 
-// Cross-seed, automations and the UI can cache the same torrents at once. On
-// Postgres, writers that lock the same rows in different orders deadlock
-// (SQLSTATE 40P01), so every overlapping call must succeed.
 func testCacheFilesBatchConcurrentOverlap(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -400,7 +375,6 @@ func testCacheFilesBatchConcurrentOverlap(t *testing.T, open testDBOpener) {
 			perTorr  = 20
 		)
 
-		// Alternate availability so every call rewrites rows and takes their locks.
 		batches := [2]map[string]qbt.TorrentFiles{}
 		for v := range batches {
 			batches[v] = make(map[string]qbt.TorrentFiles, torrents)
@@ -415,18 +389,16 @@ func testCacheFilesBatchConcurrentOverlap(t *testing.T, open testDBOpener) {
 						Availability: float32(v + 1),
 					}
 				}
-				batches[v][fmt.Sprintf("overlap-hash-%d", h)] = files
+				batches[v][testHash(fmt.Sprintf("overlap-hash-%d", h))] = files
 			}
 		}
 
 		require.NoError(t, runOverlapping(ctx, workers, rounds, func(ctx context.Context, w, r int) error {
-			return svc.CacheFilesBatch(ctx, 1, batches[(w+r)%2])
+			return svc.CacheFilesBatch(ctx, 1, unprinted(batches[(w+r)%2]))
 		}))
 	})
 }
 
-// In CacheFilesBatch the file upsert dominates, so overlapping sync-info writes
-// are rare there; call the repository directly to overlap them every time.
 func testUpsertSyncInfoBatchConcurrentOverlap(t *testing.T, open testDBOpener) {
 	t.Parallel()
 
@@ -435,21 +407,19 @@ func testUpsertSyncInfoBatchConcurrentOverlap(t *testing.T, open testDBOpener) {
 
 		hashes := make(map[string]struct{}, 20)
 		for h := range 20 {
-			hashes[fmt.Sprintf("overlap-hash-%d", h)] = struct{}{}
+			hashes[testHash(fmt.Sprintf("overlap-hash-%d", h))] = struct{}{}
 		}
 
 		require.NoError(t, runOverlapping(ctx, 4, 10, func(ctx context.Context, _, _ int) error {
-			// Built from a map like CacheFilesBatch does, so each call has its own order.
 			infos := make([]SyncInfo, 0, len(hashes))
 			for h := range hashes {
 				infos = append(infos, SyncInfo{InstanceID: 1, TorrentHash: h, LastSyncedAt: time.Now(), FileCount: 1})
 			}
-			return repo.UpsertSyncInfoBatch(ctx, infos)
+			return repo.UpsertCache(ctx, nil, infos)
 		}))
 	})
 }
 
-// runOverlapping runs call from several workers at once and returns the first error.
 func runOverlapping(ctx context.Context, workers, rounds int, call func(ctx context.Context, worker, round int) error) error {
 	g, gctx := errgroup.WithContext(ctx)
 	for w := range workers {

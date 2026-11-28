@@ -15,6 +15,7 @@ vi.mock("react-i18next", async (importOriginal) => ({
   useTranslation: () => stubs.translation,
 }))
 
+import { TooltipProvider } from "@/components/ui/tooltip"
 import type { RunState } from "@/lib/run-state"
 import { RunFooter } from "../RunFooter"
 
@@ -50,5 +51,22 @@ describe("RunFooter", () => {
 
     rerender(footer({ kind: "cancelling" }, onCancel))
     expect(screen.getByRole("button", { name: "automation.stopping" }).hasAttribute("disabled")).toBe(true)
+  })
+
+  it("shows why the run is blocked on a tap of the disabled run button", () => {
+    const touchWindow = window as Window & { ontouchstart?: unknown }
+    touchWindow.ontouchstart = null
+    try {
+      render(<TooltipProvider>{footer({ kind: "blocked", reason: "Add an indexer first" }, () => {})}</TooltipProvider>)
+
+      const wrapper = screen.getByRole("button", { name: "Run now" }).parentElement!
+      fireEvent.pointerDown(wrapper, { pointerType: "touch" })
+      fireEvent.click(wrapper)
+
+      expect(screen.getByRole("tooltip").textContent).toContain("Add an indexer first")
+    } finally {
+      vi.unstubAllGlobals()
+      delete touchWindow.ontouchstart
+    }
   })
 })

@@ -34,12 +34,10 @@ func TestCacheTorrentBlobAtomicWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte("payload"), got)
 
-	// No temp files may remain next to the blob.
 	entries, err := os.ReadDir(filepath.Dir(absBlob))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 
-	// An existing destination is trusted and never rewritten.
 	require.NoError(t, os.WriteFile(absBlob, []byte("sentinel"), 0o600))
 	require.NoError(t, cacheTorrentBlob(dir, relBlob, []byte("payload")))
 	got, err = os.ReadFile(absBlob)
@@ -62,7 +60,6 @@ func TestSweepStaleBlobTemps(t *testing.T) {
 	fresh := filepath.Join(blobDir, "cafebabe.torrent.tmp-123-3")
 	require.NoError(t, os.WriteFile(fresh, []byte("inflight"), 0o600))
 
-	// Age everything but the fresh temp past the guard.
 	old := time.Now().Add(-2 * blobTmpMinAge)
 	for _, p := range []string{blob, stale, staleRoot} {
 		require.NoError(t, os.Chtimes(p, old, old))
@@ -96,12 +93,10 @@ func TestCopyTorrentFromTempAtomicWrite(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, payload, got)
 
-	// No temp files may remain next to the blob.
 	entries, err := os.ReadDir(filepath.Join(dataDir, filepath.Dir(rel)))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 
-	// Invalid payloads are rejected before anything is written.
 	badSrc := filepath.Join(t.TempDir(), "bad.torrent")
 	require.NoError(t, os.WriteFile(badSrc, []byte("not bencoded, but long enough to pass the size check"), 0o600))
 	require.ErrorContains(t, svc.copyTorrentFromTemp(badSrc, dataDir, filepath.Join("backups", "torrents", "bad.torrent")), "not a bencoded dict")
@@ -133,7 +128,6 @@ func TestAdaptiveExportDelayCapsSlowExports(t *testing.T) {
 		defer cancel()
 
 		start := time.Now()
-		// A 10s stall must not be mirrored back as a 10s sleep.
 		require.NoError(t, adaptiveExportDelay(ctx, 20*time.Millisecond, 10*time.Second))
 		require.Equal(t, maxAdaptiveExportDelay, time.Since(start))
 	})
@@ -153,15 +147,10 @@ func TestAdaptiveExportDelayHonorsConfiguredMinAboveCap(t *testing.T) {
 	})
 }
 
-// concurrentExportStub is a thread-safe backupReader for exercising the
-// concurrent export path with per-hash gates, payload, and error behavior.
 type concurrentExportStub struct {
 	torrents []qbt.Torrent
-	// gates holds an export until its gate closes or its ctx ends. A hash
-	// without a gate exports at once.
-	gates map[string]chan struct{}
-	errs  map[string]error
-	// exported, if set, runs when an export passes its gate.
+	gates    map[string]chan struct{}
+	errs     map[string]error
 	exported func(hash string)
 
 	mu          sync.Mutex
@@ -170,8 +159,12 @@ type concurrentExportStub struct {
 	maxInflight int
 }
 
-func (s *concurrentExportStub) GetAllTorrents(context.Context, int) ([]qbt.Torrent, error) {
-	return append([]qbt.Torrent(nil), s.torrents...), nil
+func (s *concurrentExportStub) GetAllTorrentRefs(context.Context, int) ([]*qbt.Torrent, error) {
+	refs := make([]*qbt.Torrent, len(s.torrents))
+	for i := range s.torrents {
+		refs[i] = &s.torrents[i]
+	}
+	return refs, nil
 }
 
 func (s *concurrentExportStub) GetCategories(context.Context, int) (map[string]qbt.Category, error) {
@@ -262,19 +255,16 @@ func TestExecuteBackupConcurrentMatchesSerialOrdering(t *testing.T) {
 			category = "cat-b"
 		}
 		torrents = append(torrents, qbt.Torrent{
-			Hash: hash,
-			// Colliding names force ensureUniquePath to disambiguate in input order.
+			Hash:      hash,
 			Name:      "Duplicate Name",
 			Category:  category,
 			Tags:      "tag1, tag2",
 			TotalSize: int64(1000 + i),
 		})
 	}
-	// Metadata-unavailable exports must be skipped without failing the run.
 	errs["hash-05"] = errors.New("could not get export; status code: 409: unexpected status code")
 	errs["hash-16"] = qbt.ErrTorrentMetadataNotDownloadedYet
 
-	// Serial reference: what the pre-concurrency loop would have produced.
 	var expectedHashes, expectedPaths []string
 	expectedCounts := map[string]int{}
 	var expectedBytes int64
@@ -296,10 +286,6 @@ func TestExecuteBackupConcurrentMatchesSerialOrdering(t *testing.T) {
 		expectedBytes += int64(len("payload-" + torrent.Hash))
 	}
 
-	// The exports finish in an order other than the input order: within each
-	// window of exportWorkers inputs, which the workers hold at once, the last
-	// one finishes first. The end of each export opens the gate of the export
-	// released after it.
 	var release []string
 	for start := 0; start < torrentCount; start += exportWorkers {
 		for i := min(start+exportWorkers, torrentCount) - 1; i >= start; i-- {
@@ -325,8 +311,6 @@ func TestExecuteBackupConcurrentMatchesSerialOrdering(t *testing.T) {
 		}
 		close(stub.gates[release[0]])
 
-		// A gate chain out of step with the workers ends on this timeout
-		// instead of hanging the test.
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		result, err := svc.executeBackup(ctx, job{runID: runID, instanceID: instanceID, kind: models.BackupRunKindManual})
 		cancel()
@@ -359,8 +343,6 @@ func TestExecuteBackupConcurrentMatchesSerialOrdering(t *testing.T) {
 	require.Equal(t, 2*torrentCount, stub.calls)
 }
 
-// rendezvousExportStub blocks every export until at least two are in flight at
-// once, so a serial implementation cannot pass.
 type rendezvousExportStub struct {
 	concurrentExportStub
 	ready     chan struct{}
@@ -414,9 +396,6 @@ func TestExecuteBackupRunsExportsConcurrently(t *testing.T) {
 func TestExecuteBackupConcurrentFailsFastOnExportError(t *testing.T) {
 	t.Parallel()
 
-	// The first torrent fails at once while every other export waits on its
-	// ctx; if the error did not cancel outstanding work, the run would never
-	// end.
 	errBoom := errors.New("boom")
 	torrents := make([]qbt.Torrent, 0, 12)
 	gates := make(map[string]chan struct{}, 12)
@@ -436,8 +415,6 @@ func TestExecuteBackupConcurrentFailsFastOnExportError(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		// t.Context ends when the test does, so a run that ignores the
-		// first error does not keep its workers blocked after a failure.
 		_, err := svc.executeBackup(t.Context(), job{runID: 1, instanceID: instanceID, kind: models.BackupRunKindManual})
 		done <- err
 	}()
@@ -465,7 +442,6 @@ func TestExecuteBackupConcurrentStopsOnContextCancel(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// The first export cancels the run.
 	stub := &concurrentExportStub{torrents: torrents, exported: func(string) { cancel() }}
 	svc, instanceID := newExportTestService(t, stub)
 

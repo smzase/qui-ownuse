@@ -6,14 +6,6 @@
 import type { User, UserRole } from "@/types"
 import { getBaseUrl } from "./base-url"
 
-/**
- * A browser-local account record used by the user switcher.
- *
- * The password is intentionally kept in localStorage because the switcher is
- * designed to work without prompting on every account change. This is the
- * same trust boundary as the authenticated browser session: anyone with
- * access to this browser profile can inspect these records.
- */
 export interface SavedSwitchUser {
   id: number
   username: string
@@ -22,11 +14,14 @@ export interface SavedSwitchUser {
 }
 
 const STORAGE_KEY_PREFIX = "qui-saved-switch-users:"
+const CHANGE_EVENT = "qui-saved-switch-users-changed"
+const EMPTY_USERS: SavedSwitchUser[] = []
+let cachedKey: string | null = null
+let cachedRaw: string | null = null
+let cachedUsers: SavedSwitchUser[] = EMPTY_USERS
 
 function storageKey(): string {
   try {
-    // Include the configured base path so two qui installations sharing an
-    // origin do not accidentally share account credentials.
     return `${STORAGE_KEY_PREFIX}${getBaseUrl()}`
   } catch {
     return `${STORAGE_KEY_PREFIX}/`
@@ -38,38 +33,66 @@ function isSavedSwitchUser(value: unknown): value is SavedSwitchUser {
     return false
   }
 
-  const record = value as Partial<SavedSwitchUser>
+  const id = "id" in value ? value.id : undefined
+  const username = "username" in value ? value.username : undefined
+  const password = "password" in value ? value.password : undefined
+  const role = "role" in value ? value.role : undefined
+
   return (
-    typeof record.id === "number" &&
-    Number.isInteger(record.id) &&
-    record.id > 0 &&
-    typeof record.username === "string" &&
-    record.username.trim().length > 0 &&
-    typeof record.password === "string" &&
-    record.password.length > 0 &&
-    (record.role === "admin" || record.role === "user")
+    typeof id === "number" &&
+    Number.isInteger(id) &&
+    id > 0 &&
+    typeof username === "string" &&
+    username.trim().length > 0 &&
+    typeof password === "string" &&
+    password.length > 0 &&
+    (role === "admin" || role === "user")
   )
 }
 
 export function readSavedSwitchUsers(): SavedSwitchUser[] {
   if (typeof window === "undefined") {
-    return []
+    return EMPTY_USERS
   }
 
   try {
-    const raw = window.localStorage.getItem(storageKey())
+    const key = storageKey()
+    const raw = window.localStorage.getItem(key)
+    if (key === cachedKey && raw === cachedRaw) {
+      return cachedUsers
+    }
+
+    cachedKey = key
+    cachedRaw = raw
     if (!raw) {
-      return []
+      cachedUsers = EMPTY_USERS
+      return cachedUsers
     }
 
     const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) {
-      return []
+      cachedUsers = EMPTY_USERS
+      return cachedUsers
     }
 
-    return parsed.filter(isSavedSwitchUser)
+    cachedUsers = parsed.filter(isSavedSwitchUser)
+    return cachedUsers
   } catch {
-    return []
+    return EMPTY_USERS
+  }
+}
+
+export function subscribeSavedSwitchUsers(listener: () => void): () => void {
+  if (typeof window === "undefined") {
+    return () => {}
+  }
+
+  const handleChange = () => listener()
+  window.addEventListener("storage", handleChange)
+  window.addEventListener(CHANGE_EVENT, handleChange)
+  return () => {
+    window.removeEventListener("storage", handleChange)
+    window.removeEventListener(CHANGE_EVENT, handleChange)
   }
 }
 
@@ -79,9 +102,15 @@ function writeSavedSwitchUsers(users: SavedSwitchUser[]): void {
   }
 
   try {
-    window.localStorage.setItem(storageKey(), JSON.stringify(users))
+    const key = storageKey()
+    const serialized = JSON.stringify(users)
+    window.localStorage.setItem(key, serialized)
+    cachedKey = key
+    cachedRaw = serialized
+    cachedUsers = users
+    window.dispatchEvent(new Event(CHANGE_EVENT))
   } catch {
-    // A blocked or full localStorage should not prevent authentication.
+    cachedUsers = users
   }
 }
 
